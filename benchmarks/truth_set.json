@@ -1,0 +1,304 @@
+{
+  "schema": "support_studio_truth_set_v1",
+  "created": "2026-12-21",
+  "purpose": "Matched Saturn 4 Ultra print outcomes that every peel-engine change must separate (Phase 0 benchmark).",
+  "coordinate_frame": "Printer/LCD frame: origin at the front-left LCD corner, +X toward the right side, +Y toward the back (vat hinge side), z = 0 on the build plate, mm. STL bounds below are the files as stored.",
+  "default_vat": {
+    "printer": "Elegoo Saturn 4 Ultra 12K",
+    "preset_id": "s4u",
+    "vat_window_L_long_mm": 233,
+    "vat_window_L_short_mm": 142,
+    "wall_height_mm": 45,
+    "film": "0.127 mm PFA",
+    "lcd_long_mm": 218.88,
+    "lcd_short_mm": 122.88,
+    "layer_height_mm": 0.05,
+    "resin": "SirayaTech Blu (Lava Black)"
+  },
+  "exposure_calibration": {
+    "status": "pending",
+    "note": "Exposure calibration prints were run on the night of Dec 20, 2026. Results are not on the box yet; add green-state strength values here when they are."
+  },
+  "cases": [
+    {
+      "id": "d45v3_centered_fail",
+      "label": "D45 v3 Right, single, centered",
+      "outcome": "fail",
+      "outcome_detail": "Torn upper middle of the part (upper rim, about z 50-70); rafts stayed on the plate. Printed evening of Dec 15, 2026.",
+      "confidence": "confirmed",
+      "parts": [
+        {
+          "role": "part",
+          "path": "/workspace/cad/case_resin_print/work/D45/release_v3/stl/case_right_D45_oriented.stl",
+          "sha256": "1a0343e91b9c7c11248790ac59ae24061540e0025e09e1b62d3ba2b488070eec",
+          "bounds_mm": [
+            [
+              60.6,
+              26.81,
+              6
+            ],
+            [
+              158.28,
+              96.07,
+              85.91
+            ]
+          ]
+        },
+        {
+          "role": "supports",
+          "path": "/workspace/cad/case_resin_print/work/D45/release_v3/stl/case_right_D45_supports_only.stl",
+          "sha256": "bf14695b1b0fa311d8e5850d25fdb185f55a7ba858fae78cd63b29f0c25594f8",
+          "bounds_mm": [
+            [
+              60.63,
+              27.53,
+              0
+            ],
+            [
+              164.63,
+              105.81,
+              81.54
+            ]
+          ]
+        }
+      ],
+      "pose": {
+        "as_printed": "as exported; single part centered on the plate, long axis along X",
+        "yaw_deg": 0,
+        "assembly_center_xy_mm": [
+          112.6,
+          66.3
+        ],
+        "pose_source": "STL coordinates as exported"
+      },
+      "plate_layout": "single part",
+      "sources": [
+        "/workspace/cad/peel_physics_study/reference_sim/REFERENCE_SIM.md section 17",
+        "/workspace/cad/case_resin_print/work/D45/failure_dec15/D45_failure_marked.jpg",
+        "/workspace/cad/case_resin_print/work/D45/release_v3/HANDOFF_D45_v3.md"
+      ]
+    },
+    {
+      "id": "d45_rotated_offcenter_pass",
+      "label": "D45 (v3 files) rotated about 90 deg, off to the left side, printed with the autosupport",
+      "outcome": "pass",
+      "outcome_detail": "Appeared to finish cleanly (first glance, Dec 16, 2026 1:43 PM PT). Printed night of Dec 15, 2026.",
+      "confidence": "confirmed at first glance",
+      "parts": [
+        {
+          "role": "part",
+          "path": "/workspace/cad/case_resin_print/work/D45/release_v3/stl/case_right_D45_oriented.stl",
+          "note": "same files as d45v3_centered_fail; rotated in the slicer"
+        },
+        {
+          "role": "supports",
+          "path": "/workspace/cad/case_resin_print/work/D45/release_v3/stl/case_right_D45_supports_only.stl"
+        }
+      ],
+      "pose": {
+        "as_printed": "rotated about +90 or -90 deg about Z from the exported pose, moved off to the left side of the plate",
+        "yaw_deg_candidates": [
+          90,
+          -90
+        ],
+        "yaw_note": "exact sign and any extra yaw not recorded; the study estimates +90 deg plus yaw of 15-20 deg",
+        "raft_center_xy_mm_estimate": [
+          45,
+          38
+        ],
+        "pose_exact": false,
+        "pose_source": "/workspace/cad/peel_physics_study/reference_sim/REFERENCE_SIM.md section 17.3 (estimate; printed layout not on the box)"
+      },
+      "plate_layout": "double plate with autosupport_right_fail on the right side",
+      "paired_with": "autosupport_right_fail",
+      "sources": [
+        "/workspace/cad/peel_physics_study/reference_sim/REFERENCE_SIM.md section 17",
+        "/workspace/cad/peel_physics_study/tool/BACKTEST.md section 5"
+      ]
+    },
+    {
+      "id": "autosupport_right_fail",
+      "label": "D45 part with slicer auto supports, right side of the Dec 15 double plate",
+      "outcome": "fail",
+      "outcome_detail": "Got pretty far but had easily visible failures (Dec 16, 2026 1:43 PM PT). Printed night of Dec 15, 2026.",
+      "confidence": "confirmed at first glance",
+      "parts": [
+        {
+          "role": "part",
+          "path": "/workspace/cad/case_resin_print/work/autosupport_dec15/stl/case_right_D45_autosupport_part.stl",
+          "sha256": "1c9b021299a16dd3833daf8359c61e53dd5eb8fa61ff5885d8f81c08187099bb",
+          "bounds_mm": [
+            [
+              125.01,
+              12.75,
+              6
+            ],
+            [
+              194.28,
+              110.42,
+              85.91
+            ]
+          ]
+        },
+        {
+          "role": "supports",
+          "path": "/workspace/cad/case_resin_print/work/autosupport_dec15/stl/case_right_D45_autosupport_supports_only.stl",
+          "sha256": "c79a2a18e2aacbe0d1c7045fd474554ec99cda7307631eacaf3581031c84213e",
+          "bounds_mm": [
+            [
+              124.02,
+              5.36,
+              0
+            ],
+            [
+              202.37,
+              117.81,
+              81.28
+            ]
+          ]
+        }
+      ],
+      "pose": {
+        "as_printed": "export is already long axis along Y (D45 part rotated 90 deg) and sits on the right side; as-printed yaw may differ by about 10-15 deg",
+        "yaw_deg_from_export_estimate": 0,
+        "raft_center_xy_mm_estimate": [
+          155,
+          48
+        ],
+        "export_assembly_center_xy_mm": [
+          163.2,
+          61.6
+        ],
+        "pose_exact": false,
+        "pose_source": "/workspace/cad/peel_physics_study/reference_sim/REFERENCE_SIM.md sections 17.3 and 17 (estimate)"
+      },
+      "plate_layout": "double plate with d45_rotated_offcenter_pass on the left side",
+      "paired_with": "d45_rotated_offcenter_pass",
+      "sources": [
+        "/workspace/cad/peel_physics_study/reference_sim/REFERENCE_SIM.md section 17",
+        "/workspace/cad/peel_physics_study/support_studio/phase2_validation.md"
+      ]
+    },
+    {
+      "id": "d45v4_double_plate_pass",
+      "label": "D45 v4 Left + Right pair, rotated +102 / -102 deg, double plate",
+      "outcome": "pass",
+      "outcome_detail": "Both halves printed 100 percent cleanly: crisp rims, windows and cutouts, intact trusses and rafts (Dec 17, 2026 morning).",
+      "confidence": "confirmed",
+      "parts": [
+        {
+          "role": "part",
+          "side": "Left",
+          "path": "/workspace/cad/case_resin_print/work/D45_v4_pair/release/stl/D45v4_Left_part_vented.stl",
+          "sha256": "fbf5fdb0e5e59252071f2fb87991ffd6162de06f55b85f5819bbb4a65de15743",
+          "bounds_mm": [
+            [
+              16.73,
+              10.22,
+              6
+            ],
+            [
+              91.59,
+              108.23,
+              85.9
+            ]
+          ]
+        },
+        {
+          "role": "supports",
+          "side": "Left",
+          "path": "/workspace/cad/case_resin_print/work/D45_v4_pair/release/stl/D45v4_Left_supports.stl",
+          "sha256": "f5e94f87023f3d598efc057fc86b0ef554122161913919629ad50429d913fb3a",
+          "bounds_mm": [
+            [
+              18.57,
+              9.58,
+              0
+            ],
+            [
+              101.08,
+              113.3,
+              81.54
+            ]
+          ]
+        },
+        {
+          "role": "part",
+          "side": "Right",
+          "path": "/workspace/cad/case_resin_print/work/D45_v4_pair/release/stl/D45v4_Right_part_vented.stl",
+          "sha256": "66237d624842518b3dd23a88222e817b0f40075aaf0c3db27cff8e60e76bef0b",
+          "bounds_mm": [
+            [
+              127.3,
+              10.21,
+              6
+            ],
+            [
+              202.15,
+              108.23,
+              85.91
+            ]
+          ]
+        },
+        {
+          "role": "supports",
+          "side": "Right",
+          "path": "/workspace/cad/case_resin_print/work/D45_v4_pair/release/stl/D45v4_Right_supports.stl",
+          "sha256": "b1dfd945ed652bb9676b8db641abff08f7f850ab0be4c2109b9883c4d5899a84",
+          "bounds_mm": [
+            [
+              117.8,
+              9.58,
+              0
+            ],
+            [
+              200.31,
+              113.3,
+              81.54
+            ]
+          ]
+        }
+      ],
+      "pose": {
+        "as_printed": "all four files are in plate coordinates; import without moving",
+        "yaw_right_deg": 102,
+        "yaw_left": "mirror of Right (-102 deg in the mirrored frame)",
+        "left_assembly_xy_bounds_mm": [
+          [
+            16.73,
+            9.58
+          ],
+          [
+            101.08,
+            113.3
+          ]
+        ],
+        "right_assembly_xy_bounds_mm": [
+          [
+            117.8,
+            9.58
+          ],
+          [
+            202.15,
+            113.3
+          ]
+        ],
+        "pose_exact": true,
+        "pose_source": "/workspace/cad/case_resin_print/work/D45_v4_pair/release/placement_v4.json and README.txt"
+      },
+      "plate_layout": "double plate, Left and Right halves side by side",
+      "sources": [
+        "/workspace/cad/JOB_METRICS.md line 585",
+        "/workspace/cad/case_resin_print/work/D45_v4_pair/release/README.txt"
+      ]
+    }
+  ],
+  "matched_pair": {
+    "ids": [
+      "d45v3_centered_fail",
+      "d45_rotated_offcenter_pass"
+    ],
+    "note": "Same D45 part and supports: fails centered, passes rotated about 90 deg and off to the side."
+  },
+  "separation_rule": "A peel engine passes the benchmark when it ranks both fails (d45v3_centered_fail, autosupport_right_fail) as higher risk than both passes (d45_rotated_offcenter_pass, d45v4_double_plate_pass), and flags the autosupport failure without flagging D45 v4."
+}

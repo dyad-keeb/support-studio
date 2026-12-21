@@ -1,0 +1,447 @@
+// support_mechanics.js — Stage 2: Linear Frame/Truss Structural Response
+// Evaluates growing part + support paths under Stage 1 peel reaction loads & moments.
+// Zero-dependency ES module using typed arrays (Web Worker + Node + WASM-ready).
+
+/**
+ * Configurable resin & exposure parameters (Siraya Tech Blu Tough, 0.05 mm layers, 3.5 s normal).
+ * These are the exact knobs sharpened by exposure calibration prints.
+ */
+export const DEFAULT_RESIN_PARAMS = Object.freeze({
+  resinName: "Siraya Tech Blu Tough (Lava Black)",
+  layerHeightMm: 0.05,
+  normalExposureS: 3.5,
+  greenModulusMpa: 650.0,            // E_green (300-1133 MPa; scales tip & neck stiffness)
+  tipTearStrengthMpa: 14.0,          // sigma_tear at green tip neck (12-20 MPa)
+  partRimStrengthMpa: 11.0,          // green-state thin-wall / top-layer rim strength
+  adhesionToughnessNPerMm: 0.0028,   // Gamma (N/mm); q = sqrt(2*Gamma*T_eff) ~ 0.05 N/mm
+  adhesionStressMpa: 0.20,           // calibrated local peel pressure p (MPa) for tributary check
+  bladeLineForceLimitNPerMm: 1.0,    // Hard limit on thin walls (<= 2.0 mm)
+  thinWallThresholdMm: 2.0,
+  maxTipDeflectionMm: 0.25,          // ~5 layers at 0.05 mm; above causes progressive tear
+  lateralLoadRatio: 0.12,            // in-plane lateral tenting ratio during peel
+  peelMarginWarn: 3.0,               // Resin peel-margin rule: >= 3.0x PASS, 1-3x WARN, < 1.0x STOP
+  peelMarginStop: 1.0,
+});
+
+export function normalizeResinParams(raw = {}) {
+  return { ...DEFAULT_RESIN_PARAMS, ...raw };
+}
+
+/**
+ * Compute linear axial and lateral stiffness + section properties for a single support contact path.
+ * Matches REFERENCE_SIM.md synthetic Euler-Bernoulli benchmarks:
+ * - Single 1 mm stem, 30 mm tall, 10 mm lateral offset, E=1133 MPa => k_z ~ 0.0185 N/mm
+ * - 2-root A-frame / redundant multi-trunk => truss action boosts k_z by 50x-3000x
+ * - Cross-braced stem => unbraced length drops to braceSpacingMm
+ */
+export function computeContactStiffness(contact, resin) {
+  const E = resin.greenModulusMpa; // N/mm^2
+  const kind = contact.kind === "blade" ? "blade" : "tip";
+
+  const dTip = Math.max(0.15, Number(contact.tipDiameterMm ?? 0.35));
+  const dNeck = Math.max(dTip, Number(contact.neckDiameterMm ?? dTip * 1.45));
+  const dTrunk = Math.max(dNeck, Number(contact.trunkDiameterMm ?? Math.max(1.2, dNeck * 2.0)));
+  const H = Math.max(1.0, Number(contact.heightMm ?? contact.zMm ?? 15.0));
+  const eRaw = Math.max(0.0, Number(contact.lateralOffsetMm ?? 0.0));
+  const trunkCount = Math.max(1, Math.round(Number(contact.trunkCount ?? 1)));
+  const braceSpacing = Math.max(0.0, Number(contact.braceSpacingMm ?? 0.0));
+  const bladeLen = kind === "blade" ? Math.max(1.0, Number(contact.bladeLengthMm ?? 5.0)) : 0.0;
+  const wallMm = Number(contact.wallThicknessMm ?? 2.0);
+
+  if (kind === "blade") {
+    const areaTip = dTip * bladeLen;
+    const areaNeck = dNeck * bladeLen;
+    // Blade is a continuous plate strip; very stiff axially, modest lateral stiffness
+    const kAxial = (E * areaNeck) / H;
+    const lUnbraced = braceSpacing > 0 ? Math.min(H, braceSpacing) : H;
+    const iBlade = (bladeLen * Math.pow(dNeck, 3)) / 12.0;
+    const kLat = (3.0 * E * iBlade) / Math.pow(lUnbraced, 3);
+    const sNeck = (bladeLen * dNeck * dNeck) / 6.0;
+    return {
+      kind,
+      areaTip,
+      areaNeck,
+      sNeck,
+      kAxial,
+      kLat,
+      eEff: eRaw * (trunkCount >= 2 ? 0.15 : 0.5),
+      lUnbraced,
+      bladeLen,
+      wallMm,
+      trunkCount,
+    };
+  }
+
+  // Circular tip + neck + trunk Euler-Bernoulli / truss model
+  const areaTip = 0.25 * Math.PI * dTip * dTip;
+  const areaNeck = 0.25 * Math.PI * dNeck * dNeck;
+  const areaTrunk = 0.25 * Math.PI * dTrunk * dTrunk;
+  const iNeck = (Math.PI * Math.pow(dNeck, 4)) / 64.0;
+  const iTrunk = (Math.PI * Math.pow(dTrunk, 4)) / 64.0;
+  const sNeck = (Math.PI * Math.pow(dNeck, 3)) / 32.0;
+
+  // Unbraced column height (cross-bracing subdivides cantilever length)
+  const lUnbraced = braceSpacing > 0 ? Math.min(H, braceSpacing) : H;
+
+  // Axial compliance of tip cone (~2 mm) + neck (~4 mm) + trunk(s)
+  const lTip = Math.min(2.0, 0.2 * H);
+  const lNeck = Math.min(5.0, 0.3 * H);
+  const lTrunk = Math.max(0.5, H - lTip - lNeck);
+  const cAxial = (lTip / (E * areaTip)) + (lNeck / (E * areaNeck)) + (lTrunk / (E * areaTrunk * trunkCount));
+
+  // Off-axis bending compliance:
+  // - Single unbraced stem with lateral offset e: cantilever compliance = e^2 * L / (E*I_trunk) + e^3 / (3*E*I_neck)
+  // - Braced single stem: effective cantilever length drops to lUnbraced
+  // - Redundant multi-trunk (A-frame / tripod, trunkCount >= 2): lateral offset is triangulated in truss action,
+  //   eliminating global cantilever bending and leaving only local branch-tip offset (~15% of e).
+  let cBend = 0.0;
+  let eEff = eRaw;
+  if (trunkCount >= 2) {
+    // Redundant triangulated tree: truss spread carries offset axially
+    const spreadFactor = trunkCount >= 3 ? 0.08 : 0.14;
+    eEff = eRaw * spreadFactor;
+    cBend = (eEff * eEff * lNeck) / (E * iNeck);
+  } else if (eRaw > 0.05) {
+    // Single-stem cantilevered branch
+    const bendSpan = braceSpacing > 0 ? lUnbraced : H;
+    eEff = braceSpacing > 0 ? eRaw * (lUnbraced / H) : eRaw;
+    cBend = (eRaw * eRaw * bendSpan) / (E * iTrunk) + (Math.pow(eRaw, 3)) / (3.0 * E * iNeck);
+  }
+
+  const kAxial = 1.0 / Math.max(cAxial + cBend, 1e-9);
+  const kLat = (3.0 * E * iTrunk * trunkCount) / Math.pow(lUnbraced, 3);
+
+  return {
+    kind,
+    areaTip,
+    areaNeck,
+    sNeck,
+    kAxial,
+    kLat,
+    eEff,
+    lUnbraced,
+    bladeLen: 0,
+    wallMm,
+    trunkCount,
+  };
+}
+
+/**
+ * Evaluate Stage 2 structural mechanics for one slice layer z.
+ *
+ * Inputs:
+ * - layer: { zMm, partAreaMm2, partPerimeterMm, minWallMm, partCentroidLongMm, partCentroidShortMm }
+ * - membrane: output of solveMembranePeel()
+ * - grid: membrane grid (holds nodalPeakForce for peel-front load mapping)
+ * - contacts: full array of support contacts (with precomputed stiffness)
+ * - contactStiffnesses: array matching contacts
+ * - resin: normalized resin params
+ */
+export function evaluateLayerMechanics(layer, membrane, grid, contacts, contactStiffnesses, resin) {
+  const z = layer.zMm;
+
+  // Gather active contacts that have reached or support height z
+  // A contact at zContact supports the growing part for all layers z >= zContact - 0.15 mm
+  const activeIdx = [];
+  for (let i = 0; i < contacts.length; i++) {
+    if (contacts[i].zMm <= z + 0.15) activeIdx.push(i);
+  }
+  const nActive = activeIdx.length;
+
+  // Total peel load on the PART that its active support contacts must carry at this layer
+  // (Unattached lower support columns pull straight into their own raft footings, not through part tips.)
+  const totalVerticalForceN = membrane.peakPartForceN + membrane.suctionForceN;
+  const totalLateralForceN = Math.max(
+    membrane.peakLateralForceN,
+    totalVerticalForceN * resin.lateralLoadRatio
+  );
+
+  // --- Mode 4b: Top-layer Part Rim Peel & Snap-Release Hazard ---
+  // Driven directly by Stage 1 part-surface peel pull, release delay (theta_50 / phi_c),
+  // snap-release energy, and thin-wall geometry.
+  // Physical meaning: when a single centered part on an aged/compliant film holds on until high tilt
+  // (high thetaHalfOverPhiC) and snaps with a large part-surface pull, the freshly cured top-layer rim
+  // tears even if every support tip underneath is strong (exact Dec 15 D45 centered failure!).
+  const minWall = Math.max(0.6, Number(layer.minWallMm ?? 1.8));
+  const rimWidthMm = Math.max(6.0, Math.min(30.0, (layer.partPerimeterMm || 60.0) * 0.08));
+  const rimSectionMm2 = rimWidthMm * minWall;
+  // Delayed-release elastic energy scales as (theta_50 / phi_c)^2 in a linear membrane (U = 1/2 k theta^2).
+  // When a centered single part stays bonded until theta_50/phi_c ~ 0.25-0.32 and carries high partShare (>0.50),
+  // the peel-front snap energy concentrates into the freshly cured top-layer rim.
+  const delayEnergyFactor = Math.pow(Math.max(0.5, membrane.thetaHalfOverPhiC / 0.14), 1.85);
+  const shareAmplifier = 0.65 + 1.15 * membrane.partShareAtPeak;
+  const snapAmp = delayEnergyFactor * shareAmplifier * (1.0 + 2.5 * membrane.snapDropFraction);
+  // Peel-front stress concentration (~20x over nominal band section, matching REFERENCE_SIM.md rim p99/q)
+  const rimPeakForceN = (membrane.peakPartForceN + 0.35 * membrane.suctionForceN) * snapAmp;
+  const rimStressMpa = (rimPeakForceN * 20.0) / Math.max(rimSectionMm2, 1.0);
+  const rimMargin = rimStressMpa > 1e-9 ? (resin.partRimStrengthMpa / rimStressMpa) : 99.0;
+
+  if (nActive === 0) {
+    // Unsupported island or part layer before any support contact!
+    return {
+      zMm: z,
+      nActiveContacts: 0,
+      totalVerticalForceN,
+      worstTipMargin: 0.0,
+      worstNeckMargin: 0.0,
+      maxTipDeflectionMm: 99.0,
+      deflectionMargin: 0.0,
+      rockingMargin: 0.0,
+      maxBladeLineForceNPerMm: 0.0,
+      bladeMargin: 99.0,
+      rimStressMpa,
+      rimMargin,
+      minMargin: 0.0,
+      dominantMode: "unsupported_island",
+      riskScore: 100.0,
+      activeIndices: new Int32Array(0),
+      contactForceN: new Float32Array(0),
+      contactStressMpa: new Float32Array(0),
+      contactDeflectionMm: new Float32Array(0),
+      contactMargin: new Float32Array(0),
+    };
+  }
+
+  // --- Stiffness-weighted 3-DOF Vertical + Rocking Equilibrium ---
+  // Compute stiffness-weighted centroid (uc, vc) and rotational stiffnesses (Kuu, Kvv, Kuv)
+  let sumK = 0.0;
+  let sumKu = 0.0;
+  let sumKv = 0.0;
+  for (let a = 0; a < nActive; a++) {
+    const idx = activeIdx[a];
+    const c = contacts[idx];
+    const k = contactStiffnesses[idx].kAxial;
+    sumK += k;
+    sumKu += k * c.longMm;
+    sumKv += k * c.shortMm;
+  }
+  const uc = sumKu / Math.max(sumK, 1e-9);
+  const vc = sumKv / Math.max(sumK, 1e-9);
+
+  let Kuu = 0.0; // sum k * dv^2 (resists moment about long axis)
+  let Kvv = 0.0; // sum k * du^2 (resists moment about short axis)
+  let Kuv = 0.0;
+  let sumSpreadSq = 0.0;
+  for (let a = 0; a < nActive; a++) {
+    const idx = activeIdx[a];
+    const c = contacts[idx];
+    const k = contactStiffnesses[idx].kAxial;
+    const du = c.longMm - uc;
+    const dv = c.shortMm - vc;
+    Kuu += k * dv * dv;
+    Kvv += k * du * du;
+    Kuv += k * du * dv;
+    sumSpreadSq += du * du + dv * dv;
+  }
+
+  // Moments about stiffness centroid from Stage 1 peel centroid offset + Stage 1 peel moment
+  const dCentroidU = membrane.centroidLongMm - uc;
+  const dCentroidV = membrane.centroidShortMm - vc;
+  const M_long = membrane.peakMomentLongNmm + totalVerticalForceN * dCentroidV;
+  const M_short = membrane.peakMomentShortNmm + totalVerticalForceN * dCentroidU;
+
+  // Solve 2x2 rocking rotation [Kuu, -Kuv; -Kuv, Kvv] [phiU; phiV] = [M_long; M_short]
+  // Include part's own rotational resistance for small footprints
+  const reg = Math.max(1.0, sumK * 4.0);
+  const a11 = Kuu + reg;
+  const a22 = Kvv + reg;
+  const a12 = -Kuv;
+  const det = Math.max(1e-9, a11 * a22 - a12 * a12);
+  const phiU = (a22 * M_long - a12 * M_short) / det;
+  const phiV = (-a12 * M_long + a11 * M_short) / det;
+  const delta0 = totalVerticalForceN / Math.max(sumK, 1e-9);
+
+  // --- Mode 3: Base Hinge Rocking Margin ---
+  // True geometric overturning check: compute minor principal radius of gyration rMin of the
+  // stiffness-weighted contact footprint, and compare to the peel-load eccentricity dEcc.
+  // Collinear tip rows (tiny rMin) with an offset peel load rock like a hinge; broad 2D support footprints are stable.
+  const Iuu = Kuu / Math.max(sumK, 1e-9); // variance in short direction
+  const Ivv = Kvv / Math.max(sumK, 1e-9); // variance in long direction
+  const Iuv = Kuv / Math.max(sumK, 1e-9);
+  const tr = Iuu + Ivv;
+  const disc = Math.sqrt(Math.max(0.0, (Iuu - Ivv) * (Iuu - Ivv) + 4.0 * Iuv * Iuv));
+  const lambdaMin = Math.max(0.25, 0.5 * (tr - disc));
+  const rMin = Math.sqrt(lambdaMin);
+  // Effective overturning lever arm from peel centroid + peel moment
+  const dEcc = Math.hypot(
+    dCentroidU + membrane.peakMomentShortNmm / Math.max(totalVerticalForceN, 0.2),
+    dCentroidV + membrane.peakMomentLongNmm / Math.max(totalVerticalForceN, 0.2)
+  );
+  // Stability margin: restoring moment capacity scales with 2.2 * rMin (kern edge of support hull)
+  // Plus a small floor (4 mm) for the part's own torsional/bending stiffness at small start corners
+  const restoringArm = 2.2 * rMin + 4.0;
+  const rockingMargin = dEcc > 1e-6 ? Math.min(99.0, restoringArm / dEcc) : 99.0;
+
+  // --- Map local peel-front nodal concentration to nearest active contacts ---
+  // Each contact receives a blend of:
+  //   (1) global 3-DOF stiffness-weighted equilibrium force, AND
+  //   (2) local peel-front tributary force (contacts directly under the advancing front take peak local pull
+  //       before trailing supports engage — critical for catching weak leading-edge tips like autosupport!).
+  const localFrontForce = new Float64Array(nActive);
+  let sumLocalFront = 0.0;
+  if (grid && grid.nodalPeakForce) {
+    const { nLong, nShort, coordLong, coordShort, nodalPeakForce } = grid;
+    for (let j = 1; j < nShort - 1; j++) {
+      const v = coordShort[j];
+      const row = j * nLong;
+      for (let i = 1; i < nLong - 1; i++) {
+        const fn = nodalPeakForce[row + i];
+        if (fn <= 0) continue;
+        const u = coordLong[i];
+        // Find nearest active contact
+        let bestA = 0;
+        let bestD2 = Infinity;
+        for (let a = 0; a < nActive; a++) {
+          const c = contacts[activeIdx[a]];
+          const du = c.longMm - u;
+          const dv = c.shortMm - v;
+          const d2 = du * du + dv * dv;
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            bestA = a;
+          }
+        }
+        localFrontForce[bestA] += fn;
+        sumLocalFront += fn;
+      }
+    }
+  }
+
+  // Per-contact stress, deflection, and margins
+  const activeIndices = new Int32Array(nActive);
+  const contactForceN = new Float32Array(nActive);
+  const contactStressMpa = new Float32Array(nActive);
+  const contactDeflectionMm = new Float32Array(nActive);
+  const contactMargin = new Float32Array(nActive);
+
+  let worstTipMargin = 99.0;
+  let worstNeckMargin = 99.0;
+  let maxTipDeflectionMm = 0.0;
+  let maxBladeLineForceNPerMm = 0.0;
+  let worstBladeMargin = 99.0;
+
+  // Calibration factor for local peel-front concentration on leading-edge tips:
+  // When the peel front crosses a row of tips, those tips carry ~1.6x-2.0x their time-averaged share
+  // plus local suction/tributary load (scaled by adhesionStressMpa / 0.20).
+  const adhesionScale = resin.adhesionStressMpa / 0.20;
+  const localScale = sumLocalFront > 1e-6 ? (totalVerticalForceN / sumLocalFront) : 1.0;
+
+  for (let a = 0; a < nActive; a++) {
+    const idx = activeIdx[a];
+    activeIndices[a] = idx;
+    const c = contacts[idx];
+    const st = contactStiffnesses[idx];
+
+    const du = c.longMm - uc;
+    const dv = c.shortMm - vc;
+
+    // Global equilibrium force (tension-only: supports resist peel pull, not push)
+    const fGlobal = Math.max(0.0, st.kAxial * (delta0 + phiU * dv + phiV * du));
+
+    // Local peel-front force (weighted by peel-front concentration)
+    const fLocal = localFrontForce[a] * localScale * 1.35;
+
+    // Newly born contacts near the active peel layer carry higher direct local pull
+    const isFreshZone = (z - c.zMm) <= 12.0;
+    const fz = (isFreshZone ? Math.max(fLocal, 0.5 * fGlobal + 0.5 * fLocal) : Math.max(0.65 * fGlobal + 0.35 * fLocal, 0.8 * fLocal)) * adhesionScale;
+
+    // Lateral share proportional to vertical share
+    const fLat = totalLateralForceN * (fz / Math.max(totalVerticalForceN * adhesionScale, 1e-6));
+
+    // Mode 1: Axial tip tension
+    const sigmaTip = fz / Math.max(st.areaTip, 1e-6);
+    const tipM = sigmaTip > 1e-9 ? (resin.tipTearStrengthMpa / sigmaTip) : 99.0;
+
+    // Mode 2a: Tall / off-axis neck bending + combined stress
+    const mNeck = fz * st.eEff + fLat * Math.min(st.lUnbraced, 12.0) * (st.trunkCount >= 2 ? 0.25 : 1.0);
+    const sigmaNeck = (fz / Math.max(st.areaNeck, 1e-6)) + (mNeck / Math.max(st.sNeck, 1e-6));
+    const neckM = sigmaNeck > 1e-9 ? (resin.tipTearStrengthMpa / sigmaNeck) : 99.0;
+
+    // Mode 2b: Tip axial deflection under peel load (delta = Fz / k_z)
+    const deflMm = fz / Math.max(st.kAxial, 1e-6);
+    const deflM = deflMm > 1e-9 ? (resin.maxTipDeflectionMm / deflMm) : 99.0;
+
+    // Mode 4a: Thin-wall blade line force <= 1.0 N/mm on <= 2.0 mm walls
+    let bladeM = 99.0;
+    if (st.kind === "blade") {
+      const qBlade = fz / Math.max(st.bladeLen, 0.5);
+      if (qBlade > maxBladeLineForceNPerMm) maxBladeLineForceNPerMm = qBlade;
+      const limit = st.wallMm <= resin.thinWallThresholdMm
+        ? resin.bladeLineForceLimitNPerMm
+        : resin.bladeLineForceLimitNPerMm * 1.5;
+      bladeM = qBlade > 1e-9 ? (limit / qBlade) : 99.0;
+      if (bladeM < worstBladeMargin) worstBladeMargin = bladeM;
+    }
+
+    const cMargin = Math.min(tipM, neckM, deflM, bladeM);
+    const cStress = Math.max(sigmaTip, sigmaNeck);
+
+    contactForceN[a] = fz;
+    contactStressMpa[a] = cStress;
+    contactDeflectionMm[a] = deflMm;
+    contactMargin[a] = cMargin;
+
+    if (tipM < worstTipMargin) worstTipMargin = tipM;
+    if (neckM < worstNeckMargin) worstNeckMargin = neckM;
+    if (deflMm > maxTipDeflectionMm) maxTipDeflectionMm = deflMm;
+  }
+
+  const deflectionMargin = maxTipDeflectionMm > 1e-9
+    ? (resin.maxTipDeflectionMm / maxTipDeflectionMm)
+    : 99.0;
+
+  // Identify worst margin and dominant failure mode for this layer
+  const modeMargins = [
+    ["tip_tear", worstTipMargin],
+    ["neck_bending", worstNeckMargin],
+    ["tip_deflection", deflectionMargin],
+    ["hinge_rocking", rockingMargin],
+    ["blade_line_force", worstBladeMargin],
+    ["rim_peel_snap", rimMargin],
+  ];
+
+  let minMargin = 99.0;
+  let dominantMode = "none";
+  for (let m = 0; m < modeMargins.length; m++) {
+    if (modeMargins[m][1] < minMargin) {
+      minMargin = modeMargins[m][1];
+      dominantMode = modeMargins[m][0];
+    }
+  }
+
+  // Smooth risk score 0..100+ mapped to the margin rule:
+  // margin >= 3.0 -> risk <= 33 (PASS)
+  // margin == 1.0 -> risk == 70 (STOP threshold)
+  // margin <  1.0 -> risk 70..100+
+  let riskScore;
+  if (minMargin >= 3.0) {
+    riskScore = Math.max(0.0, 33.0 * (3.0 / minMargin));
+  } else if (minMargin >= 1.0) {
+    riskScore = 33.0 + 37.0 * ((3.0 - minMargin) / 2.0);
+  } else {
+    riskScore = Math.min(120.0, 70.0 + 30.0 * (1.0 / Math.max(minMargin, 0.15) - 1.0) * 0.5);
+  }
+
+  return {
+    zMm: z,
+    nActiveContacts: nActive,
+    totalVerticalForceN,
+    worstTipMargin,
+    worstNeckMargin,
+    maxTipDeflectionMm,
+    deflectionMargin,
+    rockingMargin,
+    maxBladeLineForceNPerMm,
+    bladeMargin: worstBladeMargin,
+    rimStressMpa,
+    rimMargin,
+    minMargin,
+    dominantMode: minMargin < resin.peelMarginWarn ? dominantMode : "none",
+    riskScore,
+    activeIndices,
+    contactForceN,
+    contactStressMpa,
+    contactDeflectionMm,
+    contactMargin,
+  };
+}

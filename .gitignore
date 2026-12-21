@@ -1,0 +1,6 @@
+node_modules/
+tests/downloads/
+tests/*.png
+tests/phase0_results.txt
+*.log
+.DS_Store

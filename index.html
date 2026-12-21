@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Support Studio</title>
+<link rel="stylesheet" href="style.css">
+<script type="importmap">
+{ "imports": { "three": "./vendor/three/three.module.js" } }
+</script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="title">Support Studio</span><span class="phase">Phase 0 preview</span></div>
+  <div class="topactions">
+    <label class="sel">Printer
+      <select id="printerSel"></select>
+    </label>
+    <button class="btn secondary" id="sampleBtn">Load sample</button>
+    <label class="btn secondary file">Open STL<input type="file" id="fileIn" accept=".stl" multiple></label>
+    <button class="btn primary" id="exportBtn" disabled>Export STL</button>
+  </div>
+</header>
+
+<main class="layout">
+  <aside class="panel side">
+    <section>
+      <h2>Objects</h2>
+      <ul id="objList" class="objlist"><li class="empty">No model loaded. Drop an STL on the view, or use Load sample.</li></ul>
+      <div class="row3">
+        <button class="btn secondary" id="dupBtn" disabled>Duplicate</button>
+        <button class="btn secondary" id="delBtn" disabled>Remove</button>
+        <button class="btn secondary" id="clearBtn" disabled>Clear all</button>
+      </div>
+    </section>
+
+    <section>
+      <h2>Transform</h2>
+      <div class="grid3">
+        <label>Rotate X (deg)<input type="number" id="rotX" step="1" value="0"></label>
+        <label>Rotate Y (deg)<input type="number" id="rotY" step="1" value="0"></label>
+        <label>Rotate Z (deg)<input type="number" id="rotZ" step="1" value="0"></label>
+        <label>Move X (mm)<input type="number" id="posX" step="1" value="0"></label>
+        <label>Move Y (mm)<input type="number" id="posY" step="1" value="0"></label>
+        <label>Move Z (mm)<input type="number" id="posZ" step="1" value="0"></label>
+      </div>
+      <div class="row3">
+        <button class="btn secondary" id="dropBtn" disabled>Drop to plate</button>
+        <button class="btn secondary" id="centerBtn" disabled>Center</button>
+        <button class="btn secondary" id="resetBtn" disabled>Reset pose</button>
+      </div>
+      <p class="hint">Move X, Y, Z is the offset from the position the file was loaded at. Rotate Z turns the part on the plate.</p>
+    </section>
+
+    <section>
+      <h2>Slice</h2>
+      <div class="grid2">
+        <label>Layer height (mm)<input type="number" id="layerH" step="0.01" min="0.01" value="0.05"></label>
+        <label>Overhang angle (deg)<input type="number" id="overhangAng" step="1" min="1" max="89" value="45"></label>
+      </div>
+      <label class="chk"><input type="checkbox" id="showOverhang" checked> Highlight overhang faces</label>
+      <label class="chk"><input type="checkbox" id="showSupports" checked> Show supports</label>
+      <p class="status" id="sliceStatus">Load a model to slice it.</p>
+    </section>
+
+    <section>
+      <h2>Plate</h2>
+      <dl class="kv" id="plateInfo"></dl>
+    </section>
+
+    <section id="peelPanel" data-phase="2">
+      <h2>Peel risk</h2>
+      <p class="hint" id="peelPlaceholder">The peel simulation arrives in Phase 2. Its per-layer risk will show on the chart and its stress map on the model.</p>
+    </section>
+  </aside>
+
+  <section class="stage">
+    <div class="viewport" id="viewport">
+      <canvas id="view3d"></canvas>
+      <div class="dropmsg" id="dropMsg" hidden>Drop STL files to load</div>
+      <div class="viewlabel" id="viewLabel"></div>
+    </div>
+    <div class="panel bottom">
+      <div class="scrub">
+        <div class="scrubhead">
+          <span>Layer <b id="layerIdx">-</b> of <span id="layerCount">-</span></span>
+          <span>Z <b id="layerZ">-</b> mm</span>
+          <span>Area <b id="layerArea">-</b> mm2</span>
+          <span>Regions <b id="layerRegions">-</b></span>
+          <span>Islands <b id="layerIslands">-</b></span>
+        </div>
+        <input type="range" id="layerSlider" min="0" max="0" value="0" disabled>
+      </div>
+      <div class="charts">
+        <div class="chartbox"><div class="charttitle">Slice at layer</div><canvas id="slice2d"></canvas></div>
+        <div class="chartbox wide"><div class="charttitle">Cross-sectional area vs height</div><canvas id="areaChart"></canvas></div>
+      </div>
+      <dl class="summary" id="summary"></dl>
+    </div>
+  </section>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>
