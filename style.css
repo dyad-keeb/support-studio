@@ -74,3 +74,18 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;heigh
   .summary{grid-template-columns:repeat(2,1fr)}
 }
 @media (max-width:860px) and (orientation:landscape){.viewport{height:70vh}}
+/* inspector tabs */
+.tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:2px;padding:2px;margin:10px 0 2px;background:#ececef;border-radius:9px;position:sticky;top:0;z-index:2}
+.tab{border:0;background:transparent;border-radius:7px;min-height:28px;font-size:13px;color:var(--muted);cursor:pointer;padding:3px 4px}
+.tab[aria-selected=true]{background:#fff;color:var(--ink);font-weight:500;box-shadow:0 1px 3px rgba(0,0,0,.12),0 0 0 .5px rgba(0,0,0,.04)}
+.tabpane[hidden]{display:none}
+.tagtarget{margin:12px 0 0}
+.btn.wide{width:100%}
+.row2{display:grid;grid-template-columns:repeat(2,1fr);gap:6px;margin-top:8px}
+#tagHost .ss-sel .ss-group:first-child{padding-top:8px}
+.overlaytag{position:absolute;right:14px;top:10px;font-size:12px;color:#5a5a5f;pointer-events:none}
+#peelTimelineHost{margin-top:2px}
+@media (max-width:860px){
+  .tab{min-height:36px;font-size:14px}
+  .side{padding-top:0}
+}

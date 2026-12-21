@@ -1,10 +1,13 @@
-// app.js - Support Studio Phase 0: viewer, plate, transforms, slicing, export.
+// app.js - Support Studio: viewer, plate, transforms, slicing, export, surface tagging (Phase 1), peel risk (Phase 2).
 // Printer frame: origin at the front-left LCD corner, +X right, +Y back (vat hinge), Z up. Units mm.
 import * as THREE from 'three';
 import { OrbitControls } from './vendor/three/controls/OrbitControls.js';
 import { PRINTERS, LCD_MM, DEFAULT_PRINTER_ID } from './presets.js';
 import { saveSession, loadSession, clearSession } from './session.js';
 import { parseSTL, writeBinarySTL, boundsOf, transformPositions, createSliceRunner } from './slicer.js';
+import { buildSelectionMesh, rleEncodeTags, rleDecodeTags } from './selection_engine.js';
+import { createSelectionUI, applyTagColorsToGeometry } from './selection_ui.js';
+import { createPeelUI, MARGIN_COLORS } from './peel_ui.js';
 
 const $ = (id) => document.getElementById(id);
 const DEG = Math.PI / 180;
@@ -93,20 +96,126 @@ sliceLines.renderOrder = 5;
 sliceLines.visible = false;
 scene.add(sliceLines);
 
-// Phase 2 hook: 3D heatmap overlay. colors is a Float32Array of rgb per vertex (same order as the object's positions).
-const heatmap = {
-  set(objectId, colors) {
-    const o = state.objects.find((q) => q.id === objectId);
-    if (!o) return;
-    o.mesh.geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-    o.heatmap = true;
-    requestRender();
-  },
-  clear() {
-    for (const o of state.objects) { setBaseColors(o); o.heatmap = false; }
-    requestRender();
-  },
-};
+// ---------------------------------------------------------------- vertex-color overlay manager
+// Overhangs (Pose), surface tags (Tag) and the peel stress heatmap (Peel) all write per-vertex colors on the part.
+// Exactly one mode paints at a time; 'plain' restores the studio white part. Supports always stay warm orange.
+const overlay = { mode: 'overhangs', tagPreview: null, peel: null, peelZ: null };
+const OVERLAY_LABEL = { overhangs: 'Overhang faces', tags: 'Surface tags', peel: 'Peel stress', plain: '' };
+
+function lin(hex) { return new THREE.Color(hex); }
+const PEEL_BAND = { pass: lin(MARGIN_COLORS.pass), warn: lin(MARGIN_COLORS.warn), stop: lin(MARGIN_COLORS.stop) };
+function peelBandOf(m) { return !Number.isFinite(m) ? null : m >= 3 ? 'pass' : m >= 1 ? 'warn' : 'stop'; }
+
+function fillFlat(col, n, c) { for (let v = 0; v < n; v++) { col[v * 3] = c.r; col[v * 3 + 1] = c.g; col[v * 3 + 2] = c.b; } }
+
+function paintOverhangs(o, col) {
+  const base = lin(o.role === 'support' ? COLORS.support : COLORS.part);
+  const over = lin(COLORS.overhang);
+  const showOver = $('showOverhang').checked && o.role === 'part' && o.overhangMask;
+  const n = o.positions.length / 3;
+  for (let v = 0; v < n; v++) {
+    const c = showOver && o.overhangMask[Math.floor(v / 3)] ? over : base;
+    col[v * 3] = c.r; col[v * 3 + 1] = c.g; col[v * 3 + 2] = c.b;
+  }
+}
+
+// Peel stress on the part: each vertex takes the margin color of nearby support contacts. Contacts close to the
+// scrubbed Z weigh more, so scrubbing the timeline moves the colored band up and down the part.
+// Contacts are binned on a 2D grid so each vertex only checks contacts within reach (fast on 450k-face parts).
+function contactGrid(c, cell) {
+  if (c._grid && c._grid.cell === cell) return c._grid;
+  const map = new Map();
+  const key = (ix, iy) => ix * 100003 + iy;
+  for (let k = 0; k < c.count; k++) {
+    const ix = Math.floor(c.longMm[k] / cell), iy = Math.floor(c.shortMm[k] / cell), kk = key(ix, iy);
+    if (!map.has(kk)) map.set(kk, []);
+    map.get(kk).push(k);
+  }
+  const g = { cell, map, key };
+  try { Object.defineProperty(c, '_grid', { value: g, writable: true, configurable: true }); } catch (e) { /* ignore */ }
+  return g;
+}
+
+function paintPeelPart(o, col) {
+  const base = lin(COLORS.part);
+  const n = o.positions.length / 3;
+  fillFlat(col, n, base);
+  const res = overlay.peel;
+  const c = res && res.contacts;
+  if (!c || !c.count) return;
+  const wp = worldPositions(o);
+  const zSel = overlay.peelZ === null ? NaN : overlay.peelZ;
+  const reach = 7, zReach = 6, r2 = reach * reach;
+  const g = contactGrid(c, reach);
+  const cl = c.longMm, cs = c.shortMm, cz = c.zMm, cm = c.margin;
+  // one color per triangle (from its centroid), written to its three vertices
+  for (let t = 0; t + 2 < n; t += 3) {
+    const i0 = t * 3, i1 = i0 + 3, i2 = i0 + 6;
+    const x = (wp[i0] + wp[i1] + wp[i2]) / 3, y = (wp[i0 + 1] + wp[i1 + 1] + wp[i2 + 1]) / 3, z = (wp[i0 + 2] + wp[i1 + 2] + wp[i2 + 2]) / 3;
+    const ix = Math.floor(x / reach), iy = Math.floor(y / reach);
+    let bestW = 0, bestC = -1;
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+      const list = g.map.get((ix + dx) * 100003 + iy + dy);
+      if (list === undefined) continue;
+      for (let q = 0; q < list.length; q++) {
+        const k = list[q];
+        const ddx = x - cl[k], ddy = y - cs[k], dz = z - cz[k];
+        const d2 = ddx * ddx + ddy * ddy + 0.64 * dz * dz;
+        if (d2 >= r2) continue;
+        let w = 1 - Math.sqrt(d2) / reach;
+        if (zSel === zSel) { const a = Math.abs(cz[k] - zSel); w *= 0.25 + 0.75 * (a < zReach ? 1 - a / zReach : 0); }
+        if (w > bestW) { bestW = w; bestC = k; }
+      }
+    }
+    if (bestC < 0) continue;
+    const m = cm[bestC];
+    if (!Number.isFinite(m)) continue;
+    const tc = m >= 3 ? PEEL_BAND.pass : m >= 1 ? PEEL_BAND.warn : PEEL_BAND.stop;
+    const a = bestW * 0.9;
+    const rr = base.r + (tc.r - base.r) * a, gg = base.g + (tc.g - base.g) * a, bb = base.b + (tc.b - base.b) * a;
+    col[i0] = rr; col[i0 + 1] = gg; col[i0 + 2] = bb;
+    col[i1] = rr; col[i1 + 1] = gg; col[i1 + 2] = bb;
+    col[i2] = rr; col[i2 + 1] = gg; col[i2 + 2] = bb;
+  }
+}
+
+function setBaseColors(o) {
+  const geo = o.mesh.geometry;
+  const n = o.positions.length / 3;
+  o.mesh.material = o.role === 'support' ? supportMat : partMat;
+  const mode = overlay.mode;
+  if (mode === 'tags' && o.role === 'part' && o === tagTarget()) {
+    applyTagColorsToGeometry(geo, currentTags(o), { preview: overlay.tagPreview });
+    return;
+  }
+  let col = geo.getAttribute('color');
+  if (!col || col.count !== n || !(col.array instanceof Float32Array)) { col = new THREE.BufferAttribute(new Float32Array(n * 3), 3); geo.setAttribute('color', col); }
+  const arr = col.array;
+  if (o.role === 'support') fillFlat(arr, n, lin(COLORS.support));
+  else if (mode === 'overhangs') paintOverhangs(o, arr);
+  else if (mode === 'peel') paintPeelPart(o, arr);
+  else fillFlat(arr, n, lin(COLORS.part));
+  col.needsUpdate = true;
+}
+
+function applyOverlay() {
+  for (const o of state.objects) setBaseColors(o);
+  const label = OVERLAY_LABEL[overlay.mode] || '';
+  const tag = $('overlayTag');
+  if (tag) { tag.textContent = label; tag.hidden = !label || !state.objects.length; }
+  const st = $('overlayStatus');
+  if (st) st.textContent = label ? 'Showing: ' + label.toLowerCase() + '. Each tab shows its own colors.' : 'Plain studio colors.';
+  requestRender();
+}
+
+function setOverlayMode(mode) { overlay.mode = mode; applyOverlay(); }
+
+function overlayModeForTab(tab) {
+  if (tab === 'pose') return 'overhangs';
+  if (tab === 'tag') return 'tags';
+  if (tab === 'peel') return peelUI && peelUI.result && peelUI.elements.heatChk.checked ? 'peel' : 'plain';
+  return 'plain';
+}
 
 function buildPlate() {
   while (plateGroup.children.length) { const c = plateGroup.children.pop(); c.geometry?.dispose(); }
@@ -188,20 +297,6 @@ window.addEventListener('resize', resize);
 // ---------------------------------------------------------------- objects
 function roleFor(name) { return /support|raft/i.test(name) ? 'support' : 'part'; }
 
-function setBaseColors(o) {
-  const n = o.positions.length / 3;
-  const col = new Float32Array(n * 3);
-  const base = new THREE.Color(o.role === 'support' ? COLORS.support : COLORS.part);
-  const over = new THREE.Color(COLORS.overhang);
-  const showOver = $('showOverhang').checked && o.role === 'part' && o.overhangMask;
-  for (let v = 0; v < n; v++) {
-    const c = showOver && o.overhangMask[Math.floor(v / 3)] ? over : base;
-    col[v * 3] = c.r; col[v * 3 + 1] = c.g; col[v * 3 + 2] = c.b;
-  }
-  o.mesh.geometry.setAttribute('color', new THREE.BufferAttribute(col, 3));
-  o.mesh.material = o.role === 'support' ? supportMat : partMat;
-}
-
 function worldMatrix(o) {
   const u = o.user;
   // user rotation about the object's own center, then offset
@@ -266,6 +361,7 @@ async function loadFiles(files, { keepPose = true } = {}) {
   if (!keepPose) for (const o of loaded) dropToPlate(o);
   select(loaded[0].id);
   refreshList();
+  onObjectsChanged();
   scheduleSlice();
   scheduleSave();
 }
@@ -284,6 +380,7 @@ async function loadSample() {
   select(first.id);
   refreshList();
   defaultCamera();
+  onObjectsChanged();
   scheduleSlice();
   scheduleSave();
 }
@@ -295,6 +392,7 @@ function clearAll(reslice = true) {
   state.slice = null;
   refreshList();
   if (reslice) updateSliceUI();
+  onObjectsChanged();
   requestRender();
   scheduleSave();
 }
@@ -305,6 +403,7 @@ function select(id) {
   state.selected = id;
   refreshList();
   syncTransformInputs();
+  if (selectionUI) syncTagTarget();
 }
 
 function refreshList() {
@@ -359,11 +458,13 @@ function duplicateSelected() {
   const width = b.max[0] - b.min[0];
   let dx = width + 8;
   if (b.max[0] + dx > d.lcdLong && b.min[0] - dx >= 0) dx = -dx;
-  const copy = addObject(o.name.replace(/\.stl$/i, '') + ' copy.stl', o.positions, { role: o.role, base: o.base, user: o.user, sourceKey: o.sourceKey });
+  const copy = addObject(o.name.replace(/\.stl$/i, '') + ' copy.stl', o.positions.slice(), { role: o.role, base: o.base, user: o.user, sourceKey: o.sourceKey });
   copy.source = o.source;
+  if (o.faceTags) copy.faceTags = o.faceTags.slice();
   copy.user.offset[0] += dx;
   applyTransform(copy);
   select(copy.id);
+  onObjectsChanged();
   scheduleSlice();
 }
 
@@ -404,7 +505,7 @@ async function runSlice() {
   state.slice = res;
   for (const o of state.objects) o.overhangMask = null;
   for (const r of ranges) r.o.overhangMask = res.overhangMask.subarray(r.start, r.start + r.count);
-  for (const o of state.objects) if (!o.heatmap) setBaseColors(o);
+  applyOverlay();
   state.sliceLayer = Math.min(state.sliceLayer, Math.max(0, res.nLayers - 1));
   const slider = $('layerSlider');
   slider.max = Math.max(0, res.nLayers - 1);
@@ -596,6 +697,7 @@ async function saveNow() {
     overhangAngleDeg: state.overhangAngleDeg, showSupports: $('showSupports').checked, showOverhang: $('showOverhang').checked,
     sliceLayer: state.sliceLayer, selectedIndex: state.objects.findIndex((o) => o.id === state.selected),
     objects, sources,
+    tags: state.objects.map((o, i) => { const t = o === tagTarget() && selectionUI && selectionUI.mesh && selectionUI.mesh.positions === o.positions ? selectionUI.mesh.tags : o.faceTags; return t && t.some((v) => v) ? { index: i, nTris: t.length, runs: rleEncodeTags(t) } : null; }).filter(Boolean),
     camera: { position: camera.position.toArray(), target: controls.target.toArray() },
   };
   try { await saveSession(snap); saveCount++; state.lastSavedAt = snap.savedAt; return true; }
@@ -625,6 +727,8 @@ async function restoreSession() {
       else continue;
       const o = addObject(so.name, positions, { role: so.role, base: new THREE.Matrix4().fromArray(so.base), user: so.user, sourceKey: so.sourceKey });
       if (so.hasSource) o.source = snap.sources[so.sourceKey];
+      const tg = (snap.tags || []).find((q) => q.index === state.objects.length - 1);
+      if (tg && tg.nTris === o.triangles) { try { o.faceTags = rleDecodeTags(tg.runs, tg.nTris); } catch (e) { o.faceTags = null; } }
       first = first || o;
     }
     if (state.objects.length) select(state.objects[Math.max(0, snap.selectedIndex)]?.id ?? first.id);
@@ -633,6 +737,7 @@ async function restoreSession() {
     else defaultCamera();
     if (state.objects.length) scheduleSlice();
     state.restored = state.objects.length > 0;
+    onObjectsChanged();
   } finally { restoring = false; }
   return state.objects.length > 0;
 }
@@ -648,7 +753,17 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 const hooks = {
   onSlice: [],
   setPeelRisk(risk) { state.peelRisk = risk; drawChart(); },
-  heatmap,
+  heatmap: {
+    set(objectId, colors) {
+      // Supports keep their warm orange; the part carries the stress colors, painted by the overlay manager.
+      if (currentTab === 'peel' && peelUI && peelUI.result) { overlay.peel = peelUI.result; setOverlayMode('peel'); }
+    },
+    clear() {
+      overlay.peel = peelUI ? peelUI.result : null;
+      if (currentTab === 'peel') setOverlayMode(peelUI && peelUI.result && peelUI.elements.heatChk.checked ? 'peel' : 'plain');
+      else applyOverlay();
+    },
+  },
   getScene() {
     return {
       printer: state.printer, plate: plateDims(state.printer), layerHeight: state.layerHeight,
@@ -685,7 +800,7 @@ $('delBtn').onclick = () => {
   modelGroup.remove(o.mesh); o.mesh.geometry.dispose();
   state.objects = state.objects.filter((q) => q !== o);
   state.selected = state.objects[0]?.id ?? null;
-  refreshList(); syncTransformInputs(); scheduleSlice(); scheduleSave();
+  refreshList(); syncTransformInputs(); onObjectsChanged(); scheduleSlice(); scheduleSave();
 };
 $('dupBtn').onclick = () => { duplicateSelected(); scheduleSave(); };
 $('dropBtn').onclick = () => { for (const o of state.objects) dropToPlate(o); syncTransformInputs(); scheduleSlice(); scheduleSave(); };
@@ -694,7 +809,7 @@ $('resetBtn').onclick = () => { const o = selected(); if (!o) return; o.user = {
 for (const id of ['rotX', 'rotY', 'rotZ', 'posX', 'posY', 'posZ']) $(id).addEventListener('change', readTransformInputs);
 $('layerH').addEventListener('change', () => { state.layerHeight = Math.max(0.01, parseFloat($('layerH').value) || 0.05); scheduleSlice(); scheduleSave(); });
 $('overhangAng').addEventListener('change', () => { state.overhangAngleDeg = Math.min(89, Math.max(1, parseFloat($('overhangAng').value) || 45)); scheduleSlice(); scheduleSave(); });
-$('showOverhang').onchange = () => { for (const o of state.objects) if (!o.heatmap) setBaseColors(o); requestRender(); scheduleSave(); };
+$('showOverhang').onchange = () => { applyOverlay(); scheduleSave(); };
 $('showSupports').onchange = () => { for (const o of state.objects) applyTransform(o); scheduleSlice(); scheduleSave(); };
 $('layerSlider').addEventListener('input', () => { state.sliceLayer = +$('layerSlider').value; updateSliceUI(); scheduleSave(); });
 
@@ -714,6 +829,7 @@ const ray = new THREE.Raycaster();
 let downAt = null;
 renderer.domElement.addEventListener('pointerdown', (e) => { downAt = [e.clientX, e.clientY]; });
 renderer.domElement.addEventListener('pointerup', (e) => {
+  if (taggingActive()) return;
   if (!downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4) return;
   const r = renderer.domElement.getBoundingClientRect();
   const ndc = new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
@@ -733,6 +849,229 @@ restoreSession().then((ok) => {
   document.body.dataset.ready = '1';
 });
 
+
+// ---------------------------------------------------------------- tabs (inspector on desktop, stacked panel on phones)
+let currentTab = 'pose';
+let selectionUI = null;
+let peelUI = null;
+const TAB_IDS = { pose: 'tabPose', tag: 'tabTag', peel: 'tabPeel', export: 'tabExport' };
+
+function setTab(tab) {
+  if (!TAB_IDS[tab]) return;
+  currentTab = tab;
+  for (const b of document.querySelectorAll('#tabs .tab')) b.setAttribute('aria-selected', String(b.dataset.tab === tab));
+  for (const [k, id] of Object.entries(TAB_IDS)) $(id).hidden = k !== tab;
+  $('peelTimelineHost').hidden = tab !== 'peel';
+  if (tab !== 'tag') controls.enabled = true;
+  if (tab === 'tag' && selectionUI) { selectionUI.refresh(); applyPendingTags(); }
+  if (tab === 'peel' && peelUI) { peelUI.redraw(); overlay.peel = peelUI.result; }
+  setOverlayMode(overlayModeForTab(tab));
+  drawSlice2D(); drawChart();
+  requestRender();
+}
+$('tabs').addEventListener('click', (e) => { const b = e.target.closest('.tab'); if (b) setTab(b.dataset.tab); });
+
+// ---------------------------------------------------------------- Phase 1: surface tagging
+// Tags are per triangle of the part in its own frame, so they survive any pose change.
+let taggedPart = null;
+const adjacency = { lastMs: 0, builds: 0 };
+
+function tagTarget() {
+  const sel = selected();
+  if (sel && sel.role === 'part') return sel;
+  if (taggedPart && state.objects.includes(taggedPart)) return taggedPart;
+  return state.objects.find((o) => o.role === 'part') || null;
+}
+
+function ensureAdjacency(o) {
+  if (!o || o.role !== 'part') return null;
+  if (o.selMesh && o.selMesh.positions === o.positions) return o.selMesh;
+  const t0 = performance.now();
+  o.selMesh = buildSelectionMesh(o.positions);
+  adjacency.lastMs = performance.now() - t0;
+  adjacency.builds++;
+  return o.selMesh;
+}
+
+function currentTags(o) {
+  if (selectionUI && selectionUI.mesh && selectionUI.mesh.positions === o.positions) return selectionUI.mesh.tags;
+  return o.faceTags || null;
+}
+
+// Tags restored from the session wait on the object until the selection panel builds its mesh for that part.
+function applyPendingTags() {
+  const o = tagTarget();
+  if (!o || !selectionUI || !selectionUI.mesh || selectionUI.mesh.positions !== o.positions) return;
+  if (o.faceTags && o.faceTags.length === selectionUI.mesh.nTris && o.faceTags !== selectionUI.mesh.tags) {
+    const uiHasTags = selectionUI.mesh.tags.some((v) => v);
+    if (!uiHasTags) { selectionUI.mesh.setTags(o.faceTags); selectionUI.refresh(); }
+  }
+  o.faceTags = selectionUI.mesh.tags;
+}
+
+function syncTagTarget() {
+  const o = tagTarget();
+  if (o !== taggedPart) {
+    if (taggedPart && selectionUI && selectionUI.mesh && selectionUI.mesh.positions === taggedPart.positions) taggedPart.faceTags = selectionUI.mesh.tags.slice();
+    taggedPart = o;
+  }
+  if (o) ensureAdjacency(o);
+  const lbl = $('tagTarget');
+  if (lbl) lbl.textContent = o ? 'Tagging ' + o.name + ' (' + o.triangles.toLocaleString('en-US') + ' faces).' : 'Load a part to tag its surfaces.';
+  for (const id of ['saveProjBtn', 'loadProjBtn']) $(id).disabled = !o;
+  $('exportBtn2').disabled = !state.objects.length;
+  updateExportTagInfo();
+  if (selectionUI) { selectionUI.refresh(); applyPendingTags(); }
+  if (currentTab === 'tag') applyOverlay();
+}
+
+function updateExportTagInfo() {
+  const dl = $('exportTagInfo');
+  if (!dl) return;
+  const o = tagTarget();
+  const tags = o ? currentTags(o) : null;
+  const rows = [];
+  if (!o) rows.push(['Tagged part', 'none']);
+  else {
+    rows.push(['Tagged part', o.name]);
+    const names = ['Support OK', 'No-Touch', 'Aesthetic / Light', 'Mating / Dimple', 'Critical Edge'];
+    const counts = [0, 0, 0, 0, 0];
+    if (tags) for (const v of tags) counts[v]++;
+    for (let c = 1; c < 5; c++) rows.push([names[c], counts[c].toLocaleString('en-US') + ' faces']);
+  }
+  dl.innerHTML = rows.map(([k, v]) => '<div><dt>' + escapeHtml(String(k)) + '</dt><dd>' + escapeHtml(String(v)) + '</dd></div>').join('');
+}
+
+selectionUI = createSelectionUI({
+  containerEl: $('tagHost'),
+  getActiveMesh: () => {
+    const o = tagTarget();
+    if (!o) return null;
+    return { positions: o.positions, geometry: o.mesh.geometry, matrix: worldMatrix(o).elements, key: o.id, name: o.name };
+  },
+  onTagsChanged: (tags) => {
+    const o = tagTarget();
+    if (o) o.faceTags = tags.slice();
+    overlay.tagPreview = null;
+    if (currentTab === 'tag') applyOverlay();
+    updateExportTagInfo();
+    scheduleSave();
+  },
+});
+
+// The panel previews mating regions by writing tag colors itself; route that through the overlay manager.
+{
+  const origRefresh = selectionUI.refresh;
+  selectionUI.refresh = (...a) => { const r = origRefresh.apply(selectionUI, a); if (currentTab === 'tag') applyOverlay(); return r; };
+}
+
+$('saveProjBtn').onclick = () => { syncTagTarget(); selectionUI.saveProject(); };
+$('loadProjBtn').onclick = () => { $('tagHost').querySelector('[data-el="file"]').click(); };
+$('exportBtn2').onclick = () => exportSTL();
+
+// Viewport picking for tagging. The part is raycast in world space; the hit point goes back to the part frame.
+const tagRay = new THREE.Raycaster();
+function pickPartFromEvent(ev) {
+  const o = tagTarget();
+  if (!o) return null;
+  const r = renderer.domElement.getBoundingClientRect();
+  const ndc = new THREE.Vector2(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
+  tagRay.setFromCamera(ndc, camera);
+  const hit = tagRay.intersectObject(o.mesh, false)[0];
+  if (!hit || hit.faceIndex == null) return null;
+  const lp = o.mesh.worldToLocal(hit.point.clone());
+  return { triangle: hit.faceIndex, point: [lp.x, lp.y, lp.z], object: o };
+}
+
+function taggingActive() { return currentTab === 'tag' && selectionUI && selectionUI.isTagging(); }
+
+// Capture-phase pointer routing: while a tagging tool is active, left mouse drag and one-finger touch paint or
+// select faces and OrbitControls stays off. Right drag, middle drag and two-finger touch still orbit and pan.
+const touchIds = new Set();
+let tagPointer = null;
+const canvasEl = renderer.domElement;
+canvasEl.addEventListener('pointerdown', (e) => {
+  if (e.pointerType === 'touch') touchIds.add(e.pointerId);
+  if (!taggingActive()) return;
+  if (touchIds.size > 1) { tagPointer = null; controls.enabled = true; return; }
+  if (e.pointerType !== 'touch' && e.button !== 0) return;
+  controls.enabled = false;
+  tagPointer = e.pointerId;
+  try { canvasEl.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+  const hit = pickPartFromEvent(e);
+  if (hit) selectionUI.handlePick({ triangle: hit.triangle, point: hit.point, erase: e.altKey });
+  e.stopPropagation();
+}, true);
+canvasEl.addEventListener('pointermove', (e) => {
+  if (tagPointer === null || e.pointerId !== tagPointer || !taggingActive()) return;
+  e.stopPropagation();
+  if (selectionUI.ui.tool !== 'brush') return;
+  if (e.pointerType !== 'touch' && !(e.buttons & 1)) return;
+  const hit = pickPartFromEvent(e);
+  if (hit) selectionUI.handleBrush({ triangle: hit.triangle, point: hit.point, erase: e.altKey });
+}, true);
+function endTagPointer(e) {
+  if (e.pointerType === 'touch') touchIds.delete(e.pointerId);
+  if (tagPointer !== null && e.pointerId === tagPointer) { tagPointer = null; e.stopPropagation(); }
+  if (!touchIds.size) controls.enabled = true;
+}
+canvasEl.addEventListener('pointerup', endTagPointer, true);
+canvasEl.addEventListener('pointercancel', endTagPointer, true);
+canvasEl.addEventListener('contextmenu', (e) => { if (taggingActive()) e.preventDefault(); });
+
+// Mode switch inside the panel updates the cursor hint.
+$('tagHost').addEventListener('click', () => { canvasEl.style.cursor = taggingActive() ? 'crosshair' : ''; });
+
+// ---------------------------------------------------------------- Phase 2: peel risk
+peelUI = createPeelUI({
+  containerEl: $('peelHost'),
+  timelineEl: $('peelTimelineHost'),
+  scene,
+  getState: () => hooks.getScene(),
+  onSelectZ: (z) => {
+    overlay.peelZ = z;
+    peelUI.setActiveZ(z);
+    // move the slice plane to the scrubbed height
+    const s = state.slice;
+    if (s && s.nLayers) {
+      const i = Math.max(0, Math.min(s.nLayers - 1, Math.round((z - s.zBase) / s.layerHeight - 0.5)));
+      state.sliceLayer = i; $('layerSlider').value = i; updateSliceUI();
+    }
+    if (currentTab === 'peel' && overlay.mode === 'peel') applyOverlay();
+  },
+  hooks: {
+    setPeelRisk: (r) => hooks.setPeelRisk(r),
+    heatmap: {
+      set() { /* supports keep warm orange; the part heatmap is painted by the overlay manager */ },
+      clear() { if (currentTab === 'peel' && !(peelUI && peelUI.result && peelUI.elements.heatChk.checked)) setOverlayMode('plain'); },
+      skipSupportColors: true,
+    },
+  },
+  onResult: (res) => {
+    overlay.peel = res;
+    overlay.peelZ = res.worstLayerZMm;
+    peelUI.setActiveZ(res.worstLayerZMm);
+    state.lastPeelMs = res.totalMs;
+    if (currentTab === 'peel') setOverlayMode(peelUI.elements.heatChk.checked ? 'peel' : 'plain');
+  },
+  requestRender: () => {
+    if (currentTab === 'peel' && peelUI) {
+      overlay.peel = peelUI.result;
+      setOverlayMode(overlayModeForTab('peel'));
+    } else requestRender();
+  },
+});
+peelUI.elements.heatChk.addEventListener('change', () => {
+  if (currentTab === 'peel') setOverlayMode(overlayModeForTab('peel'));
+});
+
+// objects changed: adjacency, tag target, stale peel result
+function onObjectsChanged() {
+  if (overlay.peel && !state.objects.length) overlay.peel = null;
+  syncTagTarget();
+  applyOverlay();
+}
+
 // Test and Phase 2 interface
 window.SupportStudio = {
   state, hooks,
@@ -744,4 +1083,9 @@ window.SupportStudio = {
   parseSTL, writeBinarySTL,
   ready: true,
   saveNow, restoreSession, clearSession,
+  setTab, get tab() { return currentTab; },
+  overlay, adjacency, ensureAdjacency,
+  get selectionUI() { return selectionUI; },
+  get peelUI() { return peelUI; },
+  tagTarget, syncTagTarget, applyOverlay, pickPartFromEvent, resetView: defaultCamera,
 };

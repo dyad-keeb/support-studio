@@ -1,0 +1,48 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="../style.css"><script type="importmap">{ "imports": { "three": "../vendor/three/three.module.js" } }</script>
+<style>#peelHost{max-width:300px}#tlHost{padding:10px}</style></head><body>
+<main class="layout"><aside class="panel side"><section id="peelPanel"><h2>Peel risk</h2><div id="peelHost"></div></section></aside>
+<section class="stage"><div class="viewport" id="viewport"><canvas id="view3d"></canvas></div><div class="panel bottom" id="tlHost"></div></section></main>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from '../vendor/three/controls/OrbitControls.js';
+import { parseSTL } from '../slicer.js';
+import { PRINTERS, LCD_MM } from '../presets.js';
+import { createPeelUI } from '../peel_ui.js';
+const renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('view3d'), antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.outputColorSpace = THREE.SRGBColorSpace;
+const scene = new THREE.Scene(); scene.background = new THREE.Color(0xd9d9dc);
+const camera = new THREE.PerspectiveCamera(32, 1, 1, 5000); camera.up.set(0, 0, 1);
+const controls = new OrbitControls(camera, renderer.domElement);
+scene.add(new THREE.HemisphereLight(0xffffff, 0xb8b8bc, 1.1));
+const key = new THREE.DirectionalLight(0xffffff, 2.2); key.position.set(-160, -220, 320); scene.add(key);
+const vp = document.getElementById('viewport');
+function resize() { const w = vp.clientWidth, h = vp.clientHeight; renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix(); render(); }
+function render() { renderer.render(scene, camera); }
+controls.addEventListener('change', render);
+const printer = PRINTERS.find((p) => p.id === 's4u');
+const objects = [];
+let id = 1;
+for (const [url, role] of [['../samples/ripple_case_right_D45_part.stl', 'part'], ['../samples/ripple_case_right_D45_supports.stl', 'support']]) {
+  const { positions } = parseSTL(await (await fetch(url)).arrayBuffer());
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(positions, 3)); g.computeVertexNormals();
+  const mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: role === 'support' ? 0xe8863a : 0xf3f2ef, roughness: 0.6 }));
+  scene.add(mesh); objects.push({ id: id++, name: url, role, positions, mesh });
+}
+const plate = new THREE.Mesh(new THREE.BoxGeometry(LCD_MM.s4u.long, LCD_MM.s4u.short, 1), new THREE.MeshStandardMaterial({ color: 0xc9c9cd }));
+plate.position.set(LCD_MM.s4u.long / 2, LCD_MM.s4u.short / 2, -0.5); scene.add(plate);
+camera.position.set(-60, -150, 150); controls.target.set(110, 62, 35); controls.update();
+const selected = [];
+const peelRisk = [];
+window.peel = createPeelUI({
+  containerEl: document.getElementById('peelHost'), timelineEl: document.getElementById('tlHost'), scene,
+  getState: () => ({ printer, plate: { lcdLong: LCD_MM.s4u.long, lcdShort: LCD_MM.s4u.short }, layerHeight: 0.05, objects, slice: { nLayers: 1719, zBase: 0, layerHeight: 0.05 } }),
+  onSelectZ: (z) => { selected.push(z); window.peel.setActiveZ(z); },
+  hooks: { setPeelRisk: (r) => peelRisk.push(r) },
+  requestRender: render,
+});
+window.harness = { selected, peelRisk, scene, render, objects };
+resize(); addEventListener('resize', resize);
+window.harnessReady = true;
+</script></body></html>

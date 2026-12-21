@@ -8,6 +8,7 @@ import path from 'node:path';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const webRoot = path.resolve(here, '..');
+const ROOT = webRoot; // was undefined; web/samples holds the D45 case
 const base = process.argv[2] || 'http://127.0.0.1:8771/';
 const puppeteerPath = ['/tmp/ppt/node_modules/puppeteer-core/lib/puppeteer/puppeteer-core.js'].find(existsSync);
 const puppeteer = (await import(puppeteerPath)).default;
@@ -186,7 +187,7 @@ await mob.waitForFunction('window.SupportStudio.state.slice && /sliced in/.test(
 await sleep(500);
 const ml = await mob.evaluate(() => {
   const v = document.getElementById('viewport').getBoundingClientRect(), side = document.querySelector('.side').getBoundingClientRect();
-  const btns = [...document.querySelectorAll('.btn')].map((b) => b.getBoundingClientRect().height);
+  const btns = [...document.querySelectorAll('.btn')].filter((b) => b.getClientRects().length).map((b) => b.getBoundingClientRect().height);
   return { stacked: side.top >= v.bottom - 1, overflowX: document.documentElement.scrollWidth > window.innerWidth, minBtn: Math.min(...btns), touch: getComputedStyle(document.getElementById('view3d')).touchAction, one: window.SupportStudio ? true : false };
 });
 check('mobile: stacked layout, no horizontal overflow', ml.stacked && !ml.overflowX, JSON.stringify(ml));

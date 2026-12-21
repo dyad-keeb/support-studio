@@ -11,7 +11,7 @@
 </head>
 <body>
 <header class="topbar">
-  <div class="brand"><span class="title">Support Studio</span><span class="phase">Phase 0 preview</span></div>
+  <div class="brand"><span class="title">Support Studio</span><span class="phase">Local preview</span></div>
   <div class="topactions">
     <label class="sel">Printer
       <select id="printerSel"></select>
@@ -24,6 +24,14 @@
 
 <main class="layout">
   <aside class="panel side">
+    <div class="tabs" id="tabs" role="tablist" aria-label="Inspector">
+      <button type="button" class="tab" role="tab" data-tab="pose" aria-selected="true" aria-controls="tabPose">Pose</button>
+      <button type="button" class="tab" role="tab" data-tab="tag" aria-selected="false" aria-controls="tabTag">Tag</button>
+      <button type="button" class="tab" role="tab" data-tab="peel" aria-selected="false" aria-controls="tabPeel">Peel</button>
+      <button type="button" class="tab" role="tab" data-tab="export" aria-selected="false" aria-controls="tabExport">Export</button>
+    </div>
+
+    <div class="tabpane" id="tabPose" role="tabpanel" data-pane="pose">
     <section>
       <h2>Objects</h2>
       <ul id="objList" class="objlist"><li class="empty">No model loaded. Drop an STL on the view, or use Load sample.</li></ul>
@@ -67,11 +75,40 @@
       <h2>Plate</h2>
       <dl class="kv" id="plateInfo"></dl>
     </section>
+    </div>
 
+    <div class="tabpane" id="tabTag" role="tabpanel" data-pane="tag" hidden>
+      <p class="hint tagtarget" id="tagTarget">Load a part to tag its surfaces.</p>
+      <div id="tagHost"></div>
+    </div>
+
+    <div class="tabpane" id="tabPeel" role="tabpanel" data-pane="peel" hidden>
     <section id="peelPanel" data-phase="2">
       <h2>Peel risk</h2>
-      <p class="hint" id="peelPlaceholder">The peel simulation arrives in Phase 2. Its per-layer risk will show on the chart and its stress map on the model.</p>
+      <div id="peelHost"></div>
     </section>
+    </div>
+
+    <div class="tabpane" id="tabExport" role="tabpanel" data-pane="export" hidden>
+    <section>
+      <h2>Export</h2>
+      <button class="btn primary wide" id="exportBtn2" disabled>Export STL</button>
+      <p class="hint">Writes one binary STL with every visible object in its current pose, in the printer frame.</p>
+    </section>
+    <section>
+      <h2>Surface tags</h2>
+      <dl class="kv" id="exportTagInfo"></dl>
+      <div class="row2">
+        <button class="btn secondary" id="saveProjBtn" disabled>Save .supproj</button>
+        <button class="btn secondary" id="loadProjBtn" disabled>Load .supproj</button>
+      </div>
+      <p class="hint">A .supproj file stores the surface tags for the tagged part.</p>
+    </section>
+    <section>
+      <h2>Model colors</h2>
+      <p class="status" id="overlayStatus">Plain studio colors.</p>
+    </section>
+    </div>
   </aside>
 
   <section class="stage">
@@ -79,6 +116,7 @@
       <canvas id="view3d"></canvas>
       <div class="dropmsg" id="dropMsg" hidden>Drop STL files to load</div>
       <div class="viewlabel" id="viewLabel"></div>
+      <div class="overlaytag" id="overlayTag" hidden></div>
     </div>
     <div class="panel bottom">
       <div class="scrub">
@@ -95,6 +133,7 @@
         <div class="chartbox"><div class="charttitle">Slice at layer</div><canvas id="slice2d"></canvas></div>
         <div class="chartbox wide"><div class="charttitle">Cross-sectional area vs height</div><canvas id="areaChart"></canvas></div>
       </div>
+      <div id="peelTimelineHost" hidden></div>
       <dl class="summary" id="summary"></dl>
     </div>
   </section>
