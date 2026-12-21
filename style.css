@@ -75,8 +75,8 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;heigh
 }
 @media (max-width:860px) and (orientation:landscape){.viewport{height:70vh}}
 /* inspector tabs */
-.tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:2px;padding:2px;margin:10px 0 2px;background:#ececef;border-radius:9px;position:sticky;top:0;z-index:2}
-.tab{border:0;background:transparent;border-radius:7px;min-height:28px;font-size:13px;color:var(--muted);cursor:pointer;padding:3px 4px}
+.tabs{display:grid;grid-template-columns:repeat(5,1fr);gap:2px;padding:2px;margin:10px 0 2px;background:#ececef;border-radius:9px;position:sticky;top:0;z-index:2}
+.tab{border:0;background:transparent;border-radius:7px;min-height:28px;font-size:13px;color:var(--muted);cursor:pointer;padding:3px 2px;white-space:nowrap;min-width:0}
 .tab[aria-selected=true]{background:#fff;color:var(--ink);font-weight:500;box-shadow:0 1px 3px rgba(0,0,0,.12),0 0 0 .5px rgba(0,0,0,.04)}
 .tabpane[hidden]{display:none}
 .tagtarget{margin:12px 0 0}
@@ -89,3 +89,24 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;heigh
   .tab{min-height:36px;font-size:14px}
   .side{padding-top:0}
 }
+/* supports panel (Phase 3) */
+.supui .supsec{padding:12px 0;border-bottom:1px solid var(--hair)}.supui .supsec:last-child{border-bottom:0}
+.suptarget{margin:0 0 8px}
+.supfeat{display:grid;gap:2px;margin-bottom:10px}
+.supsizes{margin-bottom:10px}
+.supafter{margin-top:8px}
+.supspan{grid-column:1 / -1}
+.supgatehead{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.supgatehead h2{margin:0}
+.supbadge{font-size:12px;font-weight:600;border-radius:999px;padding:2px 10px;background:#ececef;color:var(--muted)}
+.supbadge.pass{background:#e6f4ea;color:#1e7a3a}.supbadge.warn{background:#fdf1dc;color:#9a6200}.supbadge.stop{background:#fbe6e4;color:#b3261e}
+.supgate{margin:0;display:grid;gap:6px;font-size:12px}
+.supgate div{display:grid;gap:1px}
+.supgate dd{justify-content:flex-start;text-align:left}
+.supgate dd{display:flex;align-items:baseline;gap:6px;min-width:0}
+.supdot{width:7px;height:7px;border-radius:50%;background:#c7c7cc;flex:none;align-self:center}
+.supgate .pass .supdot{background:#34a853}.supgate .warn .supdot{background:#e8a33d}.supgate .stop .supdot{background:#d93025}
+.supstats{gap:4px}
+.supdimchk{margin-top:8px}
+@media (max-width:860px){.tab{font-size:13px;padding:3px 1px}}
+@media (max-width:360px){.tab{font-size:12px}}

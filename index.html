@@ -27,6 +27,7 @@
     <div class="tabs" id="tabs" role="tablist" aria-label="Inspector">
       <button type="button" class="tab" role="tab" data-tab="pose" aria-selected="true" aria-controls="tabPose">Pose</button>
       <button type="button" class="tab" role="tab" data-tab="tag" aria-selected="false" aria-controls="tabTag">Tag</button>
+      <button type="button" class="tab" role="tab" data-tab="supports" aria-selected="false" aria-controls="tabSupports">Supports</button>
       <button type="button" class="tab" role="tab" data-tab="peel" aria-selected="false" aria-controls="tabPeel">Peel</button>
       <button type="button" class="tab" role="tab" data-tab="export" aria-selected="false" aria-controls="tabExport">Export</button>
     </div>
@@ -80,6 +81,10 @@
     <div class="tabpane" id="tabTag" role="tabpanel" data-pane="tag" hidden>
       <p class="hint tagtarget" id="tagTarget">Load a part to tag its surfaces.</p>
       <div id="tagHost"></div>
+    </div>
+
+    <div class="tabpane" id="tabSupports" role="tabpanel" data-pane="supports" hidden>
+      <div id="supportHost"></div>
     </div>
 
     <div class="tabpane" id="tabPeel" role="tabpanel" data-pane="peel" hidden>

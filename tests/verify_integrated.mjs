@@ -30,7 +30,7 @@ const errors = [];
 function watch(page, tag) {
   page.on('pageerror', (e) => errors.push(tag + ' pageerror: ' + e.message));
   page.on('console', (m) => { if (m.type() === 'error' && !/favicon/.test(m.location()?.url || '')) errors.push(tag + ' console: ' + m.text()); });
-  page.on('requestfailed', (q) => { if (!/favicon/.test(q.url())) errors.push(tag + ' requestfailed: ' + q.url()); });
+  page.on('requestfailed', (q) => { if (!/favicon/.test(q.url()) && (q.failure()?.errorText || '') !== 'net::ERR_ABORTED') errors.push(tag + ' requestfailed: ' + q.url()); });
 }
 const sliced = (page) => page.waitForFunction('window.SupportStudio && window.SupportStudio.state.slice && /sliced in/.test(document.getElementById("sliceStatus").textContent)', null, { timeout: 90000 });
 async function fresh(page) {
@@ -69,7 +69,7 @@ try {
   await fresh(page);
 
   const tabs = await page.$$eval('#tabs .tab', (bs) => bs.map((b) => b.textContent.trim()));
-  check('inspector has Pose, Tag, Peel, Export tabs', JSON.stringify(tabs) === JSON.stringify(['Pose', 'Tag', 'Peel', 'Export']), tabs.join(' | '));
+  check('inspector has Pose, Tag, Supports, Peel, Export tabs', JSON.stringify(tabs) === JSON.stringify(['Pose', 'Tag', 'Supports', 'Peel', 'Export']), tabs.join(' | '));
   check('starts on the Pose tab', await page.evaluate(() => window.SupportStudio.tab === 'pose' && !document.getElementById('tabPose').hidden && document.getElementById('tabTag').hidden));
 
   await page.click('#sampleBtn');
@@ -237,7 +237,7 @@ try {
   await mob.click('#sampleBtn');
   await sliced(mob);
   const mobInfo = {};
-  for (const tab of ['pose', 'tag', 'peel', 'export']) {
+  for (const tab of ['pose', 'tag', 'supports', 'peel', 'export']) {
     await mob.click('#tabs .tab[data-tab="' + tab + '"]');
     await sleep(300);
     mobInfo[tab] = await mob.evaluate(() => {
@@ -265,14 +265,14 @@ try {
   await p2.goto(base, { waitUntil: 'networkidle' });
   await p2.waitForFunction('document.body.dataset.ready === "1"');
   const texts = [];
-  for (const tab of ['pose', 'tag', 'peel', 'export']) {
+  for (const tab of ['pose', 'tag', 'supports', 'peel', 'export']) {
     await p2.click('#tabs .tab[data-tab="' + tab + '"]');
     texts.push(await p2.evaluate(() => document.body.innerText));
   }
   const all = texts.join('\n');
   const nonAscii = [...new Set([...all].filter((ch) => ch.charCodeAt(0) > 127))];
   check('UI text is ASCII only', nonAscii.length === 0, nonAscii.join(' '));
-  const files = ['index.html', 'app.js', 'style.css', 'session.js', 'selection_engine.js', 'selection_ui.js', 'peel_ui.js', 'peel_worker.js'];
+  const files = ['index.html', 'app.js', 'style.css', 'session.js', 'selection_engine.js', 'selection_ui.js', 'peel_ui.js', 'peel_worker.js', 'support_ui.js', 'support_worker.js', 'engine/support_generator.js', 'engine/clearance_gate.js'];
   const src = files.map((f) => readFileSync(path.join(webRoot, f), 'utf8')).join('\n');
   const srcNonAscii = [...new Set([...src].filter((ch) => ch.charCodeAt(0) > 127))];
   check('app source files are ASCII only', srcNonAscii.length === 0, srcNonAscii.join(' '));

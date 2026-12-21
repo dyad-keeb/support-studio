@@ -315,7 +315,9 @@ export function runPeelJob(req) {
 
   const built = buildLayersAndContacts(partMesh, supMesh, neighbors, opt);
   const resin = normalizeUiResin(req.resin || {});
-  const contacts = applyBleed(built.contacts, resin.lateralBleedMm);
+  // Optional known contacts (for example from the support generator). Default: contacts extracted from slices.
+  const known = Array.isArray(req.contacts) && req.contacts.length ? req.contacts.map((c) => ({ ...c })) : null;
+  const contacts = applyBleed(known || built.contacts, resin.lateralBleedMm);
 
   const vatIn = { ...(req.vat || {}) };
   if (vatIn.tilting !== undefined && vatIn.vat_type === undefined) vatIn.vat_type = vatIn.tilting ? "tilting" : "nontilting";

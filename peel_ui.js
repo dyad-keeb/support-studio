@@ -625,6 +625,7 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
         part: overrides.part || meshes.part,
         supports: overrides.supports || meshes.supports,
         neighbors: overrides.neighbors || meshes.neighbors,
+        contacts: overrides.contacts,
         pose: overrides.pose,
         vat: { ...readVat(), ...(overrides.vat || {}) },
         resin: { ...readResin(), ...(overrides.resin || {}) },

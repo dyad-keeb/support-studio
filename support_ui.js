@@ -1,0 +1,286 @@
+// support_ui.js - Phase 3 Supports panel: feature toggles, sizing, generate, clearance gate, exports.
+// Runs generation and the clearance gate in support_worker.js (module Web Worker), with a main-thread fallback.
+
+import { encodeBinarySTL } from "./engine/support_generator.js";
+import { runSupportJob } from "./support_worker.js";
+
+const FEATURES = [
+  ["enableRedundantTrees", "Redundant trees"],
+  ["enableDashedBlades", "Dashed blades"],
+  ["enableDimples", "Subflush dimples"],
+  ["enableCrossBracing", "Truss cross-bracing"],
+  ["enableSplitRafts", "Split rafts with pry tabs"],
+];
+
+const SIZES = [
+  ["tipDiameterMm", "Tip diameter (mm)", 0.45, 0.2, 1.0, 0.05],
+  ["aestheticTipDiameterMm", "Aesthetic tip (mm)", 0.30, 0.15, 0.8, 0.05],
+  ["trunkDiameterMm", "Trunk diameter (mm)", 2.20, 0.8, 5.0, 0.1],
+  ["gateClearanceMm", "Min clearance (mm)", 0.60, 0.2, 3.0, 0.05],
+];
+
+const GATE_ROWS = [
+  ["no_touch", "No-Touch zones"],
+  ["clearance", "Trunk clearance"],
+  ["redundancy", "N-1 redundancy"],
+  ["plate_watertight", "Plate & watertight"],
+];
+
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const fmtInt = (n) => Number(n || 0).toLocaleString("en-US");
+
+export function createSupportRunner(workerUrl = new URL("./support_worker.js", import.meta.url)) {
+  let worker = null, seq = 0;
+  const pending = new Map();
+  // The worker starts on the first generate, so page load does not fetch the support engine.
+  function ensureWorker() {
+    if (worker || started || typeof Worker === "undefined") return;
+    started = true;
+    try {
+      worker = new Worker(workerUrl, { type: "module" });
+      worker.onmessage = (ev) => {
+        const { id, ok, result, error } = ev.data || {};
+        const p = pending.get(id);
+        if (!p) return;
+        pending.delete(id);
+        ok ? p.resolve(result) : p.reject(new Error(error));
+      };
+      worker.onerror = (e) => {
+        for (const p of pending.values()) p.reject(new Error(e.message || "Support worker failed."));
+        pending.clear();
+        worker = null;
+      };
+    } catch { worker = null; }
+  }
+  let started = false;
+  return {
+    get threaded() { ensureWorker(); return Boolean(worker); },
+    run(request) {
+      ensureWorker();
+      if (!worker) return new Promise((resolve, reject) => setTimeout(() => { try { resolve(runSupportJob(request)); } catch (e) { reject(e); } }, 0));
+      const id = ++seq;
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        // Send copies so the caller's part positions and tags are never detached.
+        const msg = { ...request, id };
+        if (request.positions) msg.positions = request.positions.slice();
+        if (request.tags) msg.tags = request.tags.slice();
+        worker.postMessage(msg);
+      });
+    },
+    dispose() { if (worker) worker.terminate(); worker = null; started = false; pending.clear(); },
+  };
+}
+
+function download(buf, name) {
+  const blob = new Blob([buf], { type: "model/stl" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+/**
+ * @param {object} o
+ * @param {HTMLElement} o.containerEl
+ * @param {Function} o.getInput   () => { part, positions (world), tags, poseKey, plateBounds, overhangAngleDeg } | null
+ * @param {Function} o.onGenerated (result, input) => void   app installs the support mesh
+ * @param {Function} o.onRunPeel   () => Promise
+ * @param {Function} o.getExportMeshes () => { supports: Float32Array|null, parts: Float32Array[] }
+ * @param {Function} o.onDimplePreview (visible) => void
+ */
+export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel, getExportMeshes, onDimplePreview } = {}) {
+  const root = document.createElement("div");
+  root.className = "supui";
+  root.innerHTML =
+    '<section class="supsec">' +
+      '<h2>Supports</h2>' +
+      '<p class="status suptarget" data-el="target">Load a part to generate supports.</p>' +
+      '<div class="supfeat">' +
+        FEATURES.map(([k, label]) => '<label class="chk"><input type="checkbox" data-feat="' + k + '" checked> ' + label + "</label>").join("") +
+      "</div>" +
+      '<div class="grid2 supsizes">' +
+        SIZES.map(([k, label, v, mn, mx, st]) => '<label>' + label + '<input type="number" data-size="' + k + '" value="' + v.toFixed(2) + '" min="' + mn + '" max="' + mx + '" step="' + st + '"></label>').join("") +
+      "</div>" +
+      '<button type="button" class="btn primary wide" data-act="generate" disabled>Generate supports</button>' +
+      '<p class="status" data-el="status"></p>' +
+      '<div class="row2 supafter" data-el="after" hidden>' +
+        '<button type="button" class="btn secondary" data-act="peel">Run peel check</button>' +
+        '<button type="button" class="btn secondary" data-act="exportSup">Export supports STL</button>' +
+        '<button type="button" class="btn secondary supspan" data-act="exportAll">Export combined STL</button>' +
+      "</div>" +
+    "</section>" +
+    '<section class="supsec" data-el="gateSec" hidden>' +
+      '<div class="supgatehead"><h2>Clearance gate</h2><span class="supbadge" data-el="badge">-</span></div>' +
+      '<dl class="supgate">' +
+        GATE_ROWS.map(([id, label]) => '<div data-row="' + id + '"><dt>' + label + '</dt><dd><span class="supdot"></span><span data-el="detail">-</span></dd></div>').join("") +
+      "</dl>" +
+    "</section>" +
+    '<section class="supsec" data-el="statsSec" hidden>' +
+      '<h2>Summary</h2>' +
+      '<dl class="kv supstats" data-el="stats"></dl>' +
+      '<label class="chk supdimchk" data-el="dimRow" hidden><input type="checkbox" data-el="dimChk"> Show dimple markers</label>' +
+    "</section>";
+  containerEl.appendChild(root);
+
+  const q = (sel) => root.querySelector(sel);
+  const el = {};
+  for (const n of root.querySelectorAll("[data-el]")) el[n.dataset.el] = n;
+  const genBtn = q('[data-act="generate"]');
+  const runner = createSupportRunner();
+
+  let result = null;       // last worker result
+  let generatedFor = null; // { partId, poseKey }
+  let busy = false;
+  let lastWallMs = 0;
+
+  function readOptions() {
+    const o = {};
+    for (const c of root.querySelectorAll("[data-feat]")) o[c.dataset.feat] = c.checked;
+    o.enableWindowTies = o.enableCrossBracing;
+    for (const inp of root.querySelectorAll("[data-size]")) {
+      const v = parseFloat(inp.value);
+      if (Number.isFinite(v) && v > 0) o[inp.dataset.size] = v;
+    }
+    // The clearance input drives the gate threshold and the generator's routing clearance.
+    // Routing clearance keeps the generator default (0.85 mm) unless the user asks for more.
+    if (o.gateClearanceMm) o.minClearanceMm = Math.max(0.85, o.gateClearanceMm);
+    return o;
+  }
+
+  function setStatus(msg, err = false) { el.status.textContent = msg || ""; el.status.classList.toggle("err", err); }
+
+  function refresh() {
+    const inp = getInput ? getInput() : null;
+    genBtn.disabled = busy || !inp;
+    if (!inp) el.target.textContent = "Load a part to generate supports.";
+    else {
+      const tags = inp.tags;
+      const counts = [0, 0, 0, 0, 0];
+      if (tags) for (const v of tags) counts[v]++;
+      const tagged = counts.slice(1).reduce((a, b) => a + b, 0);
+      el.target.textContent = inp.part.name + " (" + fmtInt(inp.part.triangles) + " faces), " +
+        (tagged ? fmtInt(tagged) + " tagged faces" : "no surface tags yet") +
+        (counts[3] ? ", " + fmtInt(counts[3]) + " Mating / Dimple" : "") + ".";
+    }
+    if (result && generatedFor && inp) {
+      const stale = generatedFor.partId !== inp.part.id || generatedFor.poseKey !== inp.poseKey || !inp.hasGeneratedSupports;
+      el.stale = stale;
+      if (stale && !busy) setStatus("The part or its pose changed. Generate supports again.");
+    }
+    const has = Boolean(result) && Boolean(inp && inp.hasGeneratedSupports);
+    el.after.hidden = !has;
+  }
+
+  function showGate(gate) {
+    el.gateSec.hidden = false;
+    el.badge.textContent = gate.verdict;
+    el.badge.className = "supbadge " + gate.verdict.toLowerCase();
+    for (const [id] of GATE_ROWS) {
+      const c = (gate.checks || []).find((k) => k.id === id);
+      const row = root.querySelector('[data-row="' + id + '"]');
+      row.className = c ? c.status.toLowerCase() : "";
+      row.querySelector('[data-el="detail"]').textContent = c ? c.detail : "-";
+    }
+  }
+
+  function showStats(res, wallMs) {
+    const s = res.stats;
+    el.statsSec.hidden = false;
+    const rows = [
+      ["Roots", fmtInt(s.rootCount)],
+      ["Trunks", fmtInt(s.trunkCount)],
+      ["Tips", fmtInt(s.tipCount) + " (" + fmtInt(s.redundantTipCount) + " redundant)"],
+      ["Blades", fmtInt(s.bladeCount)],
+      ["Braces", fmtInt(s.braceCount)],
+      ["Rafts", fmtInt(s.raftCount)],
+      ["Dimples", fmtInt(s.dimpleCount)],
+      ["Triangles", fmtInt(s.triCount)],
+      ["Runtime", Math.round(res.runtimeMs) + " ms"],
+    ];
+    el.stats.innerHTML = rows.map(([k, v]) => "<div><dt>" + esc(k) + "</dt><dd>" + esc(v) + "</dd></div>").join("");
+    el.dimRow.hidden = !(s.dimpleCount > 0);
+    void wallMs;
+  }
+
+  async function generate() {
+    const inp = getInput ? getInput() : null;
+    if (!inp || busy) return null;
+    busy = true;
+    genBtn.disabled = true;
+    genBtn.textContent = "Generating...";
+    setStatus("Generating supports...");
+    const t0 = performance.now();
+    try {
+      const options = readOptions();
+      options.plateBounds = inp.plateBounds;
+      options.overhangAngleDeg = inp.overhangAngleDeg;
+      const res = await runner.run({ op: "generate", positions: inp.positions, tags: inp.tags, options });
+      lastWallMs = performance.now() - t0;
+      res.wallMs = Number(lastWallMs.toFixed(1));
+      res.threaded = runner.threaded;
+      result = res;
+      generatedFor = { partId: inp.part.id, poseKey: inp.poseKey };
+      if (onGenerated) onGenerated(res, inp);
+      showGate(res.gate);
+      showStats(res, lastWallMs);
+      setStatus("Generated in " + Math.round(lastWallMs) + " ms" + (runner.threaded ? "" : " on the main thread") + ".");
+      return res;
+    } catch (e) {
+      setStatus(String((e && e.message) || e), true);
+      return null;
+    } finally {
+      busy = false;
+      genBtn.textContent = "Generate supports";
+      refresh();
+    }
+  }
+
+  genBtn.onclick = () => generate();
+
+  q('[data-act="peel"]').onclick = async () => { if (onRunPeel) await onRunPeel(); };
+
+  q('[data-act="exportSup"]').onclick = () => {
+    const m = getExportMeshes ? getExportMeshes() : null;
+    if (!m || !m.supports || !m.supports.length) return null;
+    const buf = encodeBinarySTL(m.supports, "Support Studio supports");
+    download(buf, "support_studio_supports.stl");
+    return buf;
+  };
+
+  q('[data-act="exportAll"]').onclick = () => {
+    const m = getExportMeshes ? getExportMeshes() : null;
+    if (!m) return null;
+    const parts = (m.parts || []).filter((p) => p && p.length);
+    const sup = m.supports && m.supports.length ? [m.supports] : [];
+    const all = parts.concat(sup);
+    if (!all.length) return null;
+    const n = all.reduce((a, p) => a + p.length, 0);
+    const merged = new Float32Array(n);
+    let off = 0;
+    for (const p of all) { merged.set(p, off); off += p.length; }
+    const buf = encodeBinarySTL(merged, "Support Studio part and supports");
+    download(buf, "support_studio_combined.stl");
+    return buf;
+  };
+
+  el.dimChk.onchange = () => { if (onDimplePreview) onDimplePreview(el.dimChk.checked); };
+
+  return {
+    root,
+    runner,
+    generate,
+    refresh,
+    readOptions,
+    get result() { return result; },
+    get busy() { return busy; },
+    elements: { genBtn, status: el.status, badge: el.badge, dimChk: el.dimChk },
+    clear() {
+      result = null; generatedFor = null;
+      el.after.hidden = true; el.gateSec.hidden = true; el.statsSec.hidden = true;
+      setStatus("");
+      refresh();
+    },
+  };
+}

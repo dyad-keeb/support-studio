@@ -1,4 +1,4 @@
-// app.js - Support Studio: viewer, plate, transforms, slicing, export, surface tagging (Phase 1), peel risk (Phase 2).
+// app.js - Support Studio: viewer, plate, transforms, slicing, export, surface tagging (Phase 1), peel risk (Phase 2), support generation (Phase 3).
 // Printer frame: origin at the front-left LCD corner, +X right, +Y back (vat hinge), Z up. Units mm.
 import * as THREE from 'three';
 import { OrbitControls } from './vendor/three/controls/OrbitControls.js';
@@ -8,6 +8,7 @@ import { parseSTL, writeBinarySTL, boundsOf, transformPositions, createSliceRunn
 import { buildSelectionMesh, rleEncodeTags, rleDecodeTags } from './selection_engine.js';
 import { createSelectionUI, applyTagColorsToGeometry } from './selection_ui.js';
 import { createPeelUI, MARGIN_COLORS } from './peel_ui.js';
+import { createSupportUI } from './support_ui.js';
 
 const $ = (id) => document.getElementById(id);
 const DEG = Math.PI / 180;
@@ -773,6 +774,108 @@ const hooks = {
   },
 };
 
+// ---------------------------------------------------------------- Phase 3: support generation
+let supportUI = null;
+const generated = { part: null, result: null, poseKey: null, support: null };
+const dimpleGroup = new THREE.Group();
+scene.add(dimpleGroup);
+const dimpleMat = new THREE.MeshStandardMaterial({ color: 0x5b7fa6, roughness: 0.5 });
+
+function poseKeyOf(o) {
+  return Array.from(worldMatrix(o).elements).map((v) => v.toFixed(4)).join(',');
+}
+
+// Film window in the LCD frame (the window extends past the LCD on each side).
+function filmWindowBounds() {
+  const d = plateDims(state.printer);
+  const cx = d.lcdLong / 2, cy = d.lcdShort / 2;
+  return { minX: cx - d.winLong / 2, maxX: cx + d.winLong / 2, minY: cy - d.winShort / 2, maxY: cy + d.winShort / 2 };
+}
+
+function supportInput() {
+  const o = tagTarget();
+  if (!o) return null;
+  syncTagTarget();
+  const tags = currentTags(o);
+  return {
+    part: o,
+    positions: worldPositions(o),
+    tags: tags && tags.length === o.triangles ? tags : null,
+    poseKey: poseKeyOf(o),
+    plateBounds: filmWindowBounds(),
+    overhangAngleDeg: state.overhangAngleDeg,
+    hasGeneratedSupports: Boolean(generated.support && state.objects.includes(generated.support)),
+  };
+}
+
+function clearDimpleMarkers() {
+  for (const c of dimpleGroup.children.slice()) { dimpleGroup.remove(c); c.geometry.dispose(); }
+}
+
+function showDimpleMarkers(visible) {
+  clearDimpleMarkers();
+  if (visible && generated.result && generated.part && state.objects.includes(generated.part)) {
+    for (const d of generated.result.dimples || []) {
+      const m = new THREE.Mesh(new THREE.SphereGeometry(Math.max(0.5, d.radiusMm * 1.3), 12, 8), dimpleMat);
+      m.position.set(d.x, d.y, d.z);
+      dimpleGroup.add(m);
+    }
+  }
+  requestRender();
+}
+
+function installGeneratedSupports(res, inp) {
+  // Replace every existing support object with the newly generated one (already in the world frame).
+  for (const o of state.objects.filter((q) => q.role === 'support')) { modelGroup.remove(o.mesh); o.mesh.geometry.dispose(); }
+  const keepSelected = selected() && selected().role !== 'support' ? selected().id : inp.part.id;
+  state.objects = state.objects.filter((q) => q.role !== 'support');
+  const sup = addObject('generated_supports.stl', res.positions.slice(), { role: 'support' });
+  sup.generated = true;
+  generated.part = inp.part;
+  generated.result = res;
+  generated.poseKey = inp.poseKey;
+  generated.support = sup;
+  state.generatedPeelContacts = res.peelContacts;
+  select(keepSelected);
+  refreshList();
+  $('showSupports').checked = true;
+  applyTransform(sup);
+  showDimpleMarkers(supportUI && supportUI.elements.dimChk.checked);
+  scheduleSlice();
+  scheduleSave();
+  applyOverlay();
+}
+
+function exportMeshes() {
+  const sups = state.objects.filter((o) => o.role === 'support');
+  const parts = state.objects.filter((o) => o.role !== 'support').map(worldPositions);
+  let supports = null;
+  if (sups.length) {
+    const arrs = sups.map(worldPositions);
+    supports = new Float32Array(arrs.reduce((a, p) => a + p.length, 0));
+    let off = 0;
+    for (const p of arrs) { supports.set(p, off); off += p.length; }
+  }
+  return { supports, parts };
+}
+
+async function runPeelOnGenerated() {
+  setTab('peel');
+  if (!peelUI) return null;
+  const useKnown = generated.support && state.objects.includes(generated.support) && generated.part && state.objects.includes(generated.part)
+    && poseKeyOf(generated.part) === generated.poseKey && generated.result && generated.result.peelContacts && generated.result.peelContacts.length;
+  return peelUI.run(useKnown ? { contacts: generated.result.peelContacts } : {});
+}
+
+supportUI = createSupportUI({
+  containerEl: $('supportHost'),
+  getInput: supportInput,
+  onGenerated: installGeneratedSupports,
+  onRunPeel: runPeelOnGenerated,
+  getExportMeshes: exportMeshes,
+  onDimplePreview: showDimpleMarkers,
+});
+
 // ---------------------------------------------------------------- wiring
 function fillPrinters() {
   const sel = $('printerSel');
@@ -854,7 +957,7 @@ restoreSession().then((ok) => {
 let currentTab = 'pose';
 let selectionUI = null;
 let peelUI = null;
-const TAB_IDS = { pose: 'tabPose', tag: 'tabTag', peel: 'tabPeel', export: 'tabExport' };
+const TAB_IDS = { pose: 'tabPose', tag: 'tabTag', supports: 'tabSupports', peel: 'tabPeel', export: 'tabExport' };
 
 function setTab(tab) {
   if (!TAB_IDS[tab]) return;
@@ -865,6 +968,7 @@ function setTab(tab) {
   if (tab !== 'tag') controls.enabled = true;
   if (tab === 'tag' && selectionUI) { selectionUI.refresh(); applyPendingTags(); }
   if (tab === 'peel' && peelUI) { peelUI.redraw(); overlay.peel = peelUI.result; }
+  if (tab === 'supports' && supportUI) supportUI.refresh();
   setOverlayMode(overlayModeForTab(tab));
   drawSlice2D(); drawChart();
   requestRender();
@@ -1068,6 +1172,8 @@ peelUI.elements.heatChk.addEventListener('change', () => {
 // objects changed: adjacency, tag target, stale peel result
 function onObjectsChanged() {
   if (overlay.peel && !state.objects.length) overlay.peel = null;
+  if (!state.objects.some((o) => o.generated)) clearDimpleMarkers();
+  if (supportUI) supportUI.refresh();
   syncTagTarget();
   applyOverlay();
 }
@@ -1087,5 +1193,7 @@ window.SupportStudio = {
   overlay, adjacency, ensureAdjacency,
   get selectionUI() { return selectionUI; },
   get peelUI() { return peelUI; },
+  get supportUI() { return supportUI; },
+  generated, runPeelOnGenerated, exportMeshes,
   tagTarget, syncTagTarget, applyOverlay, pickPartFromEvent, resetView: defaultCamera,
 };
