@@ -2,6 +2,7 @@
 // Runs searchAutoPose in phase4_worker.js (module Web Worker), with a main-thread fallback.
 
 import { runPhase4Job } from "./phase4_worker.js";
+import { saveJobResult, loadJobResult } from "./compute_offload.js";
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const f1 = (v) => (Number.isFinite(Number(v)) ? Number(v).toFixed(1) : "-");
@@ -105,7 +106,7 @@ export function createAutoPoseUI({ containerEl, getInput, getCalibration, onAppl
         '<span>Peak area ' + f0(r.peakAreaMm2) + " mm2</span>" +
         '<span>Height ' + f1(r.heightMm) + " mm</span>" +
         '<span>No-Touch overhang ' + f1(r.noTouchOverhangMm2) + " mm2</span>" +
-        '<span>' + esc(r.verdict || "") + "</span>" +
+        '<span>' + (Number.isFinite(Number(r.successPct)) ? 'Success ' + Math.round(Number(r.successPct)) + '%' : esc(r.verdict || '')) + '</span>' +
       "</span></button>";
   }
 
@@ -115,7 +116,7 @@ export function createAutoPoseUI({ containerEl, getInput, getCalibration, onAppl
     el.cards.hidden = !result.recommendations.length;
     const b = result.baseline;
     el.baseNote.hidden = !b;
-    if (b) el.baseNote.textContent = "Current loaded pose: " + f2(b.peelMargin) + "x (" + b.verdict + "). Tap a card to apply it.";
+    if (b) el.baseNote.textContent = "Current loaded pose: " + f2(b.peelMargin) + "x" + (Number.isFinite(Number(b.successPct)) ? ", Success " + Math.round(Number(b.successPct)) + "%" : "") + " (" + b.verdict + "). Tap a card to apply it.";
   }
 
   async function find() {
@@ -145,6 +146,7 @@ export function createAutoPoseUI({ containerEl, getInput, getCalibration, onAppl
       res.threaded = runner.threaded;
       result = res;
       render();
+      saveJobResult("autopose", res);
       setStatus("Found " + res.recommendations.length + " poses in " + Math.round(lastWallMs) + " ms" + (runner.threaded ? "" : " on the main thread") + ".");
       return res;
     } catch (e) {
@@ -167,6 +169,13 @@ export function createAutoPoseUI({ containerEl, getInput, getCalibration, onAppl
     appliedRank = rec.rank;
     render();
     setStatus("Applied pose #" + rec.rank + " (" + f2(rec.peelMargin) + "x).");
+  });
+
+  loadJobResult("autopose").then((saved) => {
+    if (saved && Array.isArray(saved.recommendations) && saved.recommendations.length && !result) {
+      result = saved;
+      render();
+    }
   });
 
   return {

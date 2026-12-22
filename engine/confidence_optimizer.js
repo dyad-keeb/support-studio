@@ -1,0 +1,563 @@
+// confidence_optimizer.js - Phase 5 Closed-Loop Target Confidence Optimizer.
+// Multi-basin orientation search + supported Topo-Opt screening + failure-mode-targeted
+// reinforcement + plateau/local-minimum escape + local orientation refinement + high-trial MC verification.
+// Zero-dependency ES module: runs in Browser Web Worker and Headless Node.
+
+import { searchAutoPose, transformPartPositions } from "./autopose.js";
+import { optimizeSupports, DEFAULT_TOPO_OPTIONS } from "./topo_optimizer.js";
+import { runMonteCarloSim, failureModeLabel } from "./monte_carlo.js";
+import { mergeCalibration, toPeelSimParams } from "./calibration_profile.js";
+
+const DEG = Math.PI / 180;
+const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+
+// ---------------------------------------------------------------- SO(3) orientation distance
+function rotMatrixXYZ(rxDeg, ryDeg, rzDeg) {
+  const ax = rxDeg * DEG, ay = ryDeg * DEG, az = rzDeg * DEG;
+  const cx = Math.cos(ax), sx = Math.sin(ax);
+  const cy = Math.cos(ay), sy = Math.sin(ay);
+  const cz = Math.cos(az), sz = Math.sin(az);
+  return [
+    cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx,
+    sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx,
+    -sy, cy * sx, cy * cx,
+  ];
+}
+
+/** True SO(3) geodesic angular distance (deg) between two XYZ rotations. */
+export function orientationDistanceDeg(a, b) {
+  const ra = rotMatrixXYZ(Number(a.rx) || 0, Number(a.ry) || 0, Number(a.rz) || 0);
+  const rb = rotMatrixXYZ(Number(b.rx) || 0, Number(b.ry) || 0, Number(b.rz) || 0);
+  // trace(Ra^T * Rb) = sum_i ra[i] * rb[i]
+  let tr = 0;
+  for (let i = 0; i < 9; i++) tr += ra[i] * rb[i];
+  const cosAng = Math.max(-1, Math.min(1, (tr - 1) * 0.5));
+  return Math.acos(cosAng) / DEG;
+}
+
+function boundsOf(pos) {
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (let i = 0; i < pos.length; i += 3) {
+    const x = pos[i], y = pos[i + 1], z = pos[i + 2];
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+  }
+  return {
+    minX, maxX, minY, maxY, minZ, maxZ,
+    sizeX: Math.max(0, maxX - minX),
+    sizeY: Math.max(0, maxY - minY),
+    sizeZ: Math.max(0, maxZ - minZ),
+    cx: 0.5 * (minX + maxX),
+    cy: 0.5 * (minY + maxY),
+  };
+}
+
+function cornerPlacementForOrientation(basePos, origBounds, rot, plateBounds, corner = "front-left", targetMinZ = 4.0) {
+  const rotated = transformPartPositions(basePos, {
+    rotationDeg: rot,
+    offsetMm: { x: 0, y: 0, z: targetMinZ },
+    absoluteZ: true,
+  });
+  const b = boundsOf(rotated);
+  const pMinX = Number(plateBounds?.minX ?? 0);
+  const pMaxX = Number(plateBounds?.maxX ?? 218.88);
+  const pMinY = Number(plateBounds?.minY ?? 0);
+  const pMaxY = Number(plateBounds?.maxY ?? 122.88);
+  const margin = 4.0;
+  const availX = pMaxX - pMinX - 2 * margin;
+  const availY = pMaxY - pMinY - 2 * margin;
+  if (b.sizeX > availX + 4 || b.sizeY > availY + 4) return null;
+
+  const loX = Math.min((pMinX + pMaxX) * 0.5, pMinX + margin + b.sizeX * 0.5);
+  const hiX = Math.max((pMinX + pMaxX) * 0.5, pMaxX - margin - b.sizeX * 0.5);
+  const loY = Math.min((pMinY + pMaxY) * 0.5, pMinY + margin + b.sizeY * 0.5);
+  const hiY = Math.max((pMinY + pMaxY) * 0.5, pMaxY - margin - b.sizeY * 0.5);
+
+  let cx = (pMinX + pMaxX) * 0.5;
+  let cy = (pMinY + pMaxY) * 0.5;
+  if (corner === "front-left") { cx = loX; cy = loY; }
+  else if (corner === "front-right") { cx = hiX; cy = loY; }
+  else if (corner === "back-left") { cx = loX; cy = hiY; }
+  else if (corner === "back-right") { cx = hiX; cy = hiY; }
+
+  return {
+    label: (rot.rx === 0 && rot.ry === 0 && rot.rz === 0 ? "Baseline" : "Tilt " + rot.rx + "/" + rot.ry + "/" + rot.rz) + " (" + corner + ")",
+    posLabel: corner,
+    rotationDeg: { rx: rot.rx, ry: rot.ry, rz: rot.rz },
+    offsetMm: {
+      x: Number((cx - origBounds.cx).toFixed(2)),
+      y: Number((cy - origBounds.cy).toFixed(2)),
+      z: Number(targetMinZ.toFixed(2)),
+    },
+  };
+}
+
+// ---------------------------------------------------------------- metrics & reinforcement
+function summarizeMc(mc, targetConfidence) {
+  const cbz = Array.isArray(mc?.confidenceByZ) ? mc.confidenceByZ : [];
+  let minZProb = cbz.length ? Infinity : (mc?.successProbability ?? 0);
+  let worstLayer = null;
+  const weakBands = [];
+
+  for (const e of cbz) {
+    if (!worstLayer || e.successProb < worstLayer.successProb) {
+      worstLayer = e;
+      minZProb = e.successProb;
+    }
+    if (e.successProb < targetConfidence) weakBands.push(e);
+  }
+
+  const overallProb = Number(mc?.successProbability ?? 0);
+  const worstMode =
+    (worstLayer && worstLayer.dominantMode && worstLayer.dominantMode !== "none" ? worstLayer.dominantMode : null) ||
+    (mc?.failureModesByZ && mc.failureModesByZ[0] ? mc.failureModesByZ[0].mode : "none");
+
+  const worstZBand = worstLayer
+    ? "z = " + Math.floor(worstLayer.zMm / 8) * 8 + "-" + (Math.floor(worstLayer.zMm / 8) * 8 + 8) + " mm"
+    : (mc?.failureModesByZ && mc.failureModesByZ[0] ? mc.failureModesByZ[0].zBand : "-");
+
+  return {
+    overallProb,
+    overallPct: Number((overallProb * 100).toFixed(1)),
+    minZProb,
+    minZPct: Number((minZProb * 100).toFixed(1)),
+    worstMode,
+    worstZBand,
+    weakBands,
+    targetMet: overallProb >= targetConfidence && minZProb >= targetConfidence,
+  };
+}
+
+function isBetterCandidate(a, b) {
+  if (!b) return true;
+  if (!a) return false;
+  // Primary: maximize minZBandConfidence (eliminate weak Z bands)
+  if (Math.abs(a.summary.minZProb - b.summary.minZProb) > 0.008) {
+    return a.summary.minZProb > b.summary.minZProb;
+  }
+  // Secondary: maximize overall successProbability
+  if (Math.abs(a.summary.overallProb - b.summary.overallProb) > 0.008) {
+    return a.summary.overallProb > b.summary.overallProb;
+  }
+  // Tertiary: higher median margin
+  const mA = Number(a.mc?.marginDistribution?.p50 ?? 0);
+  const mB = Number(b.mc?.marginDistribution?.p50 ?? 0);
+  if (Math.abs(mA - mB) > 0.03) return mA > mB;
+  // Tie-breaker: lower support volume
+  return (a.volumeMm3 || 1e9) < (b.volumeMm3 || 1e9);
+}
+
+/**
+ * Apply failure-mode-targeted structural reinforcement to Topo-Opt parameters.
+ */
+function reinforceTopoOptions(prevOpts, dominantMode, level = 1) {
+  const next = { ...prevOpts };
+  let action = "Reinforced supports";
+
+  if (dominantMode === "rim_peel_snap" || dominantMode === "tip_tear" || dominantMode === "unsupported_island") {
+    next.targetMargin = Math.min(5.5, Number((next.targetMargin ?? 3.0) + 0.85));
+    next.tipDiameterMm = Math.min(0.72, Number(((next.tipDiameterMm ?? 0.45) + 0.08).toFixed(3)));
+    next.criticalTipDiameterMm = Math.min(0.75, Number(((next.criticalTipDiameterMm ?? 0.48) + 0.08).toFixed(3)));
+    next.tipSpacingMm = Math.max(3.8, Number(((next.tipSpacingMm ?? 5.8) * 0.86).toFixed(2)));
+    next.maxTips = Math.min(340, Math.round((next.maxTips ?? 220) + 40));
+    next.candidatePathsPerTip = Math.min(6, (next.candidatePathsPerTip ?? 4) + 1);
+    next.initTrunkDiameterMm = Math.min(2.9, Number(((next.initTrunkDiameterMm ?? 2.35) + 0.15).toFixed(2)));
+    action = "Reinforced tips & redundant trunks for " + failureModeLabel(dominantMode) + " (tip " + next.tipDiameterMm.toFixed(2) + " mm, spacing " + next.tipSpacingMm.toFixed(1) + " mm)";
+  } else if (dominantMode === "neck_bending" || dominantMode === "neck_buckle" || dominantMode === "hinge_rocking" || dominantMode === "hinge_rock" || dominantMode === "tip_deflection") {
+    next.targetMargin = Math.min(5.5, Number((next.targetMargin ?? 3.0) + 0.75));
+    next.neckDiameterMm = Math.min(1.55, Number(((next.neckDiameterMm ?? 0.90) + 0.18).toFixed(2)));
+    next.minTrunkDiameterMm = Math.min(2.40, Number(((next.minTrunkDiameterMm ?? 1.55) + 0.25).toFixed(2)));
+    next.initTrunkDiameterMm = Math.min(3.00, Number(((next.initTrunkDiameterMm ?? 2.35) + 0.28).toFixed(2)));
+    next.maxTrunkDiameterMm = Math.min(3.40, Number(((next.maxTrunkDiameterMm ?? 2.80) + 0.30).toFixed(2)));
+    next.braceDiameterMm = Math.min(1.45, Number(((next.braceDiameterMm ?? 0.95) + 0.16).toFixed(2)));
+    next.slendernessBraceLimit = Math.max(5.5, Number(((next.slendernessBraceLimit ?? 8.5) * 0.85).toFixed(2)));
+    action = "Stiffened trunks & X-bracing for " + failureModeLabel(dominantMode) + " (neck " + next.neckDiameterMm.toFixed(2) + " mm, trunk " + next.initTrunkDiameterMm.toFixed(2) + " mm)";
+  } else if (dominantMode === "base_adhesion") {
+    next.enableDashedBlades = true;
+    next.bladeThicknessMm = Math.min(0.95, Number(((next.bladeThicknessMm ?? 0.55) + 0.14).toFixed(2)));
+    next.bladeMaxHeightMm = Math.min(24.0, Number(((next.bladeMaxHeightMm ?? 14.0) + 4.0).toFixed(1)));
+    next.raftThicknessMm = Math.min(2.2, Number(((next.raftThicknessMm ?? 1.4) + 0.30).toFixed(2)));
+    next.raftMarginMm = Math.min(5.5, Number(((next.raftMarginMm ?? 3.0) + 0.9).toFixed(1)));
+    next.tipDiameterMm = Math.min(0.68, Number(((next.tipDiameterMm ?? 0.45) + 0.06).toFixed(3)));
+    action = "Strengthened raft & base blades for Base adhesion (raft " + next.raftThicknessMm.toFixed(1) + " mm, blade " + next.bladeThicknessMm.toFixed(2) + " mm)";
+  } else {
+    next.targetMargin = Math.min(5.5, Number((next.targetMargin ?? 3.0) + 0.6 * level));
+    next.tipDiameterMm = Math.min(0.68, Number(((next.tipDiameterMm ?? 0.45) + 0.06).toFixed(3)));
+    next.initTrunkDiameterMm = Math.min(2.95, Number(((next.initTrunkDiameterMm ?? 2.35) + 0.18).toFixed(2)));
+    action = "Global support reinforcement (target margin " + next.targetMargin.toFixed(1) + "x)";
+  }
+
+  return { topoOpts: next, action };
+}
+
+function diagnoseBottleneck(best, targetConfidence, cal) {
+  if (!best || best.summary.targetMet) return null;
+  const targetPct = Math.round(targetConfidence * 100);
+  const achievedPct = best.summary.overallPct;
+  const minZPct = best.summary.minZPct;
+  const mode = best.summary.worstMode;
+  const zBand = best.summary.worstZBand;
+  const topDriver = best.mc?.sensitivityDrivers?.[0];
+
+  const parts = [];
+  parts.push("Best achievable print confidence is " + achievedPct.toFixed(1) + "% (worst Z band " + zBand + " at " + minZPct.toFixed(1) + "%, target " + targetPct + "%).");
+
+  if (mode === "rim_peel_snap") {
+    if (cal.T_short < 0.46 || cal.alpha > 1.0) {
+      parts.push("Aged vat film tension (T_short " + cal.T_short.toFixed(2) + " N/mm, alpha " + cal.alpha.toFixed(2) + ") drives rim peel snap at " + zBand + "; retensioning or replacing the film or reducing peel adhesion is needed to reach " + targetPct + "%.");
+    } else {
+      parts.push("Top-layer rim peel snap at " + zBand + " is limited by part wall thickness and green resin strength" + (topDriver ? " (top driver: " + topDriver.label + ")" : "") + ".");
+    }
+  } else if (mode === "base_adhesion") {
+    parts.push("Early-layer base adhesion at " + zBand + " is limited by build-plate leveling scatter; tightening plate leveling or increasing bottom exposure improves margin.");
+  } else {
+    parts.push("Dominant limit is " + failureModeLabel(mode) + " at " + zBand + (topDriver ? " (top driver: " + topDriver.label + ")" : "") + ".");
+  }
+
+  return parts.join(" ");
+}
+
+// ---------------------------------------------------------------- main optimizer
+/**
+ * Closed-loop multi-basin optimizer targeting >= targetConfidence across all Z bands.
+ *
+ * @param {object} input
+ * @param {Float32Array} input.basePositions    Part triangles in base/loaded frame (when allowOrientationChange=true)
+ * @param {Float32Array} [input.worldPositions] Part triangles in current world frame (used when allowOrientationChange=false)
+ * @param {Uint8Array|null} [input.faceTags]
+ * @param {object} [input.calibration]
+ * @param {object} [input.vat]
+ * @param {object} [input.plateBounds]          { minX, maxX, minY, maxY } usable LCD bounds
+ * @param {number} [input.targetConfidence=0.90]
+ * @param {number} [input.maxIterations=5]
+ * @param {boolean} [input.allowOrientationChange=true]
+ * @param {string} [input.preset="typical"]
+ * @param {number} [input.screenTrials=48]
+ * @param {number} [input.finalTrials=160]
+ * @param {number} [input.seed=20261221]
+ * @param {Function} [input.onProgress]
+ */
+export function optimizeToTargetConfidence(input = {}) {
+  const t0 = now();
+  const cal = mergeCalibration(undefined, input.calibration || {});
+  const simParams = toPeelSimParams(cal);
+  const vat = input.vat ? { ...simParams.vat, ...input.vat } : simParams.vat;
+  const plateBounds = input.plateBounds || { minX: 0, maxX: cal.lcdLongMm || 218.88, minY: 0, maxY: cal.lcdShortMm || 122.88 };
+  const targetConfidence = Math.max(0.5, Math.min(0.99, Number(input.targetConfidence ?? 0.90)));
+  const maxIterations = Math.max(2, Math.min(8, Math.round(Number(input.maxIterations ?? 5))));
+  const allowOrientationChange = input.allowOrientationChange !== false;
+  const preset = input.preset || "typical";
+  const screenTrials = Math.max(24, Math.min(80, Math.round(Number(input.screenTrials ?? 48))));
+  const finalTrials = Math.max(80, Math.min(300, Math.round(Number(input.finalTrials ?? 160))));
+  const seed = Number(input.seed ?? 20261221);
+  const onProgress = typeof input.onProgress === "function" ? input.onProgress : null;
+
+  const basePositions = input.basePositions instanceof Float32Array
+    ? input.basePositions
+    : Float32Array.from(input.basePositions || input.worldPositions || []);
+  const currentWorldPositions = input.worldPositions instanceof Float32Array
+    ? input.worldPositions
+    : (input.worldPositions ? Float32Array.from(input.worldPositions) : basePositions);
+  if (basePositions.length < 9) throw new Error("optimizeToTargetConfidence requires a non-empty part mesh.");
+
+  const faceTags = input.faceTags || null;
+  const origBounds = boundsOf(basePositions);
+  const report = (pct, detail) => { if (onProgress) onProgress({ pct, detail }); };
+
+  const baseTopoOpts = {
+    ...DEFAULT_TOPO_OPTIONS,
+    plateBounds: { minX: plateBounds.minX, maxX: plateBounds.maxX, minY: plateBounds.minY, maxY: plateBounds.maxY },
+    calibration: cal,
+    overhangAngleDeg: Number(input.overhangAngleDeg ?? 45),
+    cylinderSides: 6,
+    maxIterations: 4,
+  };
+
+  const evaluatePoseWithSupports = (pose, topoOpts, trials, trialSeed, fullQuality = false) => {
+    const posedPositions = pose
+      ? transformPartPositions(basePositions, {
+          rotationDeg: pose.rotationDeg,
+          offsetMm: pose.offsetMm,
+          absoluteZ: true,
+        })
+      : currentWorldPositions;
+
+    const runTopo = {
+      ...topoOpts,
+      cylinderSides: fullQuality ? 10 : 6,
+      maxIterations: fullQuality ? 6 : 4,
+    };
+    const sup = optimizeSupports({ positions: posedPositions, faceTags }, runTopo);
+    const mc = runMonteCarloSim({
+      partPositions: posedPositions,
+      supportPositions: sup.positions,
+      contacts: sup.peelContacts,
+      calibration: cal,
+      vat,
+      trialCount: trials,
+      preset,
+      seed: trialSeed,
+      maxLayers: fullQuality ? 10 : 8,
+      gridStepMm: fullQuality ? 4.5 : 5.5,
+      workerCount: 1,
+    });
+    const summary = summarizeMc(mc, targetConfidence);
+    const volumeMm3 = Number(sup.stats?.volumeMm3 ?? sup.optimization?.finalVolumeMm3 ?? 0);
+    return { pose, topoOpts, sup, mc, summary, volumeMm3 };
+  };
+
+  const iterations = [];
+  let bestOverall = null;
+  const distinctBasins = [];
+
+  // ---------------------------------------------------------------- Stage 1: Diverse Orientation Basin Discovery
+  if (allowOrientationChange) {
+    report(8, "Stage 1: discovering diverse orientation basins...");
+    const ap = searchAutoPose(
+      { positions: basePositions, faceTags },
+      {
+        calibration: cal,
+        topK: 6,
+        mcTrials: 0,
+        allowOffCenter: true,
+        allowYawSearch: true,
+        plateBounds,
+      }
+    );
+
+    const pool = [];
+    // Include Auto-Pose top candidates first
+    for (const r of ap.recommendations || []) {
+      pool.push({
+        label: r.label,
+        posLabel: r.posLabel || "off-center",
+        rotationDeg: { rx: r.rotationDeg.rx, ry: r.rotationDeg.ry, rz: r.rotationDeg.rz },
+        offsetMm: { x: r.offsetMm.x, y: r.offsetMm.y, z: r.offsetMm.z },
+      });
+    }
+    // Seed canonical diverse orientation families so we never get trapped in one bare-part local minimum
+    const seedFamilies = [
+      { rx: 0, ry: 0, rz: 0, corner: "front-left" },
+      { rx: -30, ry: 30, rz: 0, corner: "front-left" },
+      { rx: 0, ry: 45, rz: 90, corner: "front-left" },
+      { rx: 30, ry: 30, rz: 45, corner: "front-right" },
+      { rx: -45, ry: 45, rz: 0, corner: "front-left" },
+      { rx: 0, ry: 0, rz: 90, corner: "front-right" },
+      { rx: 35, ry: -30, rz: 90, corner: "back-left" },
+      { rx: 45, ry: 0, rz: 45, corner: "front-left" },
+    ];
+    for (const f of seedFamilies) {
+      const p = cornerPlacementForOrientation(basePositions, origBounds, { rx: f.rx, ry: f.ry, rz: f.rz }, plateBounds, f.corner, 4.0);
+      if (p) pool.push(p);
+    }
+
+    // Greedily pick K = 6 distinct basins separated by >= 25 deg in SO(3) orientation space
+    for (const cand of pool) {
+      const farEnough = distinctBasins.every((b) => orientationDistanceDeg(b.rotationDeg, cand.rotationDeg) >= 25.0);
+      if (farEnough) distinctBasins.push(cand);
+      if (distinctBasins.length >= 6) break;
+    }
+    if (!distinctBasins.length && ap.baseline) {
+      distinctBasins.push({
+        label: "Baseline",
+        posLabel: "center",
+        rotationDeg: { rx: 0, ry: 0, rz: 0 },
+        offsetMm: { x: 0, y: 0, z: Math.max(0.5, origBounds.minZ) },
+      });
+    }
+  } else {
+    distinctBasins.push({
+      label: "Current pose",
+      posLabel: "current",
+      rotationDeg: { rx: 0, ry: 0, rz: 0 },
+      offsetMm: { x: 0, y: 0, z: Math.max(0, origBounds.minZ) },
+      keepCurrent: true,
+    });
+  }
+
+  // ---------------------------------------------------------------- Stage 2: Supported Multi-Basin Screening
+  const screenCount = allowOrientationChange ? Math.min(4, distinctBasins.length) : 1;
+  const screened = [];
+  for (let bi = 0; bi < screenCount; bi++) {
+    const basin = distinctBasins[bi];
+    report(18 + Math.round((bi / Math.max(1, screenCount)) * 28), "Stage 2: screening orientation basin " + (bi + 1) + "/" + screenCount + " (" + basin.label + ")...");
+    const ev = evaluatePoseWithSupports(basin.keepCurrent ? null : basin, baseTopoOpts, screenTrials, seed + bi * 131, false);
+    ev.basinIndex = bi;
+    ev.basinLabel = basin.label;
+    ev.reinforceSteps = 0;
+    screened.push(ev);
+
+    iterations.push({
+      step: iterations.length + 1,
+      stage: "screen",
+      basinLabel: basin.label,
+      rotationDeg: basin.rotationDeg,
+      overallPct: ev.summary.overallPct,
+      minZPct: ev.summary.minZPct,
+      worstZBand: ev.summary.worstZBand,
+      dominantMode: ev.summary.worstMode,
+      action: "Screened supported basin #" + (bi + 1),
+      supportVolumeMm3: Number(ev.volumeMm3.toFixed(0)),
+    });
+
+    if (isBetterCandidate(ev, bestOverall)) bestOverall = ev;
+  }
+
+  // Sort screened basins by actual supported print confidence (keep top 3 alive for beam search)
+  screened.sort((a, b) => (isBetterCandidate(a, b) ? -1 : 1));
+
+  // ---------------------------------------------------------------- Stage 3: Closed-Loop Reinforcement + Basin Switching + Local Orientation Refinement
+  let activeIdx = 0;
+  let active = screened[0];
+  let triedLocalPerturb = false;
+
+  for (let iter = 1; iter <= maxIterations; iter++) {
+    if (bestOverall && bestOverall.summary.targetMet) break;
+
+    report(48 + Math.round((iter / maxIterations) * 34), "Pass " + iter + "/" + maxIterations + ": reinforcing " + active.basinLabel + "...");
+
+    // Decide whether to reinforce active basin, switch basin, or try local +/- 12 deg perturbation
+    const needSwitch =
+      allowOrientationChange &&
+      active.reinforceSteps >= 2 &&
+      (activeIdx + 1 < screened.length || !triedLocalPerturb);
+
+    if (needSwitch && activeIdx + 1 < screened.length) {
+      activeIdx++;
+      active = screened[activeIdx];
+    } else if (needSwitch && !triedLocalPerturb) {
+      triedLocalPerturb = true;
+      // Local orientation refinement (+/- 12 deg around bestOverall) to escape coarse-grid local minima
+      const baseRot = bestOverall.pose ? bestOverall.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 };
+      const corner = bestOverall.pose?.posLabel || "front-left";
+      const deltas = [
+        { drx: 0, dry: 12, drz: 0 },
+        { drx: -12, dry: 0, drz: 0 },
+        { drx: 0, dry: -12, drz: 12 },
+      ];
+      let bestLocal = null;
+      for (let di = 0; di < deltas.length; di++) {
+        const d = deltas[di];
+        const candRot = { rx: baseRot.rx + d.drx, ry: baseRot.ry + d.dry, rz: baseRot.rz + d.drz };
+        const p = cornerPlacementForOrientation(basePositions, origBounds, candRot, plateBounds, corner, 4.0);
+        if (!p) continue;
+        const ev = evaluatePoseWithSupports(p, bestOverall.topoOpts, screenTrials, seed + 500 + iter * 41 + di * 17, false);
+        ev.basinLabel = p.label;
+        ev.reinforceSteps = 0;
+        if (isBetterCandidate(ev, bestLocal)) bestLocal = ev;
+      }
+      if (bestLocal) {
+        iterations.push({
+          step: iterations.length + 1,
+          stage: "refine",
+          basinLabel: bestLocal.basinLabel,
+          rotationDeg: bestLocal.pose.rotationDeg,
+          overallPct: bestLocal.summary.overallPct,
+          minZPct: bestLocal.summary.minZPct,
+          worstZBand: bestLocal.summary.worstZBand,
+          dominantMode: bestLocal.summary.worstMode,
+          action: "Local orientation refinement (+/-12 deg around best basin)",
+          supportVolumeMm3: Number(bestLocal.volumeMm3.toFixed(0)),
+        });
+        if (isBetterCandidate(bestLocal, bestOverall)) {
+          bestOverall = bestLocal;
+          active = bestLocal;
+        }
+        continue;
+      }
+    }
+
+    // Apply failure-mode-targeted structural reinforcement to active basin
+    const prevMinZ = active.summary.minZProb;
+    const prevOverall = active.summary.overallProb;
+    const { topoOpts: nextTopo, action } = reinforceTopoOptions(active.topoOpts, active.summary.worstMode, active.reinforceSteps + 1);
+    const nextEv = evaluatePoseWithSupports(
+      active.pose,
+      nextTopo,
+      Math.min(64, screenTrials + 8),
+      seed + 900 + iter * 73,
+      false
+    );
+    nextEv.basinLabel = active.basinLabel;
+    nextEv.reinforceSteps = active.reinforceSteps + 1;
+
+    iterations.push({
+      step: iterations.length + 1,
+      stage: "reinforce",
+      basinLabel: active.basinLabel,
+      rotationDeg: active.pose ? active.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 },
+      overallPct: nextEv.summary.overallPct,
+      minZPct: nextEv.summary.minZPct,
+      worstZBand: nextEv.summary.worstZBand,
+      dominantMode: nextEv.summary.worstMode,
+      action,
+      supportVolumeMm3: Number(nextEv.volumeMm3.toFixed(0)),
+    });
+
+    if (isBetterCandidate(nextEv, bestOverall)) bestOverall = nextEv;
+    active = nextEv;
+
+    // Plateau escape: if confidence gain < 2% and target not met, switch to next diverse basin on next pass
+    const gain = Math.max(nextEv.summary.minZProb - prevMinZ, nextEv.summary.overallProb - prevOverall);
+    if (!nextEv.summary.targetMet && gain < 0.02 && allowOrientationChange && activeIdx + 1 < screened.length) {
+      activeIdx++;
+      active = screened[activeIdx];
+    }
+  }
+
+  // ---------------------------------------------------------------- Stage 4: Final High-Trial Verification
+  report(88, "Stage 4: running " + finalTrials + "-trial verification on winning solution...");
+  const verified = evaluatePoseWithSupports(
+    bestOverall.pose,
+    bestOverall.topoOpts,
+    finalTrials,
+    seed + 7777,
+    true
+  );
+  verified.basinLabel = bestOverall.basinLabel;
+
+  const targetAchieved = verified.summary.targetMet;
+  const bottleneck = targetAchieved ? null : diagnoseBottleneck(verified, targetConfidence, cal);
+  const elapsedMs = Number((now() - t0).toFixed(1));
+  report(100, targetAchieved ? "Target confidence achieved." : "Optimization complete.");
+
+  return {
+    targetAchieved,
+    targetConfidence,
+    targetPct: Math.round(targetConfidence * 100),
+    allowOrientationChange,
+    winningPose: verified.pose || {
+      label: "Current pose",
+      posLabel: "current",
+      rotationDeg: { rx: 0, ry: 0, rz: 0 },
+      offsetMm: { x: 0, y: 0, z: Math.max(0, origBounds.minZ) },
+      keepCurrent: true,
+    },
+    winningSupports: {
+      positions: verified.sup.positions,
+      triCount: verified.sup.triCount,
+      stats: verified.sup.stats,
+      optimization: verified.sup.optimization,
+      gate: verified.sup.gate,
+      peelContacts: verified.sup.peelContacts,
+      dimples: verified.sup.dimples,
+      mode: "topo",
+    },
+    monteCarlo: {
+      ...verified.mc,
+      source: input.source || "local-workers",
+    },
+    summary: verified.summary,
+    basinsExplored: screenCount,
+    exploredOrientations: screened.map((s) => ({
+      label: s.basinLabel,
+      rotationDeg: s.pose ? s.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 },
+      overallPct: s.summary.overallPct,
+      minZPct: s.summary.minZPct,
+    })),
+    iterations,
+    bottleneck,
+    elapsedMs,
+  };
+}

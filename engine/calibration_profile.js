@@ -7,12 +7,13 @@ export const DEFAULT_CALIBRATION_PROFILE = Object.freeze({
   schemaVersion: 1,
   status: "assumed",
   label: "Siraya Tech Blu Lava Black - Aged 113k Film (Assumed Baseline)",
-  notes: "Assumed baseline calibration values. Override any field or paste measured JSON at any time.",
+  notes: "Exposure calibrated at 3.7 s (AmeraLabs Town 45-deg cantilevered cylinders clean to 0.254 mm / 0.010 in). Green modulus, tip tear, and adhesion remain assumed baseline values until directly measured; override any field or paste JSON at any time.",
 
   // Resin & exposure parameters
   resinName: "Siraya Tech Blu Lava Black (assumed baseline)",
   layerHeightMm: 0.05,
-  normalExposureS: 3.5,
+  normalExposureS: 3.7,
+  minFeatureMm: 0.254,
   greenModulusMPa: 650.0,
   tipTearStrengthMPa: 14.0,
   partRimStrengthMPa: 11.0,

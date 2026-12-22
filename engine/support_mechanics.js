@@ -3,13 +3,13 @@
 // Zero-dependency ES module using typed arrays (Web Worker + Node + WASM-ready).
 
 /**
- * Configurable resin & exposure parameters (Siraya Tech Blu Tough, 0.05 mm layers, 3.5 s normal).
+ * Configurable resin & exposure parameters (Siraya Tech Blu Tough, 0.05 mm layers, 3.7 s normal).
  * These are the exact knobs sharpened by exposure calibration prints.
  */
 export const DEFAULT_RESIN_PARAMS = Object.freeze({
   resinName: "Siraya Tech Blu Tough (Lava Black)",
   layerHeightMm: 0.05,
-  normalExposureS: 3.5,
+  normalExposureS: 3.7,
   greenModulusMpa: 650.0,            // E_green (300-1133 MPa; scales tip & neck stiffness)
   tipTearStrengthMpa: 14.0,          // sigma_tear at green tip neck (12-20 MPa)
   partRimStrengthMpa: 11.0,          // green-state thin-wall / top-layer rim strength

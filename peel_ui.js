@@ -21,7 +21,7 @@ export const TENSION_PRESETS = Object.freeze({
 });
 
 export const DEFAULT_RESIN_INPUTS = Object.freeze({
-  normalExposureS: 3.5,
+  normalExposureS: 3.7,
   greenModulusMpa: 650,
   tipTearStrengthMpa: 14,
   lateralBleedMm: 0,

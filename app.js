@@ -11,6 +11,8 @@ import { createPeelUI, MARGIN_COLORS } from './peel_ui.js';
 import { createSupportUI } from './support_ui.js';
 import { calibrationStore } from './calibration_store.js';
 import { createAutoPoseUI } from './autopose_ui.js';
+import { createPlateLayoutUI } from './plate_ui.js';
+import { createMonteCarloUI } from './mc_ui.js';
 
 const $ = (id) => document.getElementById(id);
 const DEG = Math.PI / 180;
@@ -102,8 +104,8 @@ scene.add(sliceLines);
 // ---------------------------------------------------------------- vertex-color overlay manager
 // Overhangs (Pose), surface tags (Tag) and the peel stress heatmap (Peel) all write per-vertex colors on the part.
 // Exactly one mode paints at a time; 'plain' restores the studio white part. Supports always stay warm orange.
-const overlay = { mode: 'overhangs', tagPreview: null, peel: null, peelZ: null };
-const OVERLAY_LABEL = { overhangs: 'Overhang faces', tags: 'Surface tags', peel: 'Peel stress', plain: '' };
+const overlay = { mode: 'overhangs', tagPreview: null, peel: null, peelZ: null, confidence: null, confidenceOn: false };
+const OVERLAY_LABEL = { overhangs: 'Overhang faces', tags: 'Surface tags', peel: 'Peel stress', confidence: '', plain: '' };
 
 function lin(hex) { return new THREE.Color(hex); }
 const PEEL_BAND = { pass: lin(MARGIN_COLORS.pass), warn: lin(MARGIN_COLORS.warn), stop: lin(MARGIN_COLORS.stop) };
@@ -182,6 +184,35 @@ function paintPeelPart(o, col) {
   }
 }
 
+// Confidence heatmap: each part triangle takes the Monte Carlo survival color at its height.
+const CONF_COLORS = { high: lin(0x3b9a62), mid: lin(0xd89a2b), low: lin(0xd96a2b), crit: lin(0xc93b3b) };
+function confProbAtZ(prof, z) {
+  if (z <= prof[0].zMm) return prof[0].successProb;
+  const last = prof[prof.length - 1];
+  if (z >= last.zMm) return last.successProb;
+  for (let i = 1; i < prof.length; i++) {
+    if (z <= prof[i].zMm) {
+      const a = prof[i - 1], b = prof[i];
+      const t = b.zMm > a.zMm ? (z - a.zMm) / (b.zMm - a.zMm) : 0;
+      return a.successProb + (b.successProb - a.successProb) * t;
+    }
+  }
+  return last.successProb;
+}
+function paintConfidencePart(o, col) {
+  const prof = (overlay.confidence || []).filter((e) => e && Number.isFinite(e.zMm) && Number.isFinite(e.successProb)).slice().sort((a, b) => a.zMm - b.zMm);
+  const n = o.positions.length / 3;
+  if (!prof.length) { fillFlat(col, n, lin(COLORS.part)); return; }
+  const wp = worldPositions(o);
+  for (let t = 0; t + 2 < n; t += 3) {
+    const i0 = t * 3;
+    const z = (wp[i0 + 2] + wp[i0 + 5] + wp[i0 + 8]) / 3;
+    const p = confProbAtZ(prof, z);
+    const c = p >= 0.9 ? CONF_COLORS.high : p >= 0.7 ? CONF_COLORS.mid : p >= 0.4 ? CONF_COLORS.low : CONF_COLORS.crit;
+    for (let k = 0; k < 3; k++) { col[i0 + k * 3] = c.r; col[i0 + k * 3 + 1] = c.g; col[i0 + k * 3 + 2] = c.b; }
+  }
+}
+
 function setBaseColors(o) {
   const geo = o.mesh.geometry;
   const n = o.positions.length / 3;
@@ -197,6 +228,7 @@ function setBaseColors(o) {
   if (o.role === 'support') fillFlat(arr, n, lin(COLORS.support));
   else if (mode === 'overhangs') paintOverhangs(o, arr);
   else if (mode === 'peel') paintPeelPart(o, arr);
+  else if (mode === 'confidence') paintConfidencePart(o, arr);
   else fillFlat(arr, n, lin(COLORS.part));
   col.needsUpdate = true;
 }
@@ -205,7 +237,19 @@ function applyOverlay() {
   for (const o of state.objects) setBaseColors(o);
   const label = OVERLAY_LABEL[overlay.mode] || '';
   const tag = $('overlayTag');
-  if (tag) { tag.textContent = label; tag.hidden = !label || !state.objects.length; }
+  if (tag) {
+    if (overlay.mode === 'confidence' && state.objects.length) {
+      tag.innerHTML = '<span class="conflegend"><span>Confidence:</span>' +
+        '<i style="background:#3b9a62"></i><span>&gt;=90%</span>' +
+        '<i style="background:#d89a2b"></i><span>70-89%</span>' +
+        '<i style="background:#d96a2b"></i><span>40-69%</span>' +
+        '<i style="background:#c93b3b"></i><span>&lt;40%</span></span>';
+      tag.hidden = false;
+    } else {
+      tag.textContent = label;
+      tag.hidden = !label || !state.objects.length;
+    }
+  }
   const st = $('overlayStatus');
   if (st) st.textContent = label ? 'Showing: ' + label.toLowerCase() + '. Each tab shows its own colors.' : 'Plain studio colors.';
   requestRender();
@@ -216,7 +260,7 @@ function setOverlayMode(mode) { overlay.mode = mode; applyOverlay(); }
 function overlayModeForTab(tab) {
   if (tab === 'pose') return 'overhangs';
   if (tab === 'tag') return 'tags';
-  if (tab === 'peel') return peelUI && peelUI.result && peelUI.elements.heatChk.checked ? 'peel' : 'plain';
+  if (tab === 'peel') return confidenceOverlayActive() ? 'confidence' : peelUI && peelUI.result && peelUI.elements.heatChk.checked ? 'peel' : 'plain';
   return 'plain';
 }
 
@@ -1260,8 +1304,16 @@ peelUI = createPeelUI({
   calibration: calibrationStore,
 });
 peelUI.elements.heatChk.addEventListener('change', () => {
+  if (peelUI.elements.heatChk.checked && overlay.confidenceOn && mcReady) {
+    overlay.confidenceOn = false;
+    mcUI.setHeatmapChecked(false);
+  }
   if (currentTab === 'peel') setOverlayMode(overlayModeForTab('peel'));
 });
+
+function confidenceOverlayActive() {
+  return Boolean(overlay.confidenceOn && overlay.confidence && overlay.confidence.length && mcReady && mcUI.heatmapChecked);
+}
 
 // objects changed: adjacency, tag target, stale peel result
 function onObjectsChanged() {
@@ -1269,9 +1321,120 @@ function onObjectsChanged() {
   if (!state.objects.some((o) => o.generated)) clearDimpleMarkers();
   if (supportUI) supportUI.refresh();
   if (typeof autoPoseUI !== 'undefined' && autoPoseUI) autoPoseUI.refresh();
+  if (typeof plateUI !== 'undefined' && plateUI) plateUI.refresh();
   syncTagTarget();
   applyOverlay();
 }
+
+let mcReady = false;
+// ---------------------------------------------------------------- Phase 5: plate layout & Monte Carlo confidence
+const plateUI = createPlateLayoutUI({
+  containerEl: $('plateLayoutAnchor'),
+  getInput: () => {
+    const parts = state.objects.filter((o) => o.role === 'part');
+    const d = plateDims(state.printer);
+    return {
+      parts: parts.map((o) => ({ id: o.id, name: o.name, positions: worldPositions(o) })),
+      vatConfig: { L_long_mm: d.winLong, L_short_mm: d.winShort, lcdLongMm: d.lcdLong, lcdShortMm: d.lcdShort },
+      calibration: calibrationStore.get(),
+    };
+  },
+  onApplyOffsets: (offsets) => {
+    for (const off of offsets || []) {
+      const o = state.objects.find((q) => q.id === off.id);
+      if (!o) continue;
+      o.user.offset[0] += Number(off.dx) || 0;
+      o.user.offset[1] += Number(off.dy) || 0;
+      applyTransform(o);
+    }
+    const oldSups = state.objects.filter((q) => q.role === 'support');
+    for (const q of oldSups) { modelGroup.remove(q.mesh); q.mesh.geometry.dispose(); }
+    if (oldSups.length) {
+      state.objects = state.objects.filter((q) => q.role !== 'support');
+      clearDimpleMarkers();
+      if (state.selected && !state.objects.some((q) => q.id === state.selected)) state.selected = state.objects[0]?.id || null;
+      refreshList();
+      onObjectsChanged();
+    }
+    syncTransformInputs();
+    scheduleSlice();
+    scheduleSave();
+    requestRender();
+  },
+});
+
+const mcUI = createMonteCarloUI({
+  containerEl: $('mcHost'),
+  formatRotation: (rot) => appEulerFromAutoPose(Number(rot.rx) || 0, Number(rot.ry) || 0, Number(rot.rz) || 0),
+  getOptimizeInput: () => {
+    const target = tagTarget() || state.objects.find((o) => o.role === 'part');
+    if (!target) return null;
+    syncTagTarget();
+    const tags = currentTags(target);
+    const d = plateDims(state.printer);
+    return {
+      basePositions: baseFramePositions(target),
+      worldPositions: worldPositions(target),
+      faceTags: tags && tags.length === target.triangles ? tags : null,
+      calibration: calibrationStore.get(),
+      vat: { L_long_mm: d.winLong, L_short_mm: d.winShort, lcd_long_mm: d.lcdLong, lcd_short_mm: d.lcdShort },
+      plateBounds: { minX: 0, maxX: d.lcdLong, minY: 0, maxY: d.lcdShort },
+      overhangAngleDeg: state.overhangAngleDeg,
+    };
+  },
+  onOptimized: (res) => {
+    if (!res) return;
+    if (res.allowOrientationChange && res.winningPose && !res.winningPose.keepCurrent) {
+      applyAutoPose(res.winningPose);
+    }
+    if (res.winningSupports && res.winningSupports.positions && res.winningSupports.positions.length >= 9) {
+      const inp = supportInput();
+      if (inp) installGeneratedSupports(res.winningSupports, inp);
+    }
+  },
+  onResult: (res, info) => {
+    overlay.confidence = res && Array.isArray(res.confidenceByZ) ? res.confidenceByZ : null;
+    overlay.confidenceOn = Boolean(info && info.showHeatmap);
+    if (overlay.confidenceOn && peelUI && peelUI.elements.heatChk.checked && !info.restored) {
+      peelUI.elements.heatChk.checked = false;
+      peelUI.elements.heatChk.dispatchEvent(new Event('change'));
+    }
+    if (currentTab === 'peel') setOverlayMode(overlayModeForTab('peel'));
+  },
+  onHeatmapToggle: (on) => {
+    overlay.confidenceOn = Boolean(on);
+    if (on && peelUI && peelUI.elements.heatChk.checked) {
+      peelUI.elements.heatChk.checked = false;
+      peelUI.elements.heatChk.dispatchEvent(new Event('change'));
+    }
+    if (currentTab === 'peel') setOverlayMode(overlayModeForTab('peel'));
+    else applyOverlay();
+  },
+  getInput: () => {
+    const parts = state.objects.filter((o) => o.role === 'part');
+    const target = tagTarget() || parts[0];
+    if (!target) return null;
+    const sups = state.objects.filter((o) => o.role === 'support');
+    const d = plateDims(state.printer);
+    let supPos = null;
+    if (sups.length) {
+      const total = sups.reduce((a, s) => a + s.positions.length, 0);
+      supPos = new Float32Array(total);
+      let off = 0;
+      for (const s of sups) { const wp = worldPositions(s); supPos.set(wp, off); off += wp.length; }
+    }
+    const neighborPositions = parts.filter((p) => p.id !== target.id).map((p) => worldPositions(p));
+    return {
+      partPositions: worldPositions(target),
+      supportPositions: supPos,
+      neighborPositions,
+      contacts: state.generatedPeelContacts || null,
+      calibration: calibrationStore.get(),
+      vat: { L_long_mm: d.winLong, L_short_mm: d.winShort, lcd_long_mm: d.lcdLong, lcd_short_mm: d.lcdShort },
+    };
+  },
+});
+mcReady = true;
 
 // Test and Phase 2 interface
 window.SupportStudio = {
@@ -1291,5 +1454,6 @@ window.SupportStudio = {
   get supportUI() { return supportUI; },
   generated, runPeelOnGenerated, exportMeshes,
   calibrationStore, autoPoseUI, applyAutoPose, autoPoseInput, baseFramePositions,
+  plateUI, mcUI, overlayMode: () => overlay.mode,
   tagTarget, syncTagTarget, applyOverlay, pickPartFromEvent, resetView: defaultCamera,
 };

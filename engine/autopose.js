@@ -17,6 +17,7 @@ import {
   mergeCalibration,
   toPeelSimParams,
 } from "./calibration_profile.js";
+import { runMonteCarloSim } from "./monte_carlo.js";
 
 const CLASS_NO_TOUCH = 1;
 const CLASS_AESTHETIC = 2;
@@ -525,6 +526,7 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
     aestheticOverhangMm2: Number(cand.aestheticOverhangMm2.toFixed(1)),
     score,
     rationale: rationaleParts.join("; "),
+    _mcData: { layers, contacts },
   };
 }
 
@@ -734,6 +736,35 @@ export function searchAutoPose(partMesh, userOptions = {}) {
       recommendations.push({ rank: recommendations.length + 1, ...c });
     }
   }
+
+  // Fast Monte Carlo print confidence pass on baseline + Top K recommendations
+  const mcTrials = Math.max(0, Math.round(Number(opts.mcTrials ?? 40)));
+  const mcPreset = opts.mcPreset || "typical";
+  const attachMc = (cand, seedOffset) => {
+    if (!cand) return;
+    if (mcTrials > 0 && cand._mcData && cand._mcData.layers && cand._mcData.layers.length) {
+      const mc = runMonteCarloSim({
+        layers: cand._mcData.layers,
+        contacts: cand._mcData.contacts,
+        vat: simParams.vat,
+        resin: simParams.resin,
+        isLcdOrigin: true,
+        trialCount: mcTrials,
+        maxLayers: cand._mcData.layers.length,
+        gridStepMm: 6.0,
+        seed: 20261221 + seedOffset * 97,
+        preset: mcPreset,
+      });
+      cand.successProbability = mc.successProbability;
+      cand.successPct = mc.successPct;
+      cand.ciLow = mc.ciLow;
+      cand.ciHigh = mc.ciHigh;
+    }
+    delete cand._mcData;
+  };
+  attachMc(baselineResult, 0);
+  for (let i = 0; i < recommendations.length; i++) attachMc(recommendations[i], i + 1);
+  for (let i = 0; i < evaluated.length; i++) delete evaluated[i]._mcData;
 
   const runtimeMs = Number((now() - t0).toFixed(1));
   if (opts.onProgress) opts.onProgress({ stage: 3, pct: 100, detail: "Auto-Pose complete" });
