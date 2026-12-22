@@ -73,6 +73,13 @@ function createWorkerPool(size) {
   return {
     get count() { spawn(); return Math.max(1, workers.length); },
     call,
+    cancel() {
+      for (const w of workers) { try { w.terminate(); } catch {} }
+      workers.length = 0;
+      const err = new Error("Cancelled");
+      for (const p of pending.values()) p.reject(err);
+      pending.clear();
+    },
     dispose() {
       for (const w of workers) w.terminate();
       workers.length = 0;
@@ -310,11 +317,14 @@ export function createMonteCarloUI({ containerEl, getInput, getOptimizeInput, on
       passMargin: 1.0,
       layerZMm: (prep.layers || []).map((l) => Number(l.zMm)),
       contactCoords: (prep.contacts || []).map((c) => ({ longMm: c.longMm, shortMm: c.shortMm, zMm: c.zMm })),
+      printability: inp.printability || null,
+      supportGate: inp.supportGate || null,
       source: "local-workers",
     });
   }
 
   async function run(overrideOpts = {}) {
+    const signal = overrideOpts && overrideOpts.signal;
     const inp = getInput ? getInput() : null;
     if (!inp || !inp.partPositions || inp.partPositions.length < 9) {
       setStatus("Load a part before running print confidence.", true);
@@ -327,7 +337,7 @@ export function createMonteCarloUI({ containerEl, getInput, getOptimizeInput, on
 
     const trialCount = Number(overrideOpts.trialCount ?? el.trials.value) || 200;
     const preset = String(overrideOpts.preset ?? el.preset.value) || "typical";
-    const seed = overrideOpts.seed !== undefined ? Number(overrideOpts.seed) : (20261221 + Math.floor(Date.now() % 100000));
+    const seed = overrideOpts.seed !== undefined ? Number(overrideOpts.seed) : 20261221;
     setStatus("Running " + trialCount + " Monte Carlo trials...");
 
     try {
@@ -342,6 +352,7 @@ export function createMonteCarloUI({ containerEl, getInput, getOptimizeInput, on
         payload,
         () => runLocalParallel(inp, trialCount, preset, seed)
       );
+      if (signal && signal.aborted) { setStatus("Monte Carlo cancelled."); return null; }
       lastResult = res;
       renderResult(res, false);
       if (hasProfile(res)) el.heatChk.checked = true;
@@ -356,7 +367,8 @@ export function createMonteCarloUI({ containerEl, getInput, getOptimizeInput, on
       }
       return res;
     } catch (e) {
-      setStatus("Monte Carlo failed: " + e.message, true);
+      if (signal && signal.aborted) setStatus("Monte Carlo cancelled.");
+      else setStatus("Monte Carlo failed: " + e.message, true);
       return null;
     } finally {
       busy = false;
@@ -409,6 +421,7 @@ export function createMonteCarloUI({ containerEl, getInput, getOptimizeInput, on
   }
 
   async function optimize(overrideOpts = {}) {
+    const signal = overrideOpts && overrideOpts.signal;
     const inp = getOptimizeInput ? getOptimizeInput() : (getInput ? getInput() : null);
     if (!inp || (!inp.basePositions && !inp.partPositions)) {
       setOptStatus("Load a part before optimizing.", true);
@@ -424,7 +437,7 @@ export function createMonteCarloUI({ containerEl, getInput, getOptimizeInput, on
     const maxIterations = Number(overrideOpts.maxIterations ?? el.optPasses.value) || 5;
     const allowOrientationChange = overrideOpts.allowOrientationChange !== undefined ? Boolean(overrideOpts.allowOrientationChange) : el.optOrient.checked;
     const preset = String(overrideOpts.preset ?? el.preset.value) || "typical";
-    const seed = overrideOpts.seed !== undefined ? Number(overrideOpts.seed) : (20261221 + Math.floor(Date.now() % 100000));
+    const seed = overrideOpts.seed !== undefined ? Number(overrideOpts.seed) : 20261221;
 
     setOptStatus("Searching diverse orientation basins...");
     try {
@@ -443,8 +456,10 @@ export function createMonteCarloUI({ containerEl, getInput, getOptimizeInput, on
         payload,
         () => pool.call(0, { op: "confidence_opt", input: payload }, (info) => {
           if (info && info.detail) setOptStatus(info.detail);
+          if (typeof overrideOpts.onProgress === "function") overrideOpts.onProgress(info);
         })
       );
+      if (signal && signal.aborted) { setOptStatus("Optimization cancelled."); return null; }
       if (res.winningSupports && res.winningSupports.positions && !(res.winningSupports.positions instanceof Float32Array)) {
         res.winningSupports.positions = Float32Array.from(res.winningSupports.positions);
       }
@@ -468,7 +483,8 @@ export function createMonteCarloUI({ containerEl, getInput, getOptimizeInput, on
         elapsedMs: res.elapsedMs,
       });
 
-      if (onOptimized) onOptimized(res);
+      if (signal && signal.aborted) { setOptStatus("Optimization cancelled."); return null; }
+      if (onOptimized) await onOptimized(res, { signal });
       if (res.monteCarlo && onResult) onResult(res.monteCarlo, { restored: false, showHeatmap: hasProfile(res.monteCarlo) && el.heatChk.checked });
 
       setOptStatus(
@@ -477,7 +493,8 @@ export function createMonteCarloUI({ containerEl, getInput, getOptimizeInput, on
       );
       return res;
     } catch (e) {
-      setOptStatus("Optimization failed: " + e.message, true);
+      if (signal && signal.aborted) setOptStatus("Optimization cancelled.");
+      else setOptStatus("Optimization failed: " + e.message, true);
       return null;
     } finally {
       busy = false;
@@ -515,6 +532,7 @@ export function createMonteCarloUI({ containerEl, getInput, getOptimizeInput, on
     el: wrap,
     run,
     optimize,
+    cancelRun() { pool.cancel(); },
     restore,
     get result() { return lastResult; },
     get optResult() { return lastOptResult; },

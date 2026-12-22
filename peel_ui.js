@@ -13,6 +13,7 @@
 import * as THREE from "./vendor/three/three.module.js";
 import { runPeelJob } from "./peel_worker.js";
 import { toPeelSimParams } from "./engine/calibration_profile.js";
+import { subsampleForAnalysis } from "./engine/mesh_subsample.js";
 
 // ---------------------------------------------------------------- constants
 export const TENSION_PRESETS = Object.freeze({
@@ -299,8 +300,9 @@ export function createPeelRunner(workerUrl = new URL("./peel_worker.js", import.
   let worker = null, seq = 0;
   const pending = new Map();
   const canWorker = typeof Worker !== "undefined";
-  if (canWorker) {
-    try {
+  function ensureWorker() {
+   if (worker || !canWorker) return;
+   try {
       worker = new Worker(workerUrl, { type: "module" });
       worker.onmessage = (ev) => {
         const { id, ok, result, error } = ev.data || {};
@@ -314,16 +316,25 @@ export function createPeelRunner(workerUrl = new URL("./peel_worker.js", import.
         pending.clear();
         worker = null;
       };
-    } catch { worker = null; }
+   } catch { worker = null; }
   }
+  ensureWorker();
   return {
     get threaded() { return Boolean(worker); },
     run(request) {
+      ensureWorker();
       if (!worker) {
         return new Promise((resolve, reject) => setTimeout(() => { try { resolve(runPeelJob(request)); } catch (e) { reject(e); } }, 0));
       }
       const id = ++seq;
       return new Promise((resolve, reject) => { pending.set(id, { resolve, reject }); worker.postMessage({ ...request, id }); });
+    },
+    cancel() {
+      if (worker) { try { worker.terminate(); } catch {} }
+      worker = null;
+      const err = new Error("Cancelled");
+      for (const p of pending.values()) p.reject(err);
+      pending.clear();
     },
     dispose() { if (worker) worker.terminate(); worker = null; pending.clear(); },
   };
@@ -584,12 +595,12 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
   const tlHost = timelineEl || containerEl;
   const tlWrap = el(doc, "div", "peeltimeline");
   const tlHead = el(doc, "div", "tlhead");
-  const tlTitle = el(doc, "span", null, "Peel risk by height");
+  const tlTitle = el(doc, "span", null, "Min margin by height");
   const tlRead = el(doc, "span", null, "");
   tlHead.append(tlTitle, tlRead);
   const canvas = doc.createElement("canvas");
   const legend = el(doc, "div", "legend");
-  legend.innerHTML = '<span><i style="background:#0071e3"></i>Risk score</span><span><i style="background:#1d1d1f"></i>Min margin</span><span><i style="background:#34a853"></i>3.0x</span><span><i style="background:#d9483b"></i>1.0x</span>';
+  legend.innerHTML = '<span><i style="background:#1d1d1f"></i>Min margin</span><span><i style="background:#34a853"></i>3.0x</span><span><i style="background:#d9483b"></i>1.0x</span>';
   tlWrap.append(tlHead, canvas, legend);
   tlHost.appendChild(tlWrap);
 
@@ -755,9 +766,10 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
     const parts = objs.filter((o) => o.role !== "support" && o.positions && o.positions.length);
     const sups = objs.filter((o) => o.role === "support" && o.positions && o.positions.length);
     if (!parts.length) throw new Error("Load a part before running the peel sim.");
+    // Very large meshes (micro-textured parts) go to the peel sim as a uniform-stride subsample.
     return {
-      part: parts.map((o) => o.positions),
-      supports: sups.map((o) => o.positions),
+      part: parts.map((o) => subsampleForAnalysis(o.positions).positions),
+      supports: sups.map((o) => subsampleForAnalysis(o.positions).positions),
       neighbors: [],
       state: st,
     };
@@ -766,6 +778,7 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
   function setStatus(msg, err = false) { status.textContent = msg; status.classList.toggle("err", err); }
 
   async function run(overrides = {}) {
+    const signal = overrides && overrides.signal;
     if (running || disposed) return result;
     let meshes;
     try { meshes = gatherMeshes(); } catch (e) { setStatus(e.message, true); return null; }
@@ -783,13 +796,15 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
         resin: { ...readResin(), ...(overrides.resin || {}) },
         options: { includeFields: true, architecture, ...(overrides.options || {}) },
       });
+      if (signal && signal.aborted) { setStatus("Peel sim cancelled."); return null; }
       result = res;
       showResult(res, meshes.state);
       setStatus(runner.threaded ? "" : "Ran on the main thread.");
       if (onResult) onResult(res);
       return res;
     } catch (e) {
-      setStatus(String(e.message || e), true);
+      if (signal && signal.aborted) setStatus("Peel sim cancelled.");
+      else setStatus(String(e.message || e), true);
       return null;
     } finally {
       running = false;
@@ -812,7 +827,7 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
   }
 
   // ---- timeline drawing
-  const PAD = { l: 34, r: 34, t: 10, b: 22 };
+  const PAD = { l: 36, r: 12, t: 10, b: 22 };
   function fitCanvas() {
     const dpr = Math.min((typeof window !== "undefined" && window.devicePixelRatio) || 1, 2);
     const w = canvas.clientWidth || 300, h = canvas.clientHeight || 170;
@@ -830,13 +845,12 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
     if (!result) {
       ctx.fillStyle = "#6e6e73";
       ctx.textAlign = "center";
-      ctx.fillText("Run the peel sim to see risk by height.", w / 2, h / 2);
+      ctx.fillText("Run the peel sim to see min margin by height.", w / 2, h / 2);
       return;
     }
     const s = buildTimelineData(result);
     const zLo = 0, zHi = Math.max(s.zMax + 4, 10);
     const X = (z) => PAD.l + ((z - zLo) / (zHi - zLo)) * pw;
-    const YR = (r) => PAD.t + ph - (r / s.riskMax) * ph;
     const YM = (m) => PAD.t + ph - (m / s.marginMax) * ph;
 
     // margin band shading
@@ -847,22 +861,23 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
     ctx.strokeStyle = "rgba(0,0,0,0.08)";
     ctx.lineWidth = 1;
     ctx.fillStyle = "#6e6e73";
-    for (const r of [0, 25, 50, 75, 100]) {
-      const y = Math.round(YR(r)) + 0.5;
+    // single Y axis: min margin, 0x to 6x
+    for (const m of [0, 1, 2, 3, 4, 5, 6]) {
+      const y = Math.round(YM(m)) + 0.5;
       ctx.beginPath(); ctx.moveTo(PAD.l, y); ctx.lineTo(PAD.l + pw, y); ctx.stroke();
-      ctx.textAlign = "right"; ctx.fillText(String(r), PAD.l - 5, y + 3.5);
+      ctx.textAlign = "right"; ctx.fillText(m.toFixed(0) + "x", PAD.l - 5, y + 3.5);
     }
-    ctx.textAlign = "left";
-    for (const m of [0, 1, 3, 6]) ctx.fillText(m.toFixed(0) + "x", PAD.l + pw + 5, YM(m) + 3.5);
+    // threshold lines: 3.0x pass (green) and 1.0x stop (red)
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = "rgba(52,168,83,0.75)";
+    let yt = Math.round(YM(3)) + 0.5;
+    ctx.beginPath(); ctx.moveTo(PAD.l, yt); ctx.lineTo(PAD.l + pw, yt); ctx.stroke();
+    ctx.strokeStyle = "rgba(217,72,59,0.75)";
+    yt = Math.round(YM(1)) + 0.5;
+    ctx.beginPath(); ctx.moveTo(PAD.l, yt); ctx.lineTo(PAD.l + pw, yt); ctx.stroke();
     ctx.textAlign = "center";
     const step = zHi > 120 ? 40 : 20;
     for (let z = 0; z <= zHi; z += step) ctx.fillText(String(z), X(z), h - 6);
-
-    // risk line
-    ctx.strokeStyle = "#0071e3"; ctx.lineWidth = 1.8; ctx.lineJoin = "round";
-    ctx.beginPath();
-    s.z.forEach((z, i) => (i ? ctx.lineTo(X(z), YR(s.risk[i])) : ctx.moveTo(X(z), YR(s.risk[i]))));
-    ctx.stroke();
 
     // margin line + colored points
     ctx.strokeStyle = "#1d1d1f"; ctx.lineWidth = 1.2;
@@ -887,7 +902,7 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
       ctx.strokeStyle = "#0071e3"; ctx.lineWidth = 1;
       ctx.beginPath(); ctx.moveTo(x, PAD.t); ctx.lineTo(x, PAD.t + ph); ctx.stroke();
       const i = nearestTimelineIndex(s, activeZ);
-      if (i >= 0) tlRead.textContent = "Z " + fmt(activeZ, 2) + " mm, risk " + fmt(s.risk[i], 0) + ", margin " + fmt(s.margin[i], 2) + "x";
+      if (i >= 0) tlRead.textContent = "Z " + fmt(activeZ, 2) + " mm, margin " + fmt(s.margin[i], 2) + "x";
     } else tlRead.textContent = "";
     canvas._geom = { X, zLo, zHi, pw };
   }
@@ -954,6 +969,7 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
 
   return {
     run,
+    cancelRun() { runner.cancel(); },
     get result() { return result; },
     get inputs() { return { vat: readVat(), resin: readResin(), architecture }; },
     get architecture() { return architecture; },

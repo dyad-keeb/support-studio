@@ -24,6 +24,14 @@
 
 <main class="layout">
   <aside class="panel side">
+    <div class="autorun-banner" id="autoRunBanner" hidden aria-live="polite">
+      <div class="autorun-head">
+        <span class="autorun-title" id="autoRunTitle">Auto workflow</span>
+        <button type="button" class="btn secondary autorun-btn" id="autoRunCancelBtn">Cancel</button>
+      </div>
+      <div class="autorun-detail" id="autoRunDetail"></div>
+      <div class="autorun-bar"><div class="autorun-fill" id="autoRunFill"></div></div>
+    </div>
     <div class="tabs" id="tabs" role="tablist" aria-label="Inspector">
       <button type="button" class="tab" role="tab" data-tab="pose" aria-selected="true" aria-controls="tabPose">Pose</button>
       <button type="button" class="tab" role="tab" data-tab="tag" aria-selected="false" aria-controls="tabTag">Tag</button>
@@ -41,6 +49,7 @@
         <button class="btn secondary" id="delBtn" disabled>Remove</button>
         <button class="btn secondary" id="clearBtn" disabled>Clear all</button>
       </div>
+      <label class="chk autorun-toggle"><input type="checkbox" id="autoRunDropChk" checked> Auto-run on drop</label>
     </section>
 
     <section>
@@ -120,6 +129,8 @@
     </div>
   </aside>
 
+  <div class="splitter splitcol" id="splitSidebar" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" tabindex="0"></div>
+
   <section class="stage">
     <div class="viewport" id="viewport">
       <canvas id="view3d"></canvas>
@@ -127,6 +138,7 @@
       <div class="viewlabel" id="viewLabel"></div>
       <div class="overlaytag" id="overlayTag" hidden></div>
     </div>
+    <div class="splitter splitrow" id="splitViewport" role="separator" aria-orientation="horizontal" aria-label="Resize 3D view" tabindex="0"></div>
     <div class="panel bottom">
       <div class="scrub">
         <div class="scrubhead">

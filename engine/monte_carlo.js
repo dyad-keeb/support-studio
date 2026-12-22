@@ -238,6 +238,43 @@ export function prepareMonteCarloModel(input = {}) {
 
     layers = [];
     const extractedContacts = [];
+    // Extract lower-base support contacts below zHeights[0] so the lowest evaluated layer sees its base footprint
+    if (!contacts && supMesh && zHeights.length > 0) {
+      const zBaseProbe = Number(Math.max(zBot + 1.5, zHeights[0] - 3.5).toFixed(3));
+      if (zBaseProbe < zHeights[0] - 0.5) {
+        const ps0 = sliceMeshAtZ(partMesh, zBaseProbe, pixelMm);
+        const ss0 = sliceMeshAtZ(supMesh, zBaseProbe, pixelMm);
+        if (!ps0.empty && !ss0.empty) {
+          const blobs0 = extractMaskBlobs(ss0, pixelMm);
+          for (const bl of blobs0) {
+            const pi = Math.round((bl.longMm - ps0.bounds.longMin) / pixelMm);
+            const pj = Math.round((bl.shortMm - ps0.bounds.shortMin) / pixelMm);
+            let nearPart = false;
+            for (let dj = -4; dj <= 4 && !nearPart; dj++) {
+              const jj = pj + dj;
+              if (jj < 0 || jj >= ps0.nShort) continue;
+              for (let di = -4; di <= 4; di++) {
+                const ii = pi + di;
+                if (ii < 0 || ii >= ps0.nLong) continue;
+                if (ps0.mask[jj * ps0.nLong + ii]) { nearPart = true; break; }
+              }
+            }
+            if (!nearPart) continue;
+            const isBlade = bl.aspect >= 3.2 && bl.areaMm2 >= 4.0;
+            extractedContacts.push({
+              longMm: bl.longMm, shortMm: bl.shortMm, zMm: zBaseProbe,
+              kind: isBlade ? "blade" : "tip",
+              tipDiameterMm: 0.55, neckDiameterMm: 1.0, trunkDiameterMm: 2.0,
+              heightMm: Math.max(3.0, zBaseProbe), lateralOffsetMm: 1.6,
+              trunkCount: input.architecture === "single_stem" ? 1 : 2,
+              braceSpacingMm: input.architecture === "single_stem" ? 999 : 14.0,
+              bladeLengthMm: isBlade ? Math.max(3.0, bl.majorMm) : undefined,
+              wallThicknessMm: isBlade ? Math.max(0.8, bl.minorMm) : undefined,
+            });
+          }
+        }
+      }
+    }
     for (let zi = 0; zi < zHeights.length; zi++) {
       const z = zHeights[zi];
       const ps = sliceMeshAtZ(partMesh, z, pixelMm);
@@ -395,7 +432,7 @@ function runSingleTrial(model, presetCfg, rng, opts) {
   for (let i = 0; i < trialContacts.length; i++) {
     const c = trialContacts[i];
     const baseK = computeContactStiffness(c, trialResin);
-    stiffnesses[i] = c.zMm <= 12.0 ? baseK * levelStiffScale : baseK;
+    stiffnesses[i] = c.zMm <= 12.0 ? { ...baseK, kAxial: baseK.kAxial * levelStiffScale, kLat: baseK.kLat * levelStiffScale } : baseK;
   }
 
   const grid = createMembraneGrid(trialVat, gridStepMm);
@@ -776,6 +813,58 @@ export function aggregateMonteCarloTrials(trials, meta = {}) {
 
   const profile = buildConfidenceProfile(trials, meta, passMarginOf(meta));
 
+  // Hard printability gate: unprintable support geometry (horizontal braces, < 45 deg branches, or orphan struts)
+  // MUST fail Monte Carlo confidence (never passing as high confidence).
+  const pAudit = meta.printability || meta.supportGate?.metrics || null;
+  const printabilityBlocked = Boolean(
+    pAudit && (
+      Number(pAudit.horizontalBraceCount || 0) > 0 ||
+      Number(pAudit.shallowBranchCount || 0) > 0 ||
+      Number(pAudit.orphanStrutCount || 0) > 0 ||
+      Number(pAudit.maxBranchFanout || 0) > 4
+    )
+  );
+  if (printabilityBlocked) {
+    const reasons = Array.isArray(pAudit.reasons) && pAudit.reasons.length
+      ? pAudit.reasons.join("; ")
+      : "Unprintable support geometry (braces/branches < 45 deg or orphan struts)";
+    const blockedModes = [{
+      zBand: "All Z",
+      zMinMm: 0,
+      zMaxMm: 0,
+      mode: "unprintable_support",
+      modeLabel: "Unprintable support geometry: " + reasons,
+      failureCount: n,
+      failureSharePct: 100.0,
+      trialSharePct: 100.0,
+      meanMargin: 0,
+    }, ...failureModesByZ];
+    return {
+      successProbability: 0,
+      confidenceByZ: profile.confidenceByZ.map((b) => ({ ...b, confidence: 0, confidencePct: 0 })),
+      confidenceByContact: profile.confidenceByContact.map((c) => ({ ...c, confidence: 0, confidencePct: 0 })),
+      successPct: 0,
+      ciLow: 0,
+      ciHigh: 0,
+      ciLowPct: 0,
+      ciHighPct: 0,
+      passRate3x: 0,
+      marginDistribution: { ...marginDistribution, p05: 0, min: 0 },
+      failureModesByZ: blockedModes,
+      sensitivityDrivers,
+      trialCount: n,
+      passedCount: 0,
+      failedCount: n,
+      printabilityBlocked: true,
+      printabilityReasons: reasons,
+      workerCount: meta.workerCount || 1,
+      elapsedMs: Number((meta.elapsedMs || 0).toFixed(1)),
+      seed: meta.seed ?? 20261221,
+      preset: meta.preset || "typical",
+      source: meta.source || "local-workers",
+    };
+  }
+
   return {
     successProbability: Number(successProbability.toFixed(4)),
     confidenceByZ: profile.confidenceByZ,
@@ -840,6 +929,8 @@ export function runMonteCarloSim(input = {}) {
     passMargin,
     layerZMm: (model.layers || []).map((l) => Number(l.zMm)),
     contactCoords: (model.contacts || []).map((c) => ({ longMm: c.longMm, shortMm: c.shortMm, zMm: c.zMm })),
+    printability: input.printability || null,
+    supportGate: input.supportGate || null,
     source: input.source || "local-workers",
   });
 }

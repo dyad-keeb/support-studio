@@ -172,6 +172,10 @@ function reinforceTopoOptions(prevOpts, dominantMode, level = 1) {
     next.maxTrunkDiameterMm = Math.min(3.40, Number(((next.maxTrunkDiameterMm ?? 2.80) + 0.30).toFixed(2)));
     next.braceDiameterMm = Math.min(1.45, Number(((next.braceDiameterMm ?? 0.95) + 0.16).toFixed(2)));
     next.slendernessBraceLimit = Math.max(5.5, Number(((next.slendernessBraceLimit ?? 8.5) * 0.85).toFixed(2)));
+    next.tipSpacingMm = Math.max(3.6, Number(((next.tipSpacingMm ?? 5.8) * 0.84).toFixed(2)));
+    next.enableDashedBlades = true;
+    next.bladeMaxHeightMm = Math.min(22.0, Number(((next.bladeMaxHeightMm ?? 14.0) + 3.0).toFixed(1)));
+    next.overhangAngleDeg = Math.min(56, Number((next.overhangAngleDeg ?? 45) + 4));
     action = "Stiffened trunks & X-bracing for " + failureModeLabel(dominantMode) + " (neck " + next.neckDiameterMm.toFixed(2) + " mm, trunk " + next.initTrunkDiameterMm.toFixed(2) + " mm)";
   } else if (dominantMode === "base_adhesion") {
     next.enableDashedBlades = true;
@@ -293,6 +297,8 @@ export function optimizeToTargetConfidence(input = {}) {
       partPositions: posedPositions,
       supportPositions: sup.positions,
       contacts: sup.peelContacts,
+      printability: sup.printability,
+      supportGate: sup.gate,
       calibration: cal,
       vat,
       trialCount: trials,
@@ -540,6 +546,7 @@ export function optimizeToTargetConfidence(input = {}) {
       stats: verified.sup.stats,
       optimization: verified.sup.optimization,
       gate: verified.sup.gate,
+      printability: verified.sup.printability,
       peelContacts: verified.sup.peelContacts,
       dimples: verified.sup.dimples,
       mode: "topo",

@@ -45,6 +45,14 @@ export function createPhase4Runner(workerUrl = new URL("./phase4_worker.js", imp
         worker.postMessage(msg);
       });
     },
+    cancel() {
+    if (worker) { try { worker.terminate(); } catch {} }
+    worker = null;
+    started = false;
+    const err = new Error("Cancelled");
+    for (const p of pending.values()) p.reject(err);
+    pending.clear();
+  },
     dispose() { if (worker) worker.terminate(); worker = null; started = false; pending.clear(); },
   };
 }
@@ -119,7 +127,8 @@ export function createAutoPoseUI({ containerEl, getInput, getCalibration, onAppl
     if (b) el.baseNote.textContent = "Current loaded pose: " + f2(b.peelMargin) + "x" + (Number.isFinite(Number(b.successPct)) ? ", Success " + Math.round(Number(b.successPct)) + "%" : "") + " (" + b.verdict + "). Tap a card to apply it.";
   }
 
-  async function find() {
+  async function find(opts = {}) {
+    const signal = opts && opts.signal;
     const inp = getInput ? getInput() : null;
     if (!inp || busy) return null;
     busy = true;
@@ -141,6 +150,7 @@ export function createAutoPoseUI({ containerEl, getInput, getCalibration, onAppl
           plateBounds: inp.plateBounds || null,
         },
       });
+      if (signal && signal.aborted) { setStatus("Auto-Pose cancelled."); return null; }
       lastWallMs = performance.now() - t0;
       res.wallMs = Number(lastWallMs.toFixed(1));
       res.threaded = runner.threaded;
@@ -150,7 +160,8 @@ export function createAutoPoseUI({ containerEl, getInput, getCalibration, onAppl
       setStatus("Found " + res.recommendations.length + " poses in " + Math.round(lastWallMs) + " ms" + (runner.threaded ? "" : " on the main thread") + ".");
       return res;
     } catch (e) {
-      setStatus(String((e && e.message) || e), true);
+      if (signal && signal.aborted) setStatus("Auto-Pose cancelled.");
+      else setStatus(String((e && e.message) || e), true);
       return null;
     } finally {
       busy = false;
@@ -182,6 +193,7 @@ export function createAutoPoseUI({ containerEl, getInput, getCalibration, onAppl
     root: sec,
     runner,
     find,
+    cancel() { runner.cancel(); },
     refresh,
     render,
     elements: el,

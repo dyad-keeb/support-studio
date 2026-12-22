@@ -69,6 +69,14 @@ export function createSupportRunner(workerUrl = new URL("./support_worker.js", i
         worker.postMessage(msg);
       });
     },
+    cancel() {
+    if (worker) { try { worker.terminate(); } catch {} }
+    worker = null;
+    started = false;
+    const err = new Error("Cancelled");
+    for (const p of pending.values()) p.reject(err);
+    pending.clear();
+  },
     dispose() { if (worker) worker.terminate(); worker = null; started = false; pending.clear(); },
   };
 }
@@ -261,7 +269,8 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
     void wallMs;
   }
 
-  async function generate() {
+  async function generate(opts = {}) {
+    const signal = opts && opts.signal;
     const inp = getInput ? getInput() : null;
     if (!inp || busy) return null;
     busy = true;
@@ -287,6 +296,7 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
         res = await runner.run({ op: "generate", positions: inp.positions, tags: inp.tags, options });
         res.threaded = runner.threaded;
       }
+      if (signal && signal.aborted) { setStatus("Support generation cancelled."); return null; }
       const usedThreaded = res.threaded;
       lastWallMs = performance.now() - t0;
       res.wallMs = Number(lastWallMs.toFixed(1));
@@ -300,7 +310,8 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
       setStatus((runMode === "topo" ? "Optimized in " : "Generated in ") + Math.round(lastWallMs) + " ms" + (usedThreaded ? "" : " on the main thread") + ".");
       return res;
     } catch (e) {
-      setStatus(String((e && e.message) || e), true);
+      if (signal && signal.aborted) setStatus("Support generation cancelled.");
+      else setStatus(String((e && e.message) || e), true);
       return null;
     } finally {
       busy = false;
@@ -344,6 +355,7 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
     runner,
     topoRunner,
     generate,
+    cancel() { runner.cancel(); if (topoRunner && topoRunner.cancel) topoRunner.cancel(); },
     setMode,
     get mode() { return mode; },
     refresh,

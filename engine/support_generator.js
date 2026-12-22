@@ -1,3 +1,14 @@
+import {
+  TARGET_GEN_TAN,
+  MAX_BRANCH_FANOUT,
+  segmentElevationDeg,
+  findSteepAttachmentOnTrunk,
+  trimTrunkToZ,
+  buildDiagonalBraces,
+  analyzeSupportPrintability,
+  clusterRaftAnchors,
+} from "./support_printability.js";
+
 // support_generator.js - Phase 3a Parametric Special Support Library
 // Zero-dependency typed-array ES module runnable in Browser Web Workers and Node.
 // Coordinates: printer frame (+X right / long axis, +Y back / short axis, Z up, Z = 0 build plate).
@@ -49,15 +60,16 @@ export const DEFAULT_SUPPORT_OPTIONS = Object.freeze({
   enableCrossBracing: true,
   braceSpacingZMm: 11.0,
   braceMaxSpanMm: 26.0,
-  enableWindowTies: true,
+  // Near-horizontal sacrificial window ties are not printable (< 45 deg), so off by default
+  enableWindowTies: false,
   windowTieDiameterMm: 0.90,
   windowMinGapMm: 8.0,
   windowMaxGapMm: 32.0,
   // Split / island rafts with chamfered pry tabs
   enableSplitRafts: true,
-  raftThicknessMm: 1.4,
+  raftThicknessMm: 0.8,
   raftMarginMm: 3.0,
-  raftChamferMm: 1.1,
+  raftChamferMm: 0.8,
   raftClusterRadiusMm: 18.0,
   // Primitive tessellation
   cylinderSides: 10,
@@ -194,51 +206,62 @@ class MeshBuilder {
   }
 
   // Watertight split island raft with 45-degree undercut chamfered pry edge.
+  // Scraper lip: the footprint hull sits on the plate at zBot, and the sides flare OUTWARD at 45 degrees
+  // toward zTop, so a scraper can wedge under the overhanging top lip. Trunks stand on the top face.
   addChamferedRaft(hullCCW, zBot, zTop, chamferMm) {
     const k = hullCCW.length;
     if (k < 3) return;
     let cx = 0, cy = 0;
     for (let i = 0; i < k; i++) { cx += hullCCW[i][0]; cy += hullCCW[i][1]; }
     cx /= k; cy /= k;
-
-    let minR = Infinity;
-    for (let i = 0; i < k; i++) {
-      const r = Math.hypot(hullCCW[i][0] - cx, hullCCW[i][1] - cy);
-      if (r < minR) minR = r;
-    }
-    const ch = Math.min(chamferMm, Math.max(0.2, (zTop - zBot) * 0.9), minR * 0.55);
-    const zMid = zBot + ch;
-    const hasUpperBand = zTop - zMid > 0.05;
-
-    const p0 = new Array(k);
-    for (let i = 0; i < k; i++) {
-      const dx = hullCCW[i][0] - cx, dy = hullCCW[i][1] - cy;
-      const r = Math.hypot(dx, dy) || 1;
-      const scale = Math.max(0.35, (r - ch) / r);
-      p0[i] = [cx + dx * scale, cy + dy * scale];
-    }
-
-    this._ensure(k * (hasUpperBand ? 6 : 4));
+    const flare = Math.max(0, Math.min(chamferMm, zTop - zBot));
+    const top = offsetHullOutward(hullCCW, cx, cy, flare);
+    this._ensure(k * 4);
     for (let i = 0; i < k; i++) {
       const j = (i + 1) % k;
       // Bottom cap (-Z)
-      this.addTri(cx, cy, zBot, p0[j][0], p0[j][1], zBot, p0[i][0], p0[i][1], zBot);
-      // 45-deg chamfered lower band
-      this.addTri(p0[i][0], p0[i][1], zBot, p0[j][0], p0[j][1], zBot, hullCCW[j][0], hullCCW[j][1], zMid);
-      this.addTri(p0[i][0], p0[i][1], zBot, hullCCW[j][0], hullCCW[j][1], zMid, hullCCW[i][0], hullCCW[i][1], zMid);
-      if (hasUpperBand) {
-        // Upper vertical wall
-        this.addTri(hullCCW[i][0], hullCCW[i][1], zMid, hullCCW[j][0], hullCCW[j][1], zMid, hullCCW[j][0], hullCCW[j][1], zTop);
-        this.addTri(hullCCW[i][0], hullCCW[i][1], zMid, hullCCW[j][0], hullCCW[j][1], zTop, hullCCW[i][0], hullCCW[i][1], zTop);
-      }
+      this.addTri(cx, cy, zBot, hullCCW[j][0], hullCCW[j][1], zBot, hullCCW[i][0], hullCCW[i][1], zBot);
+      // 45-degree outward flare from the plate up to the top lip
+      this.addTri(hullCCW[i][0], hullCCW[i][1], zBot, hullCCW[j][0], hullCCW[j][1], zBot, top[j][0], top[j][1], zTop);
+      this.addTri(hullCCW[i][0], hullCCW[i][1], zBot, top[j][0], top[j][1], zTop, top[i][0], top[i][1], zTop);
       // Top cap (+Z)
-      this.addTri(cx, cy, zTop, hullCCW[i][0], hullCCW[i][1], zTop, hullCCW[j][0], hullCCW[j][1], zTop);
+      this.addTri(cx, cy, zTop, top[i][0], top[i][1], zTop, top[j][0], top[j][1], zTop);
     }
   }
 
   toFloat32Array() {
     return this.data.slice(0, this.triCount * 9);
   }
+}
+
+// Move every vertex of a CCW convex hull outward by distMm along its outward angle bisector (miter offset,
+// capped) so each edge moves out by about distMm.
+function offsetHullOutward(hull, cx, cy, distMm) {
+  const n = hull.length;
+  const out = new Array(n);
+  if (!(distMm > 0)) { for (let i = 0; i < n; i++) out[i] = [hull[i][0], hull[i][1]]; return out; }
+  const nrm = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const a = hull[i], b = hull[(i + 1) % n];
+    let ex = b[0] - a[0], ey = b[1] - a[1];
+    const L = Math.hypot(ex, ey) || 1;
+    ex /= L; ey /= L;
+    let nx = ey, ny = -ex; // right normal of a CCW edge points outward
+    const mx = (a[0] + b[0]) / 2 - cx, my = (a[1] + b[1]) / 2 - cy;
+    if (nx * mx + ny * my < 0) { nx = -nx; ny = -ny; }
+    nrm[i] = [nx, ny];
+  }
+  for (let i = 0; i < n; i++) {
+    const p = nrm[(i - 1 + n) % n], q = nrm[i];
+    let bx = p[0] + q[0], by = p[1] + q[1];
+    const bl = Math.hypot(bx, by);
+    if (bl < 1e-9) { out[i] = [hull[i][0] + q[0] * distMm, hull[i][1] + q[1] * distMm]; continue; }
+    bx /= bl; by /= bl;
+    const cosHalf = Math.max(0.34, bx * q[0] + by * q[1]);
+    const m = distMm / cosHalf;
+    out[i] = [hull[i][0] + bx * m, hull[i][1] + by * m];
+  }
+  return out;
 }
 
 // Precomputed unit icosahedron (12 vertices, 20 outward CCW faces)
@@ -976,15 +999,16 @@ export function generateSupports(partMesh, userOptions = {}) {
     tp.neckZ = Math.max(1.8, tp.z - (1.0 / nLen) * neckDrop);
   }
 
-  // 3. Cluster tips into spatial regions for redundant multi-trunk trees
+  // 3. Cluster tips into compact spatial regions (<= MAX_BRANCH_FANOUT tips per cluster)
+  const clusterRad = Math.min(opts.clusterRadiusMm, 14.0);
   const clusters = [];
   for (let i = 0; i < tips.length; i++) {
     const tp = tips[i];
-    let bestC = null, bestD = opts.clusterRadiusMm;
+    let bestC = null, bestD = clusterRad;
     for (let c = 0; c < clusters.length; c++) {
       const cl = clusters[c];
       const d = Math.hypot(tp.x - cl.cx, tp.y - cl.cy, (tp.z - cl.cz) * 0.6);
-      if (d < bestD && cl.tips.length < 10) { bestD = d; bestC = cl; }
+      if (d < bestD && cl.tips.length < MAX_BRANCH_FANOUT) { bestD = d; bestC = cl; }
     }
     if (bestC) {
       bestC.tips.push(tp);
@@ -1005,80 +1029,185 @@ export function generateSupports(partMesh, userOptions = {}) {
     }
   }
 
-  // 4. Route redundant multi-trunk trees with spatially separated roots & clearance verification
-  const roots = [];
-  const trunks = [];
-  const branches = [];
+  // 4. Route redundant multi-trunk trees with >= 45 deg trunks & branches and <= 4 fan-out per trunk
+  let roots = [];
+  let trunks = [];
+  let branches = [];
   const partCenterX = 0.5 * (grid.bounds.minX + grid.bounds.maxX);
   const partCenterY = 0.5 * (grid.bounds.minY + grid.bounds.maxY);
 
   const wantTrunks = opts.enableRedundantTrees ? Math.max(2, opts.minTrunksPerCluster) : 1;
   const trunkR = opts.trunkDiameterMm * 0.5;
   const branchR = opts.branchDiameterMm * 0.5;
+  const raftZTop = opts.enableSplitRafts ? opts.raftThicknessMm : 0.0;
+  const rootZ0 = opts.enableSplitRafts ? Math.max(0.55, opts.raftThicknessMm * 0.65) : 0.0;
+  const minAttachZ = raftZTop + 1.0;
 
   function tryCandidateTrunk(hubX, hubY, hubZ, rx, ry) {
     const [cx, cy] = clampToPlate(rx, ry, pb, opts.raftMarginMm + 1.0);
-    const chk = segmentClearanceCheck(
-      grid, cx, cy, 0.2, hubX, hubY, hubZ,
-      opts.minClearanceMm, opts.noTouchClearanceMm, trunkR, 0, 0
-    );
-    if (chk.ok) {
-      return { rx: cx, ry: cy, elbow: null, hubX, hubY, hubZ, minClear: chk.minDist };
+    const [hx, hy] = clampToPlate(hubX, hubY, pb, opts.raftMarginMm + 1.0);
+    const zTop = Math.max(minAttachZ + 0.5, hubZ);
+    // Direct trunk must be strictly >= 46.5 deg
+    if (segmentElevationDeg(cx, cy, rootZ0, hx, hy, zTop, true) >= 46.5) {
+      const chk = segmentClearanceCheck(
+        grid, cx, cy, rootZ0, hx, hy, zTop,
+        opts.minClearanceMm, opts.noTouchClearanceMm, trunkR, 0, 0
+      );
+      if (chk.ok) {
+        return { rx: cx, ry: cy, elbow: null, hubX: hx, hubY: hy, hubZ: zTop, minClear: chk.minDist };
+      }
     }
+    // Steep two-segment elbow fallback (both segments strictly >= 46.5 deg)
     const outX = cx - partCenterX, outY = cy - partCenterY;
     const outL = Math.hypot(outX, outY) || 1;
-    const ex = cx + (outX / outL) * 8.0;
-    const ey = cy + (outY / outL) * 8.0;
-    const [ecx, ecy] = clampToPlate(ex, ey, pb, opts.raftMarginMm + 1.0);
-    const ez = hubZ * 0.55;
-    const chk1 = segmentClearanceCheck(grid, cx, cy, 0.2, ecx, ecy, ez, opts.minClearanceMm, opts.noTouchClearanceMm, trunkR, 0, 0);
-    if (chk1.ok) {
-      const chk2 = segmentClearanceCheck(grid, ecx, ecy, ez, hubX, hubY, hubZ, opts.minClearanceMm, opts.noTouchClearanceMm, trunkR, 0, 0);
-      if (chk2.ok) {
-        return { rx: cx, ry: cy, elbow: [ecx, ecy, ez], hubX, hubY, hubZ, minClear: Math.min(chk1.minDist, chk2.minDist) };
+    const ez = rootZ0 + (zTop - rootZ0) * 0.52;
+    const maxLat1 = Math.max(0.5, (ez - rootZ0) / TARGET_GEN_TAN - 0.3);
+    const maxLat2 = Math.max(0.5, (zTop - ez) / TARGET_GEN_TAN - 0.3);
+    const stepLat = Math.min(5.5, maxLat1, maxLat2);
+    if (stepLat >= 1.5) {
+      const ex = cx + (outX / outL) * stepLat;
+      const ey = cy + (outY / outL) * stepLat;
+      const [ecx, ecy] = clampToPlate(ex, ey, pb, opts.raftMarginMm + 1.0);
+      if (
+        segmentElevationDeg(cx, cy, rootZ0, ecx, ecy, ez, true) >= 46.5 &&
+        segmentElevationDeg(ecx, ecy, ez, hx, hy, zTop, true) >= 46.5
+      ) {
+        const chk1 = segmentClearanceCheck(grid, cx, cy, rootZ0, ecx, ecy, ez, opts.minClearanceMm, opts.noTouchClearanceMm, trunkR, 0, 0);
+        if (chk1.ok) {
+          const chk2 = segmentClearanceCheck(grid, ecx, ecy, ez, hx, hy, zTop, opts.minClearanceMm, opts.noTouchClearanceMm, trunkR, 0, 0);
+          if (chk2.ok) {
+            return { rx: cx, ry: cy, elbow: [ecx, ecy, ez], hubX: hx, hubY: hy, hubZ: zTop, minClear: Math.min(chk1.minDist, chk2.minDist) };
+          }
+        }
       }
     }
     return null;
   }
 
+  function addTrunkFromCandidate(ch, clusterId) {
+    const rootId = roots.length;
+    roots.push({ id: rootId, x: ch.rx, y: ch.ry, z: 0, clusterId });
+    const trunkId = trunks.length;
+    const segments = ch.elbow
+      ? [
+          { x0: ch.rx, y0: ch.ry, z0: rootZ0, x1: ch.elbow[0], y1: ch.elbow[1], z1: ch.elbow[2] },
+          { x0: ch.elbow[0], y0: ch.elbow[1], z0: ch.elbow[2], x1: ch.hubX, y1: ch.hubY, z1: ch.hubZ },
+        ]
+      : [
+          { x0: ch.rx, y0: ch.ry, z0: rootZ0, x1: ch.hubX, y1: ch.hubY, z1: ch.hubZ },
+        ];
+    const tr = {
+      id: trunkId,
+      rootId,
+      clusterId,
+      rootX: ch.rx, rootY: ch.ry,
+      hubX: ch.hubX, hubY: ch.hubY, hubZ: ch.hubZ,
+      diameterMm: opts.trunkDiameterMm,
+      segments,
+    };
+    trunks.push(tr);
+    return tr;
+  }
+
+  const trunkTipSets = new Map();
+  const getFanout = (tid) => {
+    const s = trunkTipSets.get(tid);
+    return s ? s.size : 0;
+  };
+  const recordTipOnTrunk = (tid, tipId) => {
+    let s = trunkTipSets.get(tid);
+    if (!s) { s = new Set(); trunkTipSets.set(tid, s); }
+    s.add(tipId);
+  };
+
+  function tryConnectTipToTrunk(tp, tr) {
+    if (getFanout(tr.id) >= MAX_BRANCH_FANOUT) return false;
+    if (tp.trunkIds.includes(tr.id)) return false;
+
+    const att = findSteepAttachmentOnTrunk(tr, tp.neckX, tp.neckY, tp.neckZ, minAttachZ, TARGET_GEN_TAN);
+    if (!att) return false;
+
+    const chk = segmentClearanceCheck(
+      grid, att.x, att.y, att.z, tp.neckX, tp.neckY, tp.neckZ,
+      opts.minClearanceMm * 0.85, opts.noTouchClearanceMm, branchR, 0, 1.4
+    );
+    if (chk.ok) {
+      branches.push({
+        id: branches.length,
+        trunkId: tr.id,
+        tipId: tp.id,
+        x0: att.x, y0: att.y, z0: att.z,
+        x1: tp.neckX, y1: tp.neckY, z1: tp.neckZ,
+        r0: branchR,
+        r1: opts.neckDiameterMm * 0.5,
+      });
+      tp.trunkIds.push(tr.id);
+      recordTipOnTrunk(tr.id, tp.id);
+      return true;
+    }
+
+    // Steep rising 2-segment elbow bypass (both segments strictly >= 46.5 deg)
+    const mxBase = 0.5 * (att.x + tp.neckX);
+    const myBase = 0.5 * (att.y + tp.neckY);
+    const mz = 0.5 * (att.z + tp.neckZ);
+    const dx = tp.neckX - att.x, dy = tp.neckY - att.y;
+    const dLen = Math.hypot(dx, dy) || 1;
+    const px = -dy / dLen, py = dx / dLen;
+    for (const side of [1, -1]) {
+      const mx = mxBase + px * side * 2.2;
+      const my = myBase + py * side * 2.2;
+      if (
+        segmentElevationDeg(att.x, att.y, att.z, mx, my, mz, true) < 46.5 ||
+        segmentElevationDeg(mx, my, mz, tp.neckX, tp.neckY, tp.neckZ, true) < 46.5
+      ) continue;
+      const c1 = segmentClearanceCheck(grid, att.x, att.y, att.z, mx, my, mz, opts.minClearanceMm * 0.85, opts.noTouchClearanceMm, branchR, 0, 0);
+      if (!c1.ok) continue;
+      const c2 = segmentClearanceCheck(grid, mx, my, mz, tp.neckX, tp.neckY, tp.neckZ, opts.minClearanceMm * 0.85, opts.noTouchClearanceMm, branchR, 0, 1.6);
+      if (c2.ok) {
+        branches.push({
+          id: branches.length, trunkId: tr.id, tipId: tp.id,
+          x0: att.x, y0: att.y, z0: att.z,
+          x1: mx, y1: my, z1: mz,
+          r0: branchR, r1: branchR * 0.9,
+        });
+        branches.push({
+          id: branches.length, trunkId: tr.id, tipId: tp.id,
+          x0: mx, y0: my, z0: mz,
+          x1: tp.neckX, y1: tp.neckY, z1: tp.neckZ,
+          r0: branchR * 0.9, r1: opts.neckDiameterMm * 0.5,
+        });
+        tp.trunkIds.push(tr.id);
+        recordTipOnTrunk(tr.id, tp.id);
+        return true;
+      }
+    }
+    return false;
+  }
+
   for (let c = 0; c < clusters.length; c++) {
     const cl = clusters[c];
-    const baseHubZ = Math.max(2.6, cl.minNeckZ - 2.4);
+    const baseHubZ = Math.max(minAttachZ + 1.2, cl.maxNeckZ - 1.5);
+    const maxReachXY = Math.max(4.0, (cl.maxNeckZ - minAttachZ) / TARGET_GEN_TAN);
 
     const candidates = [];
     const rings = [
       { r: 0, n: 1 },
-      { r: 7.5, n: 8 },
-      { r: 13.5, n: 12 },
-      { r: 21.0, n: 12 },
-      { r: 30.0, n: 12 },
+      { r: Math.min(5.0, maxReachXY * 0.55), n: 8 },
+      { r: Math.min(9.5, maxReachXY * 0.85), n: 10 },
+      { r: Math.min(14.5, maxReachXY), n: 12 },
     ];
     for (let ri = 0; ri < rings.length; ri++) {
       const { r, n } = rings[ri];
+      if (ri > 0 && r < 2.0) continue;
       for (let ai = 0; ai < n; ai++) {
         const ang = (ai * 2 * Math.PI) / n + (c * 0.41);
         const rx = cl.cx + r * Math.cos(ang);
         const ry = cl.cy + r * Math.sin(ang);
-        const hx = cl.cx + Math.min(r * 0.35, 6.0) * Math.cos(ang);
-        const hy = cl.cy + Math.min(r * 0.35, 6.0) * Math.sin(ang);
-        const res = tryCandidateTrunk(hx, hy, baseHubZ, rx, ry);
+        // Keep trunk vertical so trunk elevation is 90 deg and branches stay short & steep
+        const res = tryCandidateTrunk(rx, ry, baseHubZ, rx, ry);
         if (res) candidates.push(res);
       }
-      if (candidates.length >= 10 && r >= 13.5) break;
-    }
-
-    if (candidates.length < wantTrunks) {
-      const outX = cl.cx - partCenterX, outY = cl.cy - partCenterY;
-      const outL = Math.hypot(outX, outY) || 1;
-      for (let step = 6; step <= 28; step += 6) {
-        for (const side of [-1, 1]) {
-          const px = -outY / outL, py = outX / outL;
-          const rx = cl.cx + (outX / outL) * step + px * side * 8.0;
-          const ry = cl.cy + (outY / outL) * step + py * side * 8.0;
-          const res = tryCandidateTrunk(rx, ry, baseHubZ, rx, ry);
-          if (res) candidates.push(res);
-        }
-      }
+      if (candidates.length >= 8 && r >= 9.0) break;
     }
 
     const chosen = [];
@@ -1086,7 +1215,7 @@ export function generateSupports(partMesh, userOptions = {}) {
       const cand = candidates[i];
       let farEnough = true;
       for (let j = 0; j < chosen.length; j++) {
-        if (Math.hypot(cand.rx - chosen[j].rx, cand.ry - chosen[j].ry) < opts.rootSeparationMm) {
+        if (Math.hypot(cand.rx - chosen[j].rx, cand.ry - chosen[j].ry) < Math.min(opts.rootSeparationMm, maxReachXY * 0.9)) {
           farEnough = false; break;
         }
       }
@@ -1097,7 +1226,7 @@ export function generateSupports(partMesh, userOptions = {}) {
         const cand = candidates[i];
         let farEnough = true;
         for (let j = 0; j < chosen.length; j++) {
-          if (Math.hypot(cand.rx - chosen[j].rx, cand.ry - chosen[j].ry) < opts.rootSeparationMm * 0.5) {
+          if (Math.hypot(cand.rx - chosen[j].rx, cand.ry - chosen[j].ry) < 4.5) {
             farEnough = false; break;
           }
         }
@@ -1106,166 +1235,148 @@ export function generateSupports(partMesh, userOptions = {}) {
     }
 
     for (let i = 0; i < chosen.length; i++) {
-      const ch = chosen[i];
-      const rootId = roots.length;
-      roots.push({ id: rootId, x: ch.rx, y: ch.ry, z: 0, clusterId: cl.id });
-      const trunkId = trunks.length;
-      const rootZ0 = opts.enableSplitRafts ? Math.max(0.65, opts.raftThicknessMm * 0.55) : 0.0;
-      const segments = ch.elbow
-        ? [
-            { x0: ch.rx, y0: ch.ry, z0: rootZ0, x1: ch.elbow[0], y1: ch.elbow[1], z1: ch.elbow[2] },
-            { x0: ch.elbow[0], y0: ch.elbow[1], z0: ch.elbow[2], x1: ch.hubX, y1: ch.hubY, z1: ch.hubZ },
-          ]
-        : [
-            { x0: ch.rx, y0: ch.ry, z0: rootZ0, x1: ch.hubX, y1: ch.hubY, z1: ch.hubZ },
-          ];
-      trunks.push({
-        id: trunkId,
-        rootId,
-        clusterId: cl.id,
-        rootX: ch.rx, rootY: ch.ry,
-        hubX: ch.hubX, hubY: ch.hubY, hubZ: ch.hubZ,
-        diameterMm: opts.trunkDiameterMm,
-        segments,
-      });
-      cl.trunkIds.push(trunkId);
+      const tr = addTrunkFromCandidate(chosen[i], cl.id);
+      cl.trunkIds.push(tr.id);
     }
 
-    // Connect every tip in this cluster to up to wantTrunks distinct trunks (redundant load paths)
+    // Connect every tip in this cluster to up to wantTrunks distinct trunks (all >= 45 deg, fan-out <= 4)
     for (let ti = 0; ti < cl.tips.length; ti++) {
       const tp = cl.tips[ti];
       const pool = cl.trunkIds.slice();
-      if (pool.length < wantTrunks) {
-        const ext = trunks
-          .filter(tr => !pool.includes(tr.id))
-          .map(tr => ({ id: tr.id, d: Math.hypot(tr.hubX - tp.neckX, tr.hubY - tp.neckY, tr.hubZ - tp.neckZ) }))
-          .sort((a, b) => a.d - b.d);
-        for (let e = 0; e < ext.length && pool.length < wantTrunks + 2; e++) {
-          if (ext[e].d < 35) pool.push(ext[e].id);
-        }
+      // Also consider nearby existing trunks with available fan-out capacity
+      const ext = trunks
+        .filter(tr => !pool.includes(tr.id) && getFanout(tr.id) < MAX_BRANCH_FANOUT)
+        .map(tr => ({ id: tr.id, d: Math.hypot(tr.rootX - tp.neckX, tr.rootY - tp.neckY) }))
+        .sort((a, b) => a.d - b.d);
+      for (let e = 0; e < ext.length && pool.length < wantTrunks + 4; e++) {
+        if (ext[e].d <= Math.max(12.0, (tp.neckZ - minAttachZ) / TARGET_GEN_TAN)) pool.push(ext[e].id);
       }
 
       for (let pi = 0; pi < pool.length && tp.trunkIds.length < wantTrunks; pi++) {
-        const tr = trunks[pool[pi]];
-        const chk = segmentClearanceCheck(
-          grid, tr.hubX, tr.hubY, tr.hubZ, tp.neckX, tp.neckY, tp.neckZ,
-          opts.minClearanceMm * 0.85, opts.noTouchClearanceMm, branchR, 0, 1.4
-        );
-        if (chk.ok) {
-          branches.push({
-            id: branches.length,
-            trunkId: tr.id,
-            tipId: tp.id,
-            x0: tr.hubX, y0: tr.hubY, z0: tr.hubZ,
-            x1: tp.neckX, y1: tp.neckY, z1: tp.neckZ,
-            r0: branchR,
-            r1: opts.neckDiameterMm * 0.5,
-          });
-          tp.trunkIds.push(tr.id);
-        } else {
-          const mx = 0.5 * (tr.hubX + tp.neckX);
-          const my = 0.5 * (tr.hubY + tp.neckY);
-          const mz = Math.max(1.8, Math.min(tr.hubZ, tp.neckZ) - 2.0);
-          const c1 = segmentClearanceCheck(grid, tr.hubX, tr.hubY, tr.hubZ, mx, my, mz, opts.minClearanceMm * 0.85, opts.noTouchClearanceMm, branchR, 0, 0);
-          const c2 = c1.ok ? segmentClearanceCheck(grid, mx, my, mz, tp.neckX, tp.neckY, tp.neckZ, opts.minClearanceMm * 0.85, opts.noTouchClearanceMm, branchR, 0, 1.6) : { ok: false };
-          if (c1.ok && c2.ok) {
-            branches.push({
-              id: branches.length, trunkId: tr.id, tipId: tp.id,
-              x0: tr.hubX, y0: tr.hubY, z0: tr.hubZ,
-              x1: mx, y1: my, z1: mz,
-              r0: branchR, r1: branchR * 0.9,
-            });
-            branches.push({
-              id: branches.length, trunkId: tr.id, tipId: tp.id,
-              x0: mx, y0: my, z0: mz,
-              x1: tp.neckX, y1: tp.neckY, z1: tp.neckZ,
-              r0: branchR * 0.9, r1: opts.neckDiameterMm * 0.5,
-            });
-            tp.trunkIds.push(tr.id);
+        tryConnectTipToTrunk(tp, trunks[pool[pi]]);
+      }
+
+      // If tip still needs steep trunk(s), spawn local vertical trunk(s) within legal >= 47 deg cone
+      if (tp.trunkIds.length < wantTrunks) {
+        const coneR = Math.max(0.5, (tp.neckZ - minAttachZ - 0.5) / TARGET_GEN_TAN);
+        const localRings = [0, Math.min(4.0, coneR * 0.45), Math.min(8.0, coneR * 0.8), Math.min(12.0, coneR * 0.95)];
+        for (let ri = 0; ri < localRings.length && tp.trunkIds.length < wantTrunks; ri++) {
+          const r = localRings[ri];
+          const nAng = r < 0.5 ? 1 : 8;
+          for (let ai = 0; ai < nAng && tp.trunkIds.length < wantTrunks; ai++) {
+            const ang = (ai * 2 * Math.PI) / nAng + (tp.id * 0.53);
+            const rx = tp.neckX + r * Math.cos(ang);
+            const ry = tp.neckY + r * Math.sin(ang);
+            // Keep separated from trunks already serving this tip
+            let sepOk = true;
+            for (let k = 0; k < tp.trunkIds.length; k++) {
+              const ex = trunks[tp.trunkIds[k]];
+              if (Math.hypot(rx - ex.rootX, ry - ex.rootY) < Math.min(opts.rootSeparationMm * 0.55, Math.max(3.5, coneR * 0.7))) {
+                sepOk = false; break;
+              }
+            }
+            if (!sepOk) continue;
+            const localHubZ = Math.max(minAttachZ + 0.5, tp.neckZ - Math.max(1.2, r * TARGET_GEN_TAN));
+            const cand = tryCandidateTrunk(rx, ry, localHubZ, rx, ry);
+            if (!cand) continue;
+            const tr = addTrunkFromCandidate(cand, cl.id);
+            if (!tryConnectTipToTrunk(tp, tr)) {
+              // Rollback immediately if branch clearance failed
+              trunks.pop();
+              roots.pop();
+            }
           }
         }
       }
     }
   }
 
-  // 5. Inter-trunk truss cross-bracing
-  const braces = [];
+  // 4b. Mandatory Graph Reachability, Trunk-Top Trimming & Dead-End Pruning Pass
+  const activeTipIdSet = new Set();
+  for (let i = 0; i < tips.length; i++) {
+    if (tips[i].trunkIds.length > 0) activeTipIdSet.add(tips[i].id);
+  }
+  branches = branches.filter((br) =>
+    activeTipIdSet.has(br.tipId) &&
+    segmentElevationDeg(br.x0, br.y0, br.z0, br.x1, br.y1, br.z1, true) >= 45.0
+  );
+
+  // Compute highest branch attachment Z per trunk; drop trunks with 0 branches
+  const trunkMaxZ = new Map();
+  const tipAttachZ = new Map();
+  const trunkHasBranch = new Set();
+  for (let i = 0; i < branches.length; i++) {
+    const br = branches[i];
+    const tr = trunks[br.trunkId];
+    if (!tr) continue;
+    trunkHasBranch.add(br.trunkId);
+    // Only consider the trunk-attached segment's z0. For 2-segment elbow branches the
+    // second segment starts at the elbow (off the trunk), so take the lowest z0 per tip
+    // on this trunk, which is the segment that starts on the trunk (matches topo mode).
+    const key = br.trunkId + ":" + br.tipId;
+    const prevStart = tipAttachZ.get(key);
+    if (prevStart === undefined || br.z0 < prevStart.z) tipAttachZ.set(key, { trunkId: br.trunkId, z: br.z0 });
+  }
+
+  for (const att of tipAttachZ.values()) {
+    const prev = trunkMaxZ.get(att.trunkId);
+    if (prev === undefined || att.z > prev) trunkMaxZ.set(att.trunkId, att.z);
+  }
+
+  const oldToNewTrunk = new Map();
+  const prunedRoots = [];
+  const prunedTrunks = [];
+  for (let i = 0; i < trunks.length; i++) {
+    const tr = trunks[i];
+    if (!trunkHasBranch.has(tr.id)) continue;
+    const maxAttZ = trunkMaxZ.get(tr.id);
+    if (maxAttZ !== undefined && maxAttZ < tr.hubZ - 0.1) {
+      trimTrunkToZ(tr, Math.max(rootZ0 + 0.8, maxAttZ));
+    }
+    const newId = prunedTrunks.length;
+    oldToNewTrunk.set(tr.id, newId);
+    const newRoot = { id: newId, x: tr.rootX, y: tr.rootY, z: 0, clusterId: tr.clusterId };
+    prunedRoots.push(newRoot);
+    prunedTrunks.push({ ...tr, id: newId, rootId: newId });
+  }
+  roots = prunedRoots;
+  trunks = prunedTrunks;
+
+  const remappedBranches = [];
+  const tipTrunkMap = new Map();
+  for (let i = 0; i < branches.length; i++) {
+    const br = branches[i];
+    const newTid = oldToNewTrunk.get(br.trunkId);
+    if (newTid === undefined) continue;
+    remappedBranches.push({ ...br, id: remappedBranches.length, trunkId: newTid });
+    let s = tipTrunkMap.get(br.tipId);
+    if (!s) { s = new Set(); tipTrunkMap.set(br.tipId, s); }
+    s.add(newTid);
+  }
+  branches = remappedBranches;
+
+  for (let i = 0; i < tips.length; i++) {
+    const s = tipTrunkMap.get(tips[i].id);
+    tips[i].trunkIds = s ? Array.from(s) : [];
+  }
+
+  // 5. Inter-trunk diagonal X-bracing (strictly >= 45 deg, ZERO horizontal braces)
   const braceR = opts.braceDiameterMm * 0.5;
-  if (opts.enableCrossBracing && trunks.length >= 2) {
-    const trunkPosAtZ = (tr, z) => {
-      for (let s = 0; s < tr.segments.length; s++) {
-        const sg = tr.segments[s];
-        if (z >= sg.z0 - 1e-4 && z <= sg.z1 + 1e-4) {
-          const u = sg.z1 > sg.z0 + 1e-4 ? (z - sg.z0) / (sg.z1 - sg.z0) : 0;
-          return [sg.x0 + (sg.x1 - sg.x0) * u, sg.y0 + (sg.y1 - sg.y0) * u, z];
-        }
-      }
-      return [tr.hubX, tr.hubY, Math.min(z, tr.hubZ)];
-    };
-
-    for (let i = 0; i < trunks.length; i++) {
-      const a = trunks[i];
-      const nbrs = [];
-      for (let j = i + 1; j < trunks.length; j++) {
-        const b = trunks[j];
-        const d = Math.hypot(a.rootX - b.rootX, a.rootY - b.rootY);
-        if (d >= 4.0 && d <= opts.braceMaxSpanMm) nbrs.push({ b, d });
-      }
-      nbrs.sort((p, q) => p.d - q.d);
-
-      for (let ni = 0; ni < Math.min(3, nbrs.length); ni++) {
-        const b = nbrs[ni].b;
-        const maxSharedZ = Math.min(a.hubZ, b.hubZ) - 1.5;
-        if (maxSharedZ < 5.0) continue;
-
-        for (let z = 4.5; z <= maxSharedZ; z += opts.braceSpacingZMm) {
-          const zNext = Math.min(maxSharedZ, z + opts.braceSpacingZMm);
-          const pA0 = trunkPosAtZ(a, z);
-          const pB0 = trunkPosAtZ(b, z);
-          const chkH = segmentClearanceCheck(
-            grid, pA0[0], pA0[1], pA0[2], pB0[0], pB0[1], pB0[2],
-            opts.minClearanceMm, opts.noTouchClearanceMm, braceR, 0, 0
-          );
-          if (chkH.ok) {
-            braces.push({
-              id: braces.length, trunkA: a.id, trunkB: b.id, kind: "horizontal",
-              x0: pA0[0], y0: pA0[1], z0: pA0[2],
-              x1: pB0[0], y1: pB0[1], z1: pB0[2],
-              diameterMm: opts.braceDiameterMm,
-            });
-          }
-          if (zNext - z >= 4.0) {
-            const pA1 = trunkPosAtZ(a, zNext);
-            const pB1 = trunkPosAtZ(b, zNext);
-            const chkD1 = segmentClearanceCheck(
-              grid, pA0[0], pA0[1], pA0[2], pB1[0], pB1[1], pB1[2],
-              opts.minClearanceMm, opts.noTouchClearanceMm, braceR, 0, 0
-            );
-            if (chkD1.ok) {
-              braces.push({
-                id: braces.length, trunkA: a.id, trunkB: b.id, kind: "diagonal",
-                x0: pA0[0], y0: pA0[1], z0: pA0[2],
-                x1: pB1[0], y1: pB1[1], z1: pB1[2],
-                diameterMm: opts.braceDiameterMm,
-              });
-            }
-            const chkD2 = segmentClearanceCheck(
-              grid, pB0[0], pB0[1], pB0[2], pA1[0], pA1[1], pA1[2],
-              opts.minClearanceMm, opts.noTouchClearanceMm, braceR, 0, 0
-            );
-            if (chkD2.ok) {
-              braces.push({
-                id: braces.length, trunkA: a.id, trunkB: b.id, kind: "diagonal",
-                x0: pB0[0], y0: pB0[1], z0: pB0[2],
-                x1: pA1[0], y1: pA1[1], z1: pA1[2],
-                diameterMm: opts.braceDiameterMm,
-              });
-            }
-          }
-        }
-      }
-    }
-  }
+  const braces = opts.enableCrossBracing
+    ? buildDiagonalBraces({
+        trunks,
+        grid,
+        raftZTop,
+        minClearanceMm: opts.minClearanceMm,
+        noTouchClearanceMm: opts.noTouchClearanceMm,
+        braceDiameterMm: opts.braceDiameterMm,
+        braceSpacingZMm: opts.braceSpacingZMm,
+        braceMaxSpanMm: opts.braceMaxSpanMm,
+        maxNeighbors: 3,
+        slendernessLimit: 0,
+        segmentClearanceCheck,
+      })
+    : [];
 
   // 6. Sacrificial window ties
   const windowTies = detectWindowTies(grid, opts);
@@ -1280,25 +1391,7 @@ export function generateSupports(partMesh, userOptions = {}) {
       anchors.push({ x: bladeEdges[i].x1, y: bladeEdges[i].y1, kind: "blade", refId: i });
     }
 
-    const islands = [];
-    for (let i = 0; i < anchors.length; i++) {
-      const a = anchors[i];
-      let bestIsl = null, bestD = opts.raftClusterRadiusMm;
-      for (let k = 0; k < islands.length; k++) {
-        const isl = islands[k];
-        if (isl.pts.length >= 12) continue;
-        const d = Math.hypot(a.x - isl.cx, a.y - isl.cy);
-        if (d < bestD) { bestD = d; bestIsl = isl; }
-      }
-      if (bestIsl) {
-        bestIsl.pts.push(a);
-        const n = bestIsl.pts.length;
-        bestIsl.cx += (a.x - bestIsl.cx) / n;
-        bestIsl.cy += (a.y - bestIsl.cy) / n;
-      } else {
-        islands.push({ cx: a.x, cy: a.y, pts: [a] });
-      }
-    }
+    const islands = clusterRaftAnchors(anchors, opts.raftClusterRadiusMm, opts.raftMarginMm);
 
     for (let k = 0; k < islands.length; k++) {
       const isl = islands[k];
@@ -1441,8 +1534,18 @@ export function generateSupports(partMesh, userOptions = {}) {
     });
   }
 
+  const printability = analyzeSupportPrintability({
+    trunks,
+    branches,
+    braces,
+    tips: connectedTips,
+    roots,
+    windowTies,
+  });
+
   return {
     positions: supportPositions,
+    printability,
     triCount: mb.triCount,
     roots,
     trunks,
@@ -1468,6 +1571,13 @@ export function generateSupports(partMesh, userOptions = {}) {
       braceCount: braces.length,
       raftCount: rafts.length,
       dimpleCount: dimples.length,
+      minBraceAngleDeg: printability.minBraceAngleDeg,
+      horizontalBraceCount: printability.horizontalBraceCount,
+      minBranchAngleDeg: printability.minBranchAngleDeg,
+      shallowBranchCount: printability.shallowBranchCount,
+      orphanStrutCount: printability.orphanStrutCount,
+      maxBranchFanout: printability.maxBranchFanout,
+      printable: printability.printable,
       runtimeMs: Number(runtimeMs.toFixed(1)),
     },
   };

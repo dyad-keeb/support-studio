@@ -9,6 +9,7 @@ import {
   pointMinDistToGrid,
   segmentClearanceCheck,
 } from "./support_generator.js";
+import { analyzeSupportPrintability } from "./support_printability.js";
 
 const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 
@@ -355,7 +356,40 @@ export function runClearanceGate(partMesh, supportResult, userOptions = {}) {
     });
   }
 
+  // ------------------------------------------------------------------ 5. Support Printability Check (>= 45 deg braces/branches, 0 orphans, <= 4 fan-out)
+  const printability = analyzeSupportPrintability(supportResult, {
+    minAngleDeg: userOptions.minPrintableAngleDeg ?? 45.0,
+    maxBranchFanout: userOptions.maxBranchFanout ?? 4,
+  });
+  let printabilityStatus = "PASS";
+  if (
+    printability.horizontalBraceCount > 0 ||
+    printability.shallowBranchCount > 0 ||
+    printability.orphanStrutCount > 0
+  ) {
+    printabilityStatus = "STOP";
+  } else if (printability.maxBranchFanout > (userOptions.maxBranchFanout ?? 4)) {
+    printabilityStatus = "STOP";
+  }
+  if (printabilityStatus !== "PASS") {
+    issues.push({
+      check: "printability",
+      severity: printabilityStatus,
+      kind: "printability",
+      detail: printability.reasons.join("; "),
+    });
+  }
+
   const checks = [
+    {
+      id: "printability",
+      label: "Support printability",
+      status: printabilityStatus,
+      detail:
+        printabilityStatus === "PASS"
+          ? "Braces >= 45 deg (min " + printability.minBraceAngleDeg.toFixed(1) + " deg), branches >= 45 deg (min " + printability.minBranchAngleDeg.toFixed(1) + " deg), 0 orphans, max fan-out " + printability.maxBranchFanout
+          : printability.reasons.join("; "),
+    },
     {
       id: "no_touch",
       label: "No-Touch zones",
@@ -408,6 +442,14 @@ export function runClearanceGate(partMesh, supportResult, userOptions = {}) {
       spofTipCount,
       minPairRootSepMm: Number.isFinite(minPairRootSepMm) ? Number(minPairRootSepMm.toFixed(2)) : null,
       ...meshCheck,
+      minBraceAngleDeg: printability.minBraceAngleDeg,
+      horizontalBraceCount: printability.horizontalBraceCount,
+      minBranchAngleDeg: printability.minBranchAngleDeg,
+      shallowBranchCount: printability.shallowBranchCount,
+      minTrunkAngleDeg: printability.minTrunkAngleDeg,
+      orphanStrutCount: printability.orphanStrutCount,
+      maxBranchFanout: printability.maxBranchFanout,
+      printable: printability.printable,
     },
     runtimeMs,
   };

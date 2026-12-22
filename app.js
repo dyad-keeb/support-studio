@@ -13,6 +13,7 @@ import { calibrationStore } from './calibration_store.js';
 import { createAutoPoseUI } from './autopose_ui.js';
 import { createPlateLayoutUI } from './plate_ui.js';
 import { createMonteCarloUI } from './mc_ui.js';
+import { subsampleForAnalysis, subsamplePairForAnalysis } from './engine/mesh_subsample.js';
 
 const $ = (id) => document.getElementById(id);
 const DEG = Math.PI / 180;
@@ -342,7 +343,18 @@ function resize() {
 window.addEventListener('resize', resize);
 
 // ---------------------------------------------------------------- objects
-function roleFor(name) { return /support|raft/i.test(name) ? 'support' : 'part'; }
+// A file counts as supports only by a clear suffix: name_support.stl, name-supports.stl, support.stl, supports.stl.
+// Broad substrings (for example "support" in the middle of a part name) never decide the role.
+function isSupportFilename(name) {
+  const base = String(name || '').replace(/\.stl$/i, '').trim();
+  return /^(.*[_-])?supports?$/i.test(base);
+}
+// With no part on the plate, any opened STL is the part, whatever its name. Only once a part is loaded can a
+// later file with a support suffix join as supports.
+function roleForUpload(name) {
+  const hasPart = state.objects.some((o) => o.role === 'part');
+  return hasPart && isSupportFilename(name) ? 'support' : 'part';
+}
 
 function worldMatrix(o) {
   const u = o.user;
@@ -390,14 +402,15 @@ function addObject(name, positions, opts = {}) {
   return o;
 }
 
-async function loadFiles(files, { keepPose = true } = {}) {
+async function loadFiles(files, { keepPose = true, triggerAutoRun = false } = {}) {
+  cancelAutoRun();
   const loaded = [];
   for (const f of files) {
     const buf = await f.arrayBuffer();
     try {
       const { positions, triangles } = parseSTL(buf);
       if (!triangles) throw new Error('no triangles');
-      const o = addObject(f.name, positions);
+      const o = addObject(f.name, positions, { role: roleForUpload(f.name) });
       o.source = buf;
       loaded.push(o);
     } catch (e) {
@@ -411,6 +424,10 @@ async function loadFiles(files, { keepPose = true } = {}) {
   onObjectsChanged();
   scheduleSlice();
   scheduleSave();
+  if (triggerAutoRun && isAutoRunEnabled()) {
+    const firstPart = loaded.find((o) => o.role === 'part');
+    if (firstPart) scheduleAutoWorkflow(firstPart);
+  }
 }
 
 async function loadSample() {
@@ -433,6 +450,7 @@ async function loadSample() {
 }
 
 function clearAll(reslice = true) {
+  cancelAutoRun();
   for (const o of state.objects) { modelGroup.remove(o.mesh); o.mesh.geometry.dispose(); }
   state.objects = [];
   state.selected = null;
@@ -456,7 +474,7 @@ function select(id) {
 function refreshList() {
   const ul = $('objList');
   if (!state.objects.length) ul.innerHTML = '<li class="empty">No model loaded. Drop an STL on the view, or use Load sample.</li>';
-  else ul.innerHTML = state.objects.map((o) => '<li data-id="' + o.id + '" class="' + (o.id === state.selected ? 'sel' : '') + '"><span class="dot" style="background:' + (o.role === 'support' ? '#e8863a' : '#d9d8d3') + '"></span><span class="nm">' + escapeHtml(o.name) + '</span><span class="tri">' + o.triangles.toLocaleString('en-US') + ' tri</span></li>').join('');
+  else ul.innerHTML = state.objects.map((o) => '<li data-id="' + o.id + '" class="' + (o.id === state.selected ? 'sel' : '') + '"><span class="dot" style="background:' + (o.role === 'support' ? '#e8863a' : '#d9d8d3') + '"></span><span class="nm" title="' + escapeHtml(o.name) + '">' + escapeHtml(o.name) + '</span><span class="tri">' + o.triangles.toLocaleString('en-US') + ' tri</span><button type="button" class="rolebtn' + (o.role === 'support' ? ' support' : '') + '" data-role-id="' + o.id + '" title="Switch between part and support" aria-label="' + escapeHtml(o.name) + ' is a ' + (o.role === 'support' ? 'support' : 'part') + '. Click to switch.">' + (o.role === 'support' ? 'Support' : 'Part') + '</button></li>').join('');
   const has = state.objects.length > 0, sel = !!selected();
   for (const id of ['dupBtn', 'delBtn']) $(id).disabled = !sel;
   for (const id of ['clearBtn', 'exportBtn', 'dropBtn', 'centerBtn', 'resetBtn']) $(id).disabled = !has;
@@ -518,9 +536,37 @@ function duplicateSelected() {
 // ---------------------------------------------------------------- slicing
 const runner = createSliceRunner(new URL('./slicer_worker.js', import.meta.url));
 let sliceTimer = null;
+let sliceRunning = false;
+let sliceStale = false;
+
+// While a re-slice is pending or running, hide the old 3D slice outline and blank the
+// island counts so a stale outline from the previous pose is never shown as current.
+function markSliceStale() {
+  if (sliceStale) return;
+  sliceStale = true;
+  slicePlane.visible = false;
+  sliceLines.visible = false;
+  $('layerIslands').textContent = '-';
+  for (const row of $('summary').children) {
+    const dt = row.querySelector('dt');
+    if (dt && dt.textContent === 'Islands above plate') { const dd = row.querySelector('dd'); if (dd) dd.textContent = '-'; }
+  }
+  requestRender();
+}
+
 function scheduleSlice() {
   clearTimeout(sliceTimer);
-  sliceTimer = setTimeout(runSlice, 120);
+  if (state.objects.length && state.slice) markSliceStale();
+  sliceTimer = setTimeout(() => { sliceTimer = null; runSlice(); }, 120);
+}
+
+// Resolves once no slice is scheduled or running (used by the auto workflow before it reports done).
+async function waitForSliceIdle() {
+  for (let guard = 0; guard < 2000; guard++) {
+    if (sliceTimer) { await new Promise((r) => setTimeout(r, 40)); continue; }
+    if (sliceRunning) { await new Promise((r) => setTimeout(r, 40)); continue; }
+    return;
+  }
 }
 
 function combinedWorldPositions() {
@@ -537,9 +583,21 @@ function combinedWorldPositions() {
   return { positions: out, ranges };
 }
 
+let sliceRunCount = 0;
 async function runSlice() {
+  sliceRunCount++;
+  sliceRunning = true;
+  try {
+    await runSliceInner();
+  } finally {
+    sliceRunCount--;
+    sliceRunning = sliceRunCount > 0;
+  }
+}
+
+async function runSliceInner() {
   const version = ++state.sliceVersion;
-  if (!state.objects.length) { state.slice = null; updateSliceUI(); return; }
+  if (!state.objects.length) { state.slice = null; sliceStale = false; updateSliceUI(); return; }
   setStatus('Slicing...');
   const { positions, ranges } = combinedWorldPositions();
   const t0 = performance.now();
@@ -548,6 +606,7 @@ async function runSlice() {
     res = await runner.run(positions, { layerHeight: state.layerHeight, overhangAngleDeg: state.overhangAngleDeg, gridMm: 0.15 });
   } catch (e) { setStatus('Slicing failed: ' + e.message, true); return; }
   if (version !== state.sliceVersion) return;
+  sliceStale = false;
   state.sliceMs = performance.now() - t0;
   state.slice = res;
   for (const o of state.objects) o.overhangMask = null;
@@ -778,6 +837,10 @@ async function restoreSession() {
       if (tg && tg.nTris === o.triangles) { try { o.faceTags = rleDecodeTags(tg.runs, tg.nTris); } catch (e) { o.faceTags = null; } }
       first = first || o;
     }
+    // Sessions saved before the role fix may hold a lone part stored as supports; with no part, treat them as parts.
+    if (state.objects.length && !state.objects.some((o) => o.role === 'part')) {
+      for (const o of state.objects) { o.role = 'part'; applyTransform(o); setBaseColors(o); }
+    }
     if (state.objects.length) select(state.objects[Math.max(0, snap.selectedIndex)]?.id ?? first.id);
     refreshList();
     if (snap.camera) { camera.position.fromArray(snap.camera.position); controls.target.fromArray(snap.camera.target); controls.update(); }
@@ -820,6 +883,19 @@ const hooks = {
   },
 };
 
+// Analysis copy of a mesh for the engines and workers. Meshes above 1M triangles are thinned with a uniform
+// stride (about 180k triangles, bounding-box extremes kept). The viewport and STL export keep full resolution.
+const analysisInfo = { subsampled: false, sourceTriCount: 0, triCount: 0 };
+function noteAnalysis(r) {
+  if (r.subsampled) { analysisInfo.subsampled = true; analysisInfo.sourceTriCount = r.sourceTriCount; analysisInfo.triCount = r.triCount; }
+}
+function analysisCopy(positions, tags = null) {
+  const r = subsampleForAnalysis(positions, tags);
+  noteAnalysis(r);
+  return { positions: r.positions, tags: r.tags };
+}
+function analysisPositions(positions) { return analysisCopy(positions).positions; }
+
 // ---------------------------------------------------------------- Phase 3: support generation
 let supportUI = null;
 const generated = { part: null, result: null, poseKey: null, support: null };
@@ -845,8 +921,7 @@ function supportInput() {
   const tags = currentTags(o);
   return {
     part: o,
-    positions: worldPositions(o),
-    tags: tags && tags.length === o.triangles ? tags : null,
+    ...analysisCopy(worldPositions(o), tags && tags.length === o.triangles ? tags : null),
     poseKey: poseKeyOf(o),
     plateBounds: filmWindowBounds(),
     overhangAngleDeg: state.overhangAngleDeg,
@@ -935,8 +1010,7 @@ function autoPoseInput() {
   return {
     part: o,
     // Auto-Pose works from the loaded (base) orientation, so its rotation and offset map straight onto the Pose inputs.
-    positions: baseFramePositions(o),
-    tags: tags && tags.length === o.triangles ? tags : null,
+    ...analysisCopy(baseFramePositions(o), tags && tags.length === o.triangles ? tags : null),
     plateBounds: { minX: 0, maxX: d.lcdLong, minY: 0, maxY: d.lcdShort },
   };
 }
@@ -1029,8 +1103,33 @@ function fillPrinters() {
   };
 }
 
-$('objList').addEventListener('click', (e) => { const li = e.target.closest('li[data-id]'); if (li) select(+li.dataset.id); });
-$('fileIn').addEventListener('change', (e) => { loadFiles([...e.target.files]); e.target.value = ''; });
+$('objList').addEventListener('click', (e) => {
+  const rb = e.target.closest('button[data-role-id]');
+  if (rb) { toggleRole(+rb.dataset.roleId); return; }
+  const li = e.target.closest('li[data-id]'); if (li) select(+li.dataset.id);
+});
+
+// Flip one object between part (white) and support (orange), then refresh every panel that depends on roles.
+function toggleRole(id) {
+  cancelAutoRun();
+  const o = state.objects.find((q) => q.id === id);
+  if (!o) return;
+  o.role = o.role === 'support' ? 'part' : 'support';
+  if (generated.support === o || generated.part === o) {
+    generated.part = null; generated.result = null; generated.poseKey = null; generated.support = null;
+    state.generatedPeelContacts = null;
+  }
+  if (o.role === 'support' && taggedPart === o) taggedPart = null;
+  applyTransform(o);
+  setBaseColors(o);
+  refreshList();
+  syncTransformInputs();
+  onObjectsChanged();
+  scheduleSlice();
+  scheduleSave();
+  requestRender();
+}
+$('fileIn').addEventListener('change', (e) => { loadFiles([...e.target.files], { triggerAutoRun: 'file' }); e.target.value = ''; });
 $('sampleBtn').onclick = () => loadSample();
 $('exportBtn').onclick = () => exportSTL();
 $('clearBtn').onclick = () => clearAll();
@@ -1060,7 +1159,7 @@ window.addEventListener('dragleave', (e) => { e.preventDefault(); if (--dragDept
 window.addEventListener('drop', (e) => {
   e.preventDefault(); dragDepth = 0; $('dropMsg').hidden = true;
   const files = [...(e.dataTransfer?.files || [])].filter((f) => /\.stl$/i.test(f.name));
-  if (files.length) loadFiles(files);
+  if (files.length) loadFiles(files, { triggerAutoRun: true });
 });
 
 // click to select in the viewport
@@ -1103,7 +1202,7 @@ function setTab(tab) {
   for (const [k, id] of Object.entries(TAB_IDS)) $(id).hidden = k !== tab;
   $('peelTimelineHost').hidden = tab !== 'peel';
   if (tab !== 'tag') controls.enabled = true;
-  if (tab === 'tag' && selectionUI) { selectionUI.refresh(); applyPendingTags(); }
+  if (tab === 'tag' && selectionUI) { const t = tagTarget(); if (t) ensureAdjacency(t); selectionUI.refresh(); applyPendingTags(); }
   if (tab === 'peel' && peelUI) { peelUI.redraw(); overlay.peel = peelUI.result; }
   if (tab === 'supports' && supportUI) supportUI.refresh();
   setOverlayMode(overlayModeForTab(tab));
@@ -1150,19 +1249,30 @@ function applyPendingTags() {
   o.faceTags = selectionUI.mesh.tags;
 }
 
+// Adjacency (and the selection panel mesh) is only built while the Tag tab is open, or for meshes up to 1M
+// triangles. A multi-million-triangle part therefore opens without a main-thread adjacency build.
+const LAZY_ADJACENCY_ABOVE_TRIS = 1000000;
+function adjacencyWanted(o) {
+  if (currentTab === 'tag') return true;
+  if (o && o.triangles > LAZY_ADJACENCY_ABOVE_TRIS) return false;
+  if (selectionUI && selectionUI.mesh) return true;
+  return true;
+}
+
 function syncTagTarget() {
   const o = tagTarget();
   if (o !== taggedPart) {
     if (taggedPart && selectionUI && selectionUI.mesh && selectionUI.mesh.positions === taggedPart.positions) taggedPart.faceTags = selectionUI.mesh.tags.slice();
     taggedPart = o;
   }
-  if (o) ensureAdjacency(o);
+  const wantAdj = adjacencyWanted(o);
+  if (o && wantAdj) ensureAdjacency(o);
   const lbl = $('tagTarget');
   if (lbl) lbl.textContent = o ? 'Tagging ' + o.name + ' (' + o.triangles.toLocaleString('en-US') + ' faces).' : 'Load a part to tag its surfaces.';
   for (const id of ['saveProjBtn', 'loadProjBtn']) $(id).disabled = !o;
   $('exportBtn2').disabled = !state.objects.length;
   updateExportTagInfo();
-  if (selectionUI) { selectionUI.refresh(); applyPendingTags(); }
+  if (selectionUI && wantAdj) { selectionUI.refresh(); applyPendingTags(); }
   if (currentTab === 'tag') applyOverlay();
 }
 
@@ -1334,7 +1444,7 @@ const plateUI = createPlateLayoutUI({
     const parts = state.objects.filter((o) => o.role === 'part');
     const d = plateDims(state.printer);
     return {
-      parts: parts.map((o) => ({ id: o.id, name: o.name, positions: worldPositions(o) })),
+      parts: parts.map((o) => ({ id: o.id, name: o.name, positions: analysisPositions(worldPositions(o)) })),
       vatConfig: { L_long_mm: d.winLong, L_short_mm: d.winShort, lcdLongMm: d.lcdLong, lcdShortMm: d.lcdShort },
       calibration: calibrationStore.get(),
     };
@@ -1372,24 +1482,34 @@ const mcUI = createMonteCarloUI({
     syncTagTarget();
     const tags = currentTags(target);
     const d = plateDims(state.printer);
+    const pair = subsamplePairForAnalysis(baseFramePositions(target), worldPositions(target), tags && tags.length === target.triangles ? tags : null);
+    noteAnalysis(pair);
     return {
-      basePositions: baseFramePositions(target),
-      worldPositions: worldPositions(target),
-      faceTags: tags && tags.length === target.triangles ? tags : null,
+      basePositions: pair.primary,
+      worldPositions: pair.secondary,
+      faceTags: pair.tags,
       calibration: calibrationStore.get(),
       vat: { L_long_mm: d.winLong, L_short_mm: d.winShort, lcd_long_mm: d.lcdLong, lcd_short_mm: d.lcdShort },
       plateBounds: { minX: 0, maxX: d.lcdLong, minY: 0, maxY: d.lcdShort },
       overhangAngleDeg: state.overhangAngleDeg,
     };
   },
-  onOptimized: (res) => {
-    if (!res) return;
+  onOptimized: async (res, meta) => {
+    const sig = meta && meta.signal;
+    const ok = () => !(sig && sig.aborted);
+    if (!res || !ok()) return;
     if (res.allowOrientationChange && res.winningPose && !res.winningPose.keepCurrent) {
       applyAutoPose(res.winningPose);
     }
     if (res.winningSupports && res.winningSupports.positions && res.winningSupports.positions.length >= 9) {
       const inp = supportInput();
-      if (inp) installGeneratedSupports(res.winningSupports, inp);
+      if (inp && ok()) installGeneratedSupports(res.winningSupports, inp);
+    }
+    if (!ok()) return;
+    if (peelUI) {
+      try {
+        await peelUI.run({ contacts: res.winningSupports?.peelContacts || state.generatedPeelContacts || undefined, signal: sig });
+      } catch {}
     }
   },
   onResult: (res, info) => {
@@ -1418,23 +1538,226 @@ const mcUI = createMonteCarloUI({
     const d = plateDims(state.printer);
     let supPos = null;
     if (sups.length) {
-      const total = sups.reduce((a, s) => a + s.positions.length, 0);
-      supPos = new Float32Array(total);
+      const arrs = sups.map((s) => analysisPositions(worldPositions(s)));
+      supPos = new Float32Array(arrs.reduce((a, p) => a + p.length, 0));
       let off = 0;
-      for (const s of sups) { const wp = worldPositions(s); supPos.set(wp, off); off += wp.length; }
+      for (const wp of arrs) { supPos.set(wp, off); off += wp.length; }
     }
-    const neighborPositions = parts.filter((p) => p.id !== target.id).map((p) => worldPositions(p));
+    const neighborPositions = parts.filter((p) => p.id !== target.id).map((p) => analysisPositions(worldPositions(p)));
     return {
-      partPositions: worldPositions(target),
+      partPositions: analysisPositions(worldPositions(target)),
       supportPositions: supPos,
       neighborPositions,
       contacts: state.generatedPeelContacts || null,
+      printability: generated.result?.printability || null,
+      supportGate: generated.result?.gate || null,
       calibration: calibrationStore.get(),
       vat: { L_long_mm: d.winLong, L_short_mm: d.winShort, lcd_long_mm: d.lcdLong, lcd_short_mm: d.lcdShort },
     };
   },
 });
 mcReady = true;
+
+// ---- Drop-and-go full automatic workflow (Orient -> Support -> Peel & Confidence -> Iterate to target)
+const AUTO_RUN_KEY = 'supportStudio.autoRunOnDrop';
+let autoRunId = 0;
+let autoRunActive = false;
+let autoRunTimer = null;
+let autoRunLastSummary = null;
+let autoRunController = null;
+
+// Stop any in-flight auto-run compute: abort the signal and terminate the workers so late
+// results can never change the pose or supports after Cancel.
+function stopAutoRunWork() {
+  if (autoRunController) { try { autoRunController.abort(); } catch {} autoRunController = null; }
+  try { if (autoPoseUI && autoPoseUI.cancel) autoPoseUI.cancel(); } catch {}
+  try { if (supportUI && supportUI.cancel) supportUI.cancel(); } catch {}
+  try { if (peelUI && peelUI.cancelRun) peelUI.cancelRun(); } catch {}
+  try { if (mcUI && mcUI.cancelRun) mcUI.cancelRun(); } catch {}
+}
+
+function isAutoRunEnabled() {
+  const chk = $('autoRunDropChk');
+  return chk ? Boolean(chk.checked) : true;
+}
+
+(function initAutoRunToggle() {
+  const chk = $('autoRunDropChk');
+  if (!chk) return;
+  try {
+    const saved = localStorage.getItem(AUTO_RUN_KEY);
+    if (saved === '0' || saved === 'false') chk.checked = false;
+    else chk.checked = true;
+  } catch {}
+  chk.addEventListener('change', () => {
+    try { localStorage.setItem(AUTO_RUN_KEY, chk.checked ? '1' : '0'); } catch {}
+    if (!chk.checked) cancelAutoRun();
+  });
+})();
+
+function setAutoRunBanner({ visible = true, tone = '', title = 'Auto workflow', detail = '', pct = 0, btnText = 'Cancel' } = {}) {
+  const banner = $('autoRunBanner');
+  if (!banner) return;
+  banner.hidden = !visible;
+  banner.className = 'autorun-banner' + (tone ? ' ' + tone : '');
+  const tEl = $('autoRunTitle'); if (tEl) tEl.textContent = title;
+  const dEl = $('autoRunDetail'); if (dEl) dEl.textContent = detail;
+  const fEl = $('autoRunFill'); if (fEl) fEl.style.width = Math.max(0, Math.min(100, pct)) + '%';
+  const bEl = $('autoRunCancelBtn'); if (bEl) bEl.textContent = btnText;
+}
+
+function cancelAutoRun(hide = true) {
+  autoRunId++;
+  autoRunActive = false;
+  stopAutoRunWork();
+  if (autoRunTimer) { clearTimeout(autoRunTimer); autoRunTimer = null; }
+  if (hide) setAutoRunBanner({ visible: false });
+}
+
+if ($('autoRunCancelBtn')) {
+  $('autoRunCancelBtn').addEventListener('click', () => cancelAutoRun(true));
+}
+
+function scheduleAutoWorkflow(partObj) {
+  stopAutoRunWork();
+  const myId = ++autoRunId;
+  if (autoRunTimer) { clearTimeout(autoRunTimer); autoRunTimer = null; }
+  autoRunTimer = setTimeout(() => {
+    autoRunTimer = null;
+    if (myId !== autoRunId) return;
+    runAutoWorkflow(partObj, myId);
+  }, 60);
+}
+
+async function runAutoWorkflow(partObj, runIdOverride = null) {
+  const runId = runIdOverride !== null ? runIdOverride : ++autoRunId;
+  const part = partObj || tagTarget() || state.objects.find((o) => o.role === 'part');
+  if (!part || !state.objects.includes(part) || part.role !== 'part') return null;
+
+  autoRunActive = true;
+  autoRunLastSummary = null;
+  if (autoRunController) { try { autoRunController.abort(); } catch {} }
+  const controller = new AbortController();
+  autoRunController = controller;
+  const signal = controller.signal;
+  const alive = () => !signal.aborted && runId === autoRunId && state.objects.includes(part) && part.role === 'part';
+
+  try {
+    // 1. Orient
+    setAutoRunBanner({
+      visible: true, title: 'Auto workflow (1/4)',
+      detail: 'Orienting ' + part.name + '...', pct: 12, btnText: 'Cancel',
+    });
+    const apRes = await autoPoseUI.find({ signal });
+    if (!alive()) return null;
+    if (apRes && apRes.recommendations && apRes.recommendations.length > 0) {
+      applyAutoPose(apRes.recommendations[0]);
+    }
+    if (!alive()) return null;
+
+    // 2. Generate printable supports
+    setAutoRunBanner({
+      visible: true, title: 'Auto workflow (2/4)',
+      detail: 'Generating printable supports (>= 45 deg braces and branches)...', pct: 38, btnText: 'Cancel',
+    });
+    supportUI.setMode('topo');
+    await supportUI.generate({ signal });
+    if (!alive()) return null;
+
+    // 3. Simulate peel & print confidence
+    setAutoRunBanner({
+      visible: true, title: 'Auto workflow (3/4)',
+      detail: 'Simulating peel forces and print confidence...', pct: 62, btnText: 'Cancel',
+    });
+    const peelRes = await peelUI.run({ signal });
+    if (!alive()) return null;
+    const mcRes = await mcUI.run({ trialCount: 120, signal });
+    if (!alive()) return null;
+
+    const targetConf = Number(mcUI.elements?.optTarget?.value) || 0.90;
+    const gateVerdict = generated.result?.gate?.verdict || 'PASS';
+    const printableOk = generated.result?.printability ? generated.result.printability.printable : true;
+    const initProb = mcRes ? Number(mcRes.successProbability || 0) : 0;
+    const initPassed = initProb >= targetConf && peelRes && peelRes.verdict === 'PASS' && gateVerdict !== 'STOP' && printableOk;
+
+    let finalPeel = peelRes;
+    let finalMc = mcRes;
+    let optRes = null;
+
+    // 4. Iterate orientation & supports until target confidence + printable gate pass
+    if (!initPassed) {
+      setAutoRunBanner({
+        visible: true, title: 'Auto workflow (4/4)',
+        detail: 'Iterating orientation and supports toward ' + Math.round(targetConf * 100) + '% confidence...', pct: 76, btnText: 'Cancel',
+      });
+      optRes = await mcUI.optimize({
+        signal,
+        targetConfidence: targetConf,
+        maxIterations: Number(mcUI.elements?.optPasses?.value) || 5,
+        allowOrientationChange: true,
+        onProgress: (info) => {
+          if (!alive()) return;
+          const p = 74 + Math.round(((info?.pct || 0) / 100) * 24);
+          setAutoRunBanner({
+            visible: true, title: 'Auto workflow (4/4)',
+            detail: info?.detail || 'Optimizing to target confidence...', pct: p, btnText: 'Cancel',
+          });
+        },
+      });
+      if (!alive()) return null;
+      finalMc = optRes?.monteCarlo || mcUI.result || finalMc;
+      finalPeel = peelUI.result || finalPeel;
+    }
+
+    if (!alive()) return null;
+    // Wait for the final slice so the outline and island count match the final pose.
+    if (sliceTimer || sliceRunning || sliceStale) {
+      setAutoRunBanner({
+        visible: true, title: 'Auto workflow',
+        detail: 'Updating slice...', pct: 98, btnText: 'Cancel',
+      });
+    }
+    await waitForSliceIdle();
+    if (!alive()) return null;
+    setTab('peel');
+    const finalPct = Math.round(finalMc?.successPct ?? ((finalMc?.successProbability || 0) * 100));
+    const finalVerdict = finalPeel?.verdict || 'PASS';
+    const finalGate = generated.result?.gate?.verdict || 'PASS';
+    // Settled island count from the finished slice; any island above the plate blocks Ready to print.
+    const islandsAbove = state.slice && state.slice.summary ? Number(state.slice.summary.islandsAbovePlate) || 0 : 0;
+    const ready = finalPct >= Math.round(targetConf * 100) && finalVerdict === 'PASS' && finalGate !== 'STOP' && islandsAbove === 0;
+
+    autoRunLastSummary = {
+      completed: true,
+      ready,
+      confidencePct: finalPct,
+      peelVerdict: finalVerdict,
+      gateVerdict: finalGate,
+      optimized: Boolean(optRes),
+      islandsAbovePlate: islandsAbove,
+    };
+
+    setAutoRunBanner({
+      visible: true,
+      tone: ready ? 'done' : 'warn',
+      title: ready ? 'Ready to print' : 'Auto workflow complete',
+      detail: 'Confidence ' + finalPct + '% | Peel ' + finalVerdict + ' | Support gate ' + finalGate + (islandsAbove > 0 ? ' | ' + islandsAbove + (islandsAbove === 1 ? ' island' : ' islands') : ''),
+      pct: 100,
+      btnText: 'Dismiss',
+    });
+    return autoRunLastSummary;
+  } catch (e) {
+    if (runId === autoRunId) {
+      setAutoRunBanner({
+        visible: true, tone: 'err', title: 'Auto workflow stopped',
+        detail: String(e && e.message || e), pct: 100, btnText: 'Dismiss',
+      });
+    }
+    return null;
+  } finally {
+    if (runId === autoRunId) autoRunActive = false;
+  }
+}
 
 // Test and Phase 2 interface
 window.SupportStudio = {
@@ -1453,7 +1776,108 @@ window.SupportStudio = {
   get peelUI() { return peelUI; },
   get supportUI() { return supportUI; },
   generated, runPeelOnGenerated, exportMeshes,
+  autoRun: {
+    get active() { return autoRunActive; },
+    get enabled() { return isAutoRunEnabled(); },
+    setEnabled(v) { const c = $('autoRunDropChk'); if (c) { c.checked = Boolean(v); c.dispatchEvent(new Event('change')); } },
+    get lastSummary() { return autoRunLastSummary; },
+    cancel: () => cancelAutoRun(true),
+    run: (p) => runAutoWorkflow(p),
+  },
   calibrationStore, autoPoseUI, applyAutoPose, autoPoseInput, baseFramePositions,
   plateUI, mcUI, overlayMode: () => overlay.mode,
   tagTarget, syncTagTarget, applyOverlay, pickPartFromEvent, resetView: defaultCamera,
 };
+
+// ---------------------------------------------------------------- resizable desktop sections
+// Sidebar width (--sidebar-w) and 3D view height (--viewport-h) drag with the splitter bars and persist locally.
+const splitLayout = document.querySelector('.layout');
+const splitStage = document.querySelector('.stage');
+const SIDEBAR_MIN = 280, SIDEBAR_MAX = 560, SIDEBAR_DEFAULT = 360;
+const VIEWPORT_MIN = 220;
+const splitStore = {
+  get(k) { try { const v = localStorage.getItem(k); return v == null ? null : Number(v); } catch (e) { return null; } },
+  set(k, v) { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, String(Math.round(v))); } catch (e) { /* private mode */ } },
+};
+function clampSidebar(w) {
+  const max = Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, window.innerWidth - 360));
+  return Math.round(Math.min(max, Math.max(SIDEBAR_MIN, w)));
+}
+function viewportMax() {
+  const r = splitStage.getBoundingClientRect();
+  return Math.max(VIEWPORT_MIN, r.height - 140);
+}
+function clampViewport(h) { return Math.round(Math.min(viewportMax(), Math.max(VIEWPORT_MIN, h))); }
+function setSidebarWidth(w, save = true) {
+  const v = clampSidebar(w);
+  splitLayout.style.setProperty('--sidebar-w', v + 'px');
+  if (save) splitStore.set('ss.sidebarW', v);
+  resize();
+  return v;
+}
+function setViewportHeight(h, save = true) {
+  if (h == null) {
+    splitStage.classList.remove('split');
+    splitStage.style.removeProperty('--viewport-h');
+    if (save) splitStore.set('ss.viewportH', null);
+  } else {
+    const v = clampViewport(h);
+    splitStage.classList.add('split');
+    splitStage.style.setProperty('--viewport-h', v + 'px');
+    if (save) splitStore.set('ss.viewportH', v);
+  }
+  resize();
+}
+const dragState = { start: 0, pos: 0 };
+function initSplitters() {
+  const savedW = splitStore.get('ss.sidebarW');
+  if (Number.isFinite(savedW) && savedW > 0) setSidebarWidth(savedW, false);
+  const savedH = splitStore.get('ss.viewportH');
+  if (Number.isFinite(savedH) && savedH > 0) setViewportHeight(savedH, false);
+
+  const side = $('splitSidebar'), view = $('splitViewport');
+  function drag(el, axis, onMove, onEnd) {
+    if (!el) return;
+    el.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || window.innerWidth <= 900) return;
+      e.preventDefault();
+      dragState.start = axis === 'col' ? document.querySelector('.side').getBoundingClientRect().width : viewport.getBoundingClientRect().height;
+      dragState.pos = axis === 'col' ? e.clientX : e.clientY;
+      el.setPointerCapture(e.pointerId);
+      el.classList.add('dragging');
+      document.body.classList.add(axis === 'col' ? 'resizing-col' : 'resizing-row');
+      const move = (ev) => onMove(ev);
+      const up = () => {
+        el.classList.remove('dragging');
+        document.body.classList.remove('resizing-col', 'resizing-row');
+        el.removeEventListener('pointermove', move);
+        el.removeEventListener('pointerup', up);
+        el.removeEventListener('pointercancel', up);
+        onEnd();
+        resize();
+      };
+      el.addEventListener('pointermove', move);
+      el.addEventListener('pointerup', up);
+      el.addEventListener('pointercancel', up);
+    });
+  }
+  drag(side, 'col', (ev) => {
+    setSidebarWidth(dragState.start + (ev.clientX - dragState.pos), false);
+  }, () => setSidebarWidth(document.querySelector('.side').getBoundingClientRect().width, true));
+  drag(view, 'row', (ev) => {
+    setViewportHeight(dragState.start + (ev.clientY - dragState.pos), false);
+  }, () => setViewportHeight(viewport.getBoundingClientRect().height, true));
+
+  if (side) side.addEventListener('dblclick', () => setSidebarWidth(360, true));
+  if (view) view.addEventListener('dblclick', () => setViewportHeight(null, true));
+  window.addEventListener('resize', () => {
+    if (window.innerWidth <= 900) return;
+    const curW = parseFloat(splitLayout.style.getPropertyValue('--sidebar-w'));
+    if (Number.isFinite(curW)) setSidebarWidth(curW, false);
+    if (splitStage.classList.contains('split')) {
+      const curH = parseFloat(splitStage.style.getPropertyValue('--viewport-h'));
+      if (Number.isFinite(curH)) setViewportHeight(curH, false);
+    }
+  });
+}
+initSplitters();
