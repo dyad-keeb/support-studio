@@ -7,7 +7,6 @@ import { createPhase4Runner } from "./autopose_ui.js";
 
 const FEATURES = [
   ["enableRedundantTrees", "Redundant trees"],
-  ["enableDashedBlades", "Dashed blades"],
   ["enableDimples", "Subflush dimples"],
   ["enableCrossBracing", "Truss cross-bracing"],
   ["enableSplitRafts", "Split rafts with pry tabs"],
@@ -124,6 +123,28 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
         "</div>" +
         '<label class="chk"><input type="checkbox" data-el="n1" checked> Hard N-1 redundancy</label>' +
       "</div>" +
+      '<div class="grid2 supsizes supblade">' +
+        '<label>Notched blades<select data-el="bladeMode">' +
+          '<option value="auto" selected>Auto</option>' +
+          '<option value="on">On</option>' +
+          '<option value="off">Off</option>' +
+        '</select></label>' +
+        '<label>Part type<select data-el="partType">' +
+          '<option value="rigid" selected>Rigid</option>' +
+          '<option value="flexible">Flexible</option>' +
+        '</select></label>' +
+      '</div>' +
+      '<p class="hint supflexhint" data-el="flexHint" hidden>Flexible parts stay tree-only to prevent warping on release.</p>' +
+      '<details class="supadv">' +
+        '<summary>Blade and dimple settings</summary>' +
+        '<div class="grid2 supsizes supadvbody">' +
+          '<label>Tooth pitch (mm)<input type="number" data-adv="bladeToothPitchMm" value="2.40" min="1.2" max="8.0" step="0.1"></label>' +
+          '<label>Tooth width (mm)<input type="number" data-adv="bladeToothWidthMm" value="1.20" min="0.4" max="4.0" step="0.1"></label>' +
+          '<label>Notch depth (mm)<input type="number" data-adv="bladeNotchDepthMm" value="1.20" min="0.4" max="3.0" step="0.1"></label>' +
+          '<label>Blade web (mm)<input type="number" data-adv="bladeThicknessMm" value="0.55" min="0.35" max="1.2" step="0.05"></label>' +
+          '<label>Dimple depth (mm)<input type="number" data-adv="dimpleDepthMm" value="0.30" min="0.15" max="0.60" step="0.05"></label>' +
+        '</div>' +
+      '</details>' +
       '<button type="button" class="btn primary wide" data-act="generate" disabled>Generate supports</button>' +
       '<p class="status" data-el="status"></p>' +
       '<div class="row2 supafter" data-el="after" hidden>' +
@@ -146,6 +167,7 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
       '<h2>Summary</h2>' +
       '<dl class="kv supstats" data-el="stats"></dl>' +
       '<label class="chk supdimchk" data-el="dimRow" hidden><input type="checkbox" data-el="dimChk"> Show dimple markers</label>' +
+      '<p class="hint supdimnote" data-el="dimNote" hidden>Exported part STL includes recessed dimples on tagged mating faces.</p>' +
     "</section>";
   containerEl.appendChild(root);
 
@@ -171,6 +193,25 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
   }
   root.querySelector(".supmode").addEventListener("click", (e) => { const b = e.target.closest("button[data-mode]"); if (b) setMode(b.dataset.mode); });
   el.rem.oninput = () => { el.remVal.textContent = Number(el.rem.value).toFixed(2); };
+  function syncFlexHint() {
+    if (el.flexHint) el.flexHint.hidden = el.partType.value !== "flexible";
+  }
+  el.partType.onchange = syncFlexHint;
+  syncFlexHint();
+
+  function readSharedBladeDimpleOptions() {
+    const bladeMode = el.bladeMode ? el.bladeMode.value : "auto";
+    const o = {
+      bladeMode,
+      enableDashedBlades: bladeMode !== "off",
+      partType: el.partType ? el.partType.value : "rigid",
+    };
+    for (const inp of root.querySelectorAll("[data-adv]")) {
+      const v = parseFloat(inp.value);
+      if (Number.isFinite(v) && v > 0) o[inp.dataset.adv] = v;
+    }
+    return o;
+  }
 
   function readTopoOptions() {
     const tm = parseFloat(el.targetMargin.value);
@@ -178,6 +219,7 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
       removabilityWeight: Math.max(0, Math.min(1.5, parseFloat(el.rem.value) || 0)),
       targetMargin: Number.isFinite(tm) && tm > 0 ? tm : 2.0,
       redundancyRequired: el.n1.checked,
+      ...readSharedBladeDimpleOptions(),
     };
   }
 
@@ -203,7 +245,8 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
   function readOptions() {
     const o = {};
     for (const c of root.querySelectorAll("[data-feat]")) o[c.dataset.feat] = c.checked;
-    o.enableWindowTies = o.enableCrossBracing;
+    o.enableWindowTies = false;
+    Object.assign(o, readSharedBladeDimpleOptions());
     for (const inp of root.querySelectorAll("[data-size]")) {
       const v = parseFloat(inp.value);
       if (Number.isFinite(v) && v > 0) o[inp.dataset.size] = v;
@@ -257,15 +300,16 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
       ["Roots", fmtInt(s.rootCount)],
       ["Trunks", fmtInt(s.trunkCount)],
       ["Tips", fmtInt(s.tipCount) + " (" + fmtInt(s.redundantTipCount) + " redundant)"],
-      ["Blades", fmtInt(s.bladeCount)],
+      ["Notched blades", s.bladeCount > 0 ? fmtInt(s.bladeCount) + " (" + fmtInt(s.bladeToothCount || 0) + " teeth)" : "0"],
       ["Braces", fmtInt(s.braceCount)],
       ["Rafts", fmtInt(s.raftCount)],
-      ["Dimples", fmtInt(s.dimpleCount)],
+      ["Subflush dimples", fmtInt(s.dimpleCount) + (s.dimpleSkippedCount ? " (" + fmtInt(s.dimpleSkippedCount) + " skipped)" : "")],
       ["Triangles", fmtInt(s.triCount)],
       ["Runtime", Math.round(res.runtimeMs) + " ms"],
     ];
     el.stats.innerHTML = rows.map(([k, v]) => "<div><dt>" + esc(k) + "</dt><dd>" + esc(v) + "</dd></div>").join("");
     el.dimRow.hidden = !(s.dimpleCount > 0);
+    if (el.dimNote) el.dimNote.hidden = !(s.dimpleCount > 0);
     void wallMs;
   }
 
@@ -362,7 +406,7 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
     readOptions,
     get result() { return result; },
     get busy() { return busy; },
-    elements: { genBtn, status: el.status, badge: el.badge, dimChk: el.dimChk },
+    elements: { genBtn, status: el.status, badge: el.badge, dimChk: el.dimChk, bladeMode: el.bladeMode, partType: el.partType },
     clear() {
       result = null; generatedFor = null;
       el.after.hidden = true; el.gateSec.hidden = true; el.statsSec.hidden = true; el.optSec.hidden = true;

@@ -9,6 +9,7 @@ import { buildSelectionMesh, rleEncodeTags, rleDecodeTags } from './selection_en
 import { createSelectionUI, applyTagColorsToGeometry } from './selection_ui.js';
 import { createPeelUI, MARGIN_COLORS } from './peel_ui.js';
 import { createSupportUI } from './support_ui.js';
+import { carveSubflushDimples } from './engine/subflush_dimple.js';
 import { calibrationStore } from './calibration_store.js';
 import { createAutoPoseUI } from './autopose_ui.js';
 import { createPlateLayoutUI } from './plate_ui.js';
@@ -764,10 +765,17 @@ function niceStep(v) {
 }
 
 // ---------------------------------------------------------------- export
+function effectivePartWorldPositions(o) {
+  if (o.role === 'part' && generated.dimpledWorld && generated.part === o && generated.poseKey === poseKeyOf(o)) {
+    return generated.dimpledWorld;
+  }
+  return worldPositions(o);
+}
+
 function exportSTL() {
   const objs = state.objects.filter((o) => !(o.role === 'support' && !$('showSupports').checked));
   if (!objs.length) return null;
-  const parts = objs.map(worldPositions);
+  const parts = objs.map(effectivePartWorldPositions);
   const n = parts.reduce((a, p) => a + p.length, 0);
   const all = new Float32Array(n);
   let off = 0;
@@ -898,7 +906,7 @@ function analysisPositions(positions) { return analysisCopy(positions).positions
 
 // ---------------------------------------------------------------- Phase 3: support generation
 let supportUI = null;
-const generated = { part: null, result: null, poseKey: null, support: null };
+const generated = { part: null, result: null, poseKey: null, support: null, dimpledWorld: null, dimpleCarveInfo: null };
 const dimpleGroup = new THREE.Group();
 scene.add(dimpleGroup);
 const dimpleMat = new THREE.MeshStandardMaterial({ color: 0x5b7fa6, roughness: 0.5 });
@@ -956,6 +964,24 @@ function installGeneratedSupports(res, inp) {
   generated.result = res;
   generated.poseKey = inp.poseKey;
   generated.support = sup;
+  generated.dimpledWorld = null;
+  generated.dimpleCarveInfo = null;
+  if (res.dimples && res.dimples.length > 0) {
+    const wp = worldPositions(inp.part);
+    const fullTags = currentTags(inp.part);
+    const carved = carveSubflushDimples(wp, res.dimples, fullTags && fullTags.length === inp.part.triangles ? fullTags : null);
+    if (carved.carvedCount > 0) {
+      generated.dimpledWorld = carved.positions;
+    }
+    generated.dimpleCarveInfo = {
+      plannedCount: res.dimples.length,
+      carvedCount: carved.carvedCount,
+      skippedCount: carved.skippedCount,
+      originalTriCount: carved.originalTriCount,
+      outputTriCount: carved.outputTriCount,
+      runtimeMs: carved.runtimeMs,
+    };
+  }
   state.generatedPeelContacts = res.peelContacts;
   select(keepSelected);
   refreshList();
@@ -969,7 +995,7 @@ function installGeneratedSupports(res, inp) {
 
 function exportMeshes() {
   const sups = state.objects.filter((o) => o.role === 'support');
-  const parts = state.objects.filter((o) => o.role !== 'support').map(worldPositions);
+  const parts = state.objects.filter((o) => o.role !== 'support').map(effectivePartWorldPositions);
   let supports = null;
   if (sups.length) {
     const arrs = sups.map(worldPositions);
@@ -1046,7 +1072,7 @@ function applyAutoPose(rec) {
   const oldSups = state.objects.filter((q) => q.role === 'support');
   for (const q of oldSups) { modelGroup.remove(q.mesh); q.mesh.geometry.dispose(); }
   if (oldSups.length) state.objects = state.objects.filter((q) => q.role !== 'support');
-  generated.part = null; generated.result = null; generated.poseKey = null; generated.support = null;
+  generated.part = null; generated.result = null; generated.poseKey = null; generated.support = null; generated.dimpledWorld = null; generated.dimpleCarveInfo = null;
   state.generatedPeelContacts = null;
   clearDimpleMarkers();
   select(o.id);
@@ -1492,6 +1518,8 @@ const mcUI = createMonteCarloUI({
       vat: { L_long_mm: d.winLong, L_short_mm: d.winShort, lcd_long_mm: d.lcdLong, lcd_short_mm: d.lcdShort },
       plateBounds: { minX: 0, maxX: d.lcdLong, minY: 0, maxY: d.lcdShort },
       overhangAngleDeg: state.overhangAngleDeg,
+      // Carry the Supports panel choices (Notched blades, Part type, Subflush dimples, sizes) into the optimizer / auto-run.
+      ...(supportUI && typeof supportUI.readOptions === 'function' ? supportUI.readOptions() : {}),
     };
   },
   onOptimized: async (res, meta) => {
@@ -1767,6 +1795,10 @@ window.SupportStudio = {
   centerSelected: () => { const o = selected(); if (o) { centerOnPlate(o); syncTransformInputs(); scheduleSlice(); } },
   setLayer(i) { state.sliceLayer = Math.max(0, Math.min(i, (state.slice?.nLayers || 1) - 1)); $('layerSlider').value = state.sliceLayer; updateSliceUI(); },
   worldBounds: () => state.objects.map((o) => ({ name: o.name, role: o.role, ...worldBounds(o) })),
+  getDimpleExportInfo: () => ({ active: Boolean(generated.dimpledWorld), info: generated.dimpleCarveInfo, dimples: generated.result?.dimples || [] }),
+  clearDimpledPart: () => { generated.dimpledWorld = null; generated.dimpleCarveInfo = null; return true; },
+  effectivePartWorldPositions: (id) => { const o = id ? state.objects.find((q) => q.id === id) : tagTarget(); return o ? effectivePartWorldPositions(o) : null; },
+  originalPartWorldPositions: (id) => { const o = id ? state.objects.find((q) => q.id === id) : tagTarget(); return o ? worldPositions(o) : null; },
   parseSTL, writeBinarySTL,
   ready: true,
   saveNow, restoreSession, clearSession,

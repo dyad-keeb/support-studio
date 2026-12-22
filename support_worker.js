@@ -31,7 +31,7 @@ export function runSupportJob(req) {
   const tags = req.tags || null;
 
   if (op === "dimples") {
-    const d = applyRecessedDimples(positions, req.dimples || []);
+    const d = applyRecessedDimples(positions, req.dimples || [], tags);
     return {
       op,
       previewPositions: d.previewPositions,
@@ -66,7 +66,12 @@ export function runSupportJob(req) {
     stats: plainStats(sup.stats),
     gate,
     peelContacts: sup.peelContacts,
+    printability: sup.printability,
+    bladeAudit: sup.bladeAudit || null,
+    dimpleAudit: sup.dimpleAudit || null,
+    blades: sup.blades || [],
     dimples: sup.dimples,
+    skippedDimples: sup.skippedDimples || [],
     tips: sup.tips.map((t) => ({ x: t.x, y: t.y, z: t.z, tag: t.tag, trunkCount: t.trunkIds.length })),
     roots: sup.roots.map((r) => ({ x: r.x ?? r.rootX, y: r.y ?? r.rootY })),
     options: {

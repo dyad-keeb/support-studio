@@ -365,7 +365,10 @@ export function runClearanceGate(partMesh, supportResult, userOptions = {}) {
   if (
     printability.horizontalBraceCount > 0 ||
     printability.shallowBranchCount > 0 ||
-    printability.orphanStrutCount > 0
+    printability.orphanStrutCount > 0 ||
+    printability.invalidBladeCount > 0 ||
+    printability.unbracedVerticalFenceCount > 0 ||
+    printability.dimpleViolationCount > 0
   ) {
     printabilityStatus = "STOP";
   } else if (printability.maxBranchFanout > (userOptions.maxBranchFanout ?? 4)) {
@@ -449,6 +452,11 @@ export function runClearanceGate(partMesh, supportResult, userOptions = {}) {
       minTrunkAngleDeg: printability.minTrunkAngleDeg,
       orphanStrutCount: printability.orphanStrutCount,
       maxBranchFanout: printability.maxBranchFanout,
+      invalidBladeCount: printability.invalidBladeCount || 0,
+      unbracedVerticalFenceCount: printability.unbracedVerticalFenceCount || 0,
+      dimpleViolationCount: printability.dimpleViolationCount || 0,
+      bladeCount: (supportResult.blades || []).length,
+      dimpleCount: (supportResult.dimples || []).length,
       printable: printability.printable,
     },
     runtimeMs,

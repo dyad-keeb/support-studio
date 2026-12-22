@@ -141,9 +141,11 @@ export function createMonteCarloUI({ containerEl, getInput, getOptimizeInput, on
           '</select></label>' +
           '<label>Max passes<select data-el="optPasses">' +
             '<option value="3">3</option>' +
-            '<option value="4">4</option>' +
             '<option value="5" selected>5</option>' +
-            '<option value="6">6</option>' +
+            '<option value="8">8</option>' +
+            '<option value="12">12</option>' +
+            '<option value="16">16</option>' +
+            '<option value="20">20</option>' +
           '</select></label>' +
         '</div>' +
         '<label class="chk"><input type="checkbox" data-el="optOrient" checked> Explore orientations</label>' +

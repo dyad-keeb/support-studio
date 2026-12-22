@@ -821,7 +821,10 @@ export function aggregateMonteCarloTrials(trials, meta = {}) {
       Number(pAudit.horizontalBraceCount || 0) > 0 ||
       Number(pAudit.shallowBranchCount || 0) > 0 ||
       Number(pAudit.orphanStrutCount || 0) > 0 ||
-      Number(pAudit.maxBranchFanout || 0) > 4
+      Number(pAudit.maxBranchFanout || 0) > 4 ||
+      Number(pAudit.invalidBladeCount || 0) > 0 ||
+      Number(pAudit.unbracedVerticalFenceCount || 0) > 0 ||
+      Number(pAudit.dimpleViolationCount || 0) > 0
     )
   );
   if (printabilityBlocked) {

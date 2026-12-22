@@ -1,4 +1,4 @@
-// support_mechanics.js — Stage 2: Linear Frame/Truss Structural Response
+// support_mechanics.js - Stage 2: Linear Frame/Truss Structural Response
 // Evaluates growing part + support paths under Stage 1 peel reaction loads & moments.
 // Zero-dependency ES module using typed arrays (Web Worker + Node + WASM-ready).
 
@@ -49,14 +49,21 @@ export function computeContactStiffness(contact, resin) {
   const wallMm = Number(contact.wallThicknessMm ?? 2.0);
 
   if (kind === "blade") {
-    const areaTip = dTip * bladeLen;
-    const areaNeck = dNeck * bladeLen;
+    // Notched blades carry peel load strictly through their discrete tooth necks (dutyCycle < 1).
+    const duty = contact.isNotched
+      ? Math.max(0.05, Math.min(1.0, Number(contact.dutyCycle ?? 0.5)))
+      : Math.max(0.05, Math.min(1.0, Number(contact.dutyCycle ?? 1.0)));
+    const effLen = contact.toothCount > 0 && contact.toothWidthMm > 0
+      ? Math.min(bladeLen, Number(contact.toothCount) * Number(contact.toothWidthMm))
+      : (bladeLen * duty);
+    const areaTip = dTip * effLen;
+    const areaNeck = dNeck * effLen;
     // Blade is a continuous plate strip; very stiff axially, modest lateral stiffness
     const kAxial = (E * areaNeck) / H;
     const lUnbraced = braceSpacing > 0 ? Math.min(H, braceSpacing) : H;
-    const iBlade = (bladeLen * Math.pow(dNeck, 3)) / 12.0;
+    const iBlade = (effLen * Math.pow(dNeck, 3)) / 12.0;
     const kLat = (3.0 * E * iBlade) / Math.pow(lUnbraced, 3);
-    const sNeck = (bladeLen * dNeck * dNeck) / 6.0;
+    const sNeck = (effLen * dNeck * dNeck) / 6.0;
     return {
       kind,
       areaTip,
@@ -276,7 +283,7 @@ export function evaluateLayerMechanics(layer, membrane, grid, contacts, contactS
   // Each contact receives a blend of:
   //   (1) global 3-DOF stiffness-weighted equilibrium force, AND
   //   (2) local peel-front tributary force (contacts directly under the advancing front take peak local pull
-  //       before trailing supports engage — critical for catching weak leading-edge tips like autosupport!).
+  //       before trailing supports engage - critical for catching weak leading-edge tips like autosupport!).
   const localFrontForce = new Float64Array(nActive);
   let sumLocalFront = 0.0;
   if (grid && grid.nodalPeakForce) {

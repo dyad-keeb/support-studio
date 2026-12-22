@@ -37,6 +37,21 @@ import {
   mergeCalibration,
   toPeelSimParams,
 } from "./calibration_profile.js";
+import {
+  DEFAULT_BLADE_OPTIONS,
+  detectBladeRuns,
+  planNotchedBladeRun,
+  emitNotchedBladeMesh,
+  connectBladesWithTreeFeeds,
+  bladePeelContacts,
+  auditNotchedBlades,
+} from "./notched_blade.js";
+import {
+  DEFAULT_DIMPLE_OPTIONS,
+  planSubflushDimples,
+  reconcileDimpleCarving,
+  auditSubflushDimples,
+} from "./subflush_dimple.js";
 
 const DEG = Math.PI / 180;
 const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
@@ -76,16 +91,13 @@ export const DEFAULT_TOPO_OPTIONS = Object.freeze({
   candidatePathsPerTip: 4,
   junctionMergeMm: 2.2,
   slendernessBraceLimit: 8.5,
-  // Special features
-  enableDashedBlades: true,
-  bladeMaxHeightMm: 14.0,
-  bladeEdgeBandMm: 3.5,
-  bladeThicknessMm: 0.55,
+  // Notched blades for stiff geometric edges/rims
+  ...DEFAULT_BLADE_OPTIONS,
   bladeSegmentMm: 2.4,
   bladeGapMm: 1.6,
-  enableDimples: true,
-  dimpleRadiusMm: 0.42,
-  dimpleDepthMm: 0.40,
+  // Subflush recessed dimples on tagged Mating / Dimple faces
+  ...DEFAULT_DIMPLE_OPTIONS,
+  dimpleRadiusMm: 0.35,
   enableSplitRafts: true,
   raftThicknessMm: 0.8,
   raftMarginMm: 3.0,
@@ -509,6 +521,43 @@ export function optimizeSupports(partMesh, userOptions = {}) {
     return Math.max(0.22, Math.min(0.65, Number((base + bleedAdj).toFixed(3))));
   }
 
+  // Seed explicit slice-verified island-start tips first (respecting No-Touch) so tiny isolated islands are never skipped
+  const seedIslands = Array.isArray(opts.seedIslands) ? opts.seedIslands : [];
+  for (let i = 0; i < seedIslands.length; i++) {
+    const isl = seedIslands[i];
+    if (!isl || !Number.isFinite(isl.x) || !Number.isFinite(isl.y) || !Number.isFinite(isl.z) || isl.z < 1.2) continue;
+    if (faceTags && pointMinDistToGrid(grid, isl.x, isl.y, isl.z, 0.45, CLASS_NO_TOUCH) < 0.35) continue;
+    const dup = tips.some((tp) => Math.hypot(tp.x - isl.x, tp.y - isl.y, tp.z - isl.z) < 0.65);
+    if (dup) continue;
+    const dTip = Math.max(0.30, tipDiameterForTag(CLASS_CRITICAL_EDGE));
+    const contactZ = Math.max(0.5, isl.z + 0.08);
+    const neckLen = Math.min(2.6, Math.max(1.1, isl.z * 0.32));
+    const neckZ = Math.max(opts.raftThicknessMm + 0.6, isl.z - neckLen);
+    const sp = 1.2;
+    const tipId = tips.length;
+    const tipObj = {
+      id: tipId,
+      x: isl.x, y: isl.y, z: isl.z,
+      nx: 0, ny: 0, nz: -1,
+      contactX: isl.x, contactY: isl.y, contactZ,
+      neckX: isl.x, neckY: isl.y, neckZ,
+      tag: CLASS_CRITICAL_EDGE,
+      tipDiameterMm: dTip,
+      spacing: sp,
+      dimple: false,
+      isIslandStart: true,
+      demandN: 0,
+      trunkIds: [],
+    };
+    tipObj.demandN = estimateTipPeelLoadN(tipObj, simParams, sp, partBounds);
+    tips.push(tipObj);
+    const gx = Math.floor(isl.x / cStep), gy = Math.floor(isl.y / cStep), gz = Math.floor(isl.z / cStep);
+    const ck = gx + "," + gy + "," + gz;
+    let bucket = cellMap.get(ck);
+    if (!bucket) { bucket = []; cellMap.set(ck, bucket); }
+    bucket.push(tipId);
+  }
+
   for (let i = 0; i < rawCands.length && tips.length < opts.maxTips; i++) {
     const c = rawCands[i];
     const sp = c.z <= partBounds.minZ + 12.0 ? Math.min(spacingForTag(c.tag), 3.8) : spacingForTag(c.tag);
@@ -536,8 +585,8 @@ export function optimizeSupports(partMesh, userOptions = {}) {
     }
 
     const dTip = tipDiameterForTag(c.tag);
-    const isDimple = opts.enableDimples && c.tag === CLASS_DIMPLE_ALLOWED;
-    const pen = isDimple ? opts.dimpleDepthMm : 0.08;
+    const isDimple = false;
+    const pen = 0.08;
     const contactX = c.x - c.nx * pen;
     const contactY = c.y - c.ny * pen;
     const contactZ = Math.max(0.5, c.z - c.nz * pen);
@@ -569,16 +618,13 @@ export function optimizeSupports(partMesh, userOptions = {}) {
     if (!bucket) { bucket = []; cellMap.set(ck, bucket); }
     bucket.push(tipId);
 
-    if (isDimple) {
-      dimples.push({
-        tipId,
-        x: c.x, y: c.y, z: c.z,
-        nx: c.nx, ny: c.ny, nz: c.nz,
-        radiusMm: opts.dimpleRadiusMm,
-        depthMm: opts.dimpleDepthMm,
-      });
-    }
   }
+
+  // Plan subflush dimples STRICTLY on CLASS_DIMPLE_ALLOWED faces
+  const dimplePlan = planSubflushDimples(grid, tips, opts);
+  const dimpleReconciled = reconcileDimpleCarving(positions, faceTags, tips, dimplePlan.dimples, dimplePlan.skipped);
+  for (let i = 0; i < dimpleReconciled.dimples.length; i++) dimples.push(dimpleReconciled.dimples[i]);
+  const skippedDimples = dimpleReconciled.skipped;
 
   if (opts.onProgress) opts.onProgress({ stage: "lattice", pct: 28, detail: "Building 3D ground-structure lattice" });
 
@@ -1236,39 +1282,28 @@ export function optimizeSupports(partMesh, userOptions = {}) {
     segmentClearanceCheck,
   });
 
-  // Optional dashed blades along lowest non-No-Touch edges
+  // Watertight notched blades along lowest rims, fed by redundant >= 45 deg tree trunks (no vertical fence)
   const blades = [];
-  if (opts.enableDashedBlades && bladeBuckets.size >= 2) {
-    const pts = Array.from(bladeBuckets.values());
-    const used = new Uint8Array(pts.length);
-    for (let i = 0; i < pts.length && blades.length < 24; i++) {
-      if (used[i]) continue;
-      const p0 = pts[i];
-      let bestJ = -1, bestD = opts.bladeSegmentMm * 1.45;
-      for (let j = i + 1; j < pts.length; j++) {
-        if (used[j]) continue;
-        const d = Math.hypot(pts[j].x - p0.x, pts[j].y - p0.y);
-        if (d >= opts.bladeSegmentMm * 0.7 && d < bestD) { bestD = d; bestJ = j; }
-      }
-      if (bestJ < 0) continue;
-      const p1 = pts[bestJ];
-      if (faceTags) {
-        const chk = segmentClearanceCheck(grid, p0.x, p0.y, p0.z, p1.x, p1.y, p1.z, -999, 0.45, 0, 0, 0);
-        if (chk.noTouchDist < 0.45) continue;
-      }
-      used[i] = 1; used[bestJ] = 1;
-      const len = Math.hypot(p1.x - p0.x, p1.y - p0.y);
-      const lineForce = Math.min(0.95, 0.35 * simParams.resin.adhesionStressMpa / 0.20 * (opts.bladeThicknessMm + 1.2));
-      blades.push({
-        id: blades.length,
-        x0: p0.x, y0: p0.y, z0: p0.z,
-        x1: p1.x, y1: p1.y, z1: p1.z,
-        lengthMm: Number(len.toFixed(2)),
-        thicknessMm: opts.bladeThicknessMm,
-        lineForceNPerMm: Number(lineForce.toFixed(3)),
-      });
-    }
+  const bladeRuns = detectBladeRuns(grid, opts, pointMinDistToGrid);
+  for (let ri = 0; ri < bladeRuns.length; ri++) {
+    const bl = planNotchedBladeRun(bladeRuns[ri], opts, blades.length, raftZTop);
+    if (bl) blades.push(bl);
   }
+  const bladeRootZ0 = opts.enableSplitRafts ? Math.max(0.55, opts.raftThicknessMm * 0.65) : 0.0;
+  connectBladesWithTreeFeeds({
+    blades,
+    trunks,
+    roots,
+    branches,
+    grid,
+    opts,
+    raftZTop,
+    rootZ0: bladeRootZ0,
+    minAttachZ: raftZTop + 1.0,
+    clampToPlate,
+    segmentClearanceCheck,
+    clusterIdBase: clusters.length + 100,
+  });
 
   // Split / island chamfered rafts around active roots + blades
   const rafts = [];
@@ -1276,8 +1311,12 @@ export function optimizeSupports(partMesh, userOptions = {}) {
     const anchors = [];
     for (let i = 0; i < roots.length; i++) anchors.push({ x: roots[i].x, y: roots[i].y });
     for (let i = 0; i < blades.length; i++) {
-      anchors.push({ x: blades[i].x0, y: blades[i].y0 });
-      anchors.push({ x: blades[i].x1, y: blades[i].y1 });
+      const bl = blades[i];
+      if (bl.feedMode === "raft") {
+        for (let s = 0; s < bl.spineSamples.length; s++) {
+          anchors.push({ x: bl.spineSamples[s].x, y: bl.spineSamples[s].y });
+        }
+      }
     }
     const islands = clusterRaftAnchors(anchors, opts.raftClusterRadiusMm, opts.raftMarginMm);
 
@@ -1332,7 +1371,9 @@ export function optimizeSupports(partMesh, userOptions = {}) {
       const r1 = s === tr.segments.length - 1 ? rTop : tr.diameterMm * 0.5;
       mb.addFrustum(sg.x0, sg.y0, sg.z0, sg.x1, sg.y1, sg.z1, r0, r1, sides);
       if (s > 0) mb.addJointSphere(sg.x0, sg.y0, sg.z0, r0 * 1.04);
-      finalVolumeMm3 += frustumVolume(sg.lengthMm, r0 * 2, r1 * 2);
+      const sgLen = Number.isFinite(sg.lengthMm) ? sg.lengthMm : Math.hypot(sg.x1 - sg.x0, sg.y1 - sg.y0, sg.z1 - sg.z0);
+      const v = frustumVolume(sgLen, r0 * 2, r1 * 2);
+      if (Number.isFinite(v)) finalVolumeMm3 += v;
       finalStruts++;
     }
     mb.addJointSphere(tr.hubX, tr.hubY, tr.hubZ, rTop * 1.06);
@@ -1342,26 +1383,42 @@ export function optimizeSupports(partMesh, userOptions = {}) {
     const br = branches[i];
     mb.addFrustum(br.x0, br.y0, br.z0, br.x1, br.y1, br.z1, br.r0, br.r1, sides);
     const len = Math.hypot(br.x1 - br.x0, br.y1 - br.y0, br.z1 - br.z0);
-    finalVolumeMm3 += frustumVolume(len, br.r0 * 2, br.r1 * 2);
+    const bv = frustumVolume(len, br.r0 * 2, br.r1 * 2);
+    if (Number.isFinite(bv)) finalVolumeMm3 += bv;
     finalStruts++;
   }
 
   for (let i = 0; i < connectedTips.length; i++) {
     const tp = connectedTips[i];
     mb.addJointSphere(tp.neckX, tp.neckY, tp.neckZ, opts.neckDiameterMm * 0.52);
-    mb.addFrustum(
-      tp.neckX, tp.neckY, tp.neckZ,
-      tp.contactX, tp.contactY, tp.contactZ,
-      opts.neckDiameterMm * 0.5, tp.tipDiameterMm * 0.5,
-      Math.max(8, sides - 2)
-    );
-    mb.addJointSphere(tp.contactX, tp.contactY, tp.contactZ, tp.tipDiameterMm * 0.5);
+    if (tp.dimple && tp.dimpleNeckPt) {
+      const rp = tp.dimplePlugRadiusMm || (tp.tipDiameterMm * 0.5);
+      mb.addFrustum(
+        tp.neckX, tp.neckY, tp.neckZ,
+        tp.dimpleNeckPt[0], tp.dimpleNeckPt[1], tp.dimpleNeckPt[2],
+        opts.neckDiameterMm * 0.5, Math.min(rp + 0.02, opts.neckDiameterMm * 0.5),
+        Math.max(8, sides - 2)
+      );
+      mb.addJointSphere(tp.dimpleNeckPt[0], tp.dimpleNeckPt[1], tp.dimpleNeckPt[2], rp + 0.01);
+      mb.addFrustum(
+        tp.dimpleNeckPt[0], tp.dimpleNeckPt[1], tp.dimpleNeckPt[2],
+        tp.contactX, tp.contactY, tp.contactZ,
+        rp, rp,
+        Math.max(8, sides - 2)
+      );
+    } else {
+      mb.addFrustum(
+        tp.neckX, tp.neckY, tp.neckZ,
+        tp.contactX, tp.contactY, tp.contactZ,
+        opts.neckDiameterMm * 0.5, tp.tipDiameterMm * 0.5,
+        Math.max(8, sides - 2)
+      );
+      mb.addJointSphere(tp.contactX, tp.contactY, tp.contactZ, tp.tipDiameterMm * 0.5);
+    }
   }
 
-  const bladeZBot = opts.enableSplitRafts ? opts.raftThicknessMm * 0.85 : 0;
   for (let i = 0; i < blades.length; i++) {
-    const bl = blades[i];
-    mb.addBladePrism(bl.x0, bl.y0, bl.z0, bl.x1, bl.y1, bl.z1, bladeZBot, bl.thicknessMm * 0.70, bl.thicknessMm * 0.45);
+    emitNotchedBladeMesh(mb, blades[i]);
   }
 
   for (let i = 0; i < braces.length; i++) {
@@ -1410,23 +1467,8 @@ export function optimizeSupports(partMesh, userOptions = {}) {
       braceSpacingMm: braces.length > 0 ? 11.0 : 0,
     });
   }
-  for (let i = 0; i < blades.length; i++) {
-    const bl = blades[i];
-    peelContacts.push({
-      longMm: 0.5 * (bl.x0 + bl.x1),
-      shortMm: 0.5 * (bl.y0 + bl.y1),
-      zMm: 0.5 * (bl.z0 + bl.z1),
-      kind: "blade",
-      tipDiameterMm: bl.thicknessMm,
-      neckDiameterMm: bl.thicknessMm * 1.4,
-      trunkDiameterMm: bl.thicknessMm * 1.8,
-      heightMm: 0.5 * (bl.z0 + bl.z1),
-      lateralOffsetMm: 1.0,
-      trunkCount: 2,
-      braceSpacingMm: 11.0,
-      bladeLengthMm: bl.lengthMm,
-    });
-  }
+  const bContacts = bladePeelContacts(blades, opts);
+  for (let i = 0; i < bContacts.length; i++) peelContacts.push(bContacts[i]);
 
   const volumeReductionPct = initialVolumeMm3 > 1e-3
     ? Number(((100.0 * (initialVolumeMm3 - finalVolumeMm3)) / initialVolumeMm3).toFixed(1))
@@ -1435,17 +1477,25 @@ export function optimizeSupports(partMesh, userOptions = {}) {
     ? Number((remWeightedSum / remWeightTotal).toFixed(3))
     : 0.75;
 
+  const bladeAudit = auditNotchedBlades(blades, opts);
+  const dimpleAudit = auditSubflushDimples(activeDimples, connectedTips, faceTags);
+
   const printability = analyzeSupportPrintability({
     trunks,
     branches,
     braces,
     tips: connectedTips,
     roots,
+    blades,
+    bladeAudit,
+    dimpleAudit,
   });
 
   const result = {
     positions: supportPositions,
     printability,
+    bladeAudit,
+    dimpleAudit,
     normals: supportNormals,
     triCount: mb.triCount,
     roots,
@@ -1457,6 +1507,7 @@ export function optimizeSupports(partMesh, userOptions = {}) {
     windowTies: [],
     rafts,
     dimples: activeDimples,
+    skippedDimples,
     peelContacts,
     options: opts,
     calibration: cal,
@@ -1483,6 +1534,8 @@ export function optimizeSupports(partMesh, userOptions = {}) {
     tipCount: connectedTips.length,
     redundantTipCount: connectedTips.filter(t => t.trunkIds.length >= 2).length,
     bladeCount: blades.length,
+    bladeToothCount: bladeAudit.totalTeeth,
+    dimpleSkippedCount: skippedDimples.length,
     braceCount: braces.length,
     raftCount: rafts.length,
     dimpleCount: activeDimples.length,

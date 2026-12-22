@@ -5,6 +5,7 @@
 
 import { searchAutoPose, transformPartPositions } from "./autopose.js";
 import { optimizeSupports, DEFAULT_TOPO_OPTIONS } from "./topo_optimizer.js";
+import { sliceMesh } from "../slicer.js";
 import { runMonteCarloSim, failureModeLabel } from "./monte_carlo.js";
 import { mergeCalibration, toPeelSimParams } from "./calibration_profile.js";
 
@@ -132,8 +133,13 @@ function summarizeMc(mc, targetConfidence) {
 function isBetterCandidate(a, b) {
   if (!b) return true;
   if (!a) return false;
-  // Primary: maximize minZBandConfidence (eliminate weak Z bands)
-  if (Math.abs(a.summary.minZProb - b.summary.minZProb) > 0.008) {
+  // 0% overall print survival must never outrank a candidate that actually completes prints
+  if ((a.summary.overallProb > 0) !== (b.summary.overallProb > 0)) {
+    return a.summary.overallProb > b.summary.overallProb;
+  }
+  // Primary: maximize minZBandConfidence (eliminate weak Z bands), ignoring tiny 1-trial screen noise
+  const minZTol = Math.max(a.summary.overallProb, b.summary.overallProb) < 0.05 ? 0.03 : 0.008;
+  if (Math.abs(a.summary.minZProb - b.summary.minZProb) > minZTol) {
     return a.summary.minZProb > b.summary.minZProb;
   }
   // Secondary: maximize overall successProbability
@@ -145,7 +151,9 @@ function isBetterCandidate(a, b) {
   const mB = Number(b.mc?.marginDistribution?.p50 ?? 0);
   if (Math.abs(mA - mB) > 0.03) return mA > mB;
   // Tie-breaker: lower support volume
-  return (a.volumeMm3 || 1e9) < (b.volumeMm3 || 1e9);
+  const av = Number.isFinite(a.volumeMm3) && a.volumeMm3 > 0 ? a.volumeMm3 : 1e9;
+  const bv = Number.isFinite(b.volumeMm3) && b.volumeMm3 > 0 ? b.volumeMm3 : 1e9;
+  return av < bv;
 }
 
 /**
@@ -163,6 +171,7 @@ function reinforceTopoOptions(prevOpts, dominantMode, level = 1) {
     next.maxTips = Math.min(340, Math.round((next.maxTips ?? 220) + 40));
     next.candidatePathsPerTip = Math.min(6, (next.candidatePathsPerTip ?? 4) + 1);
     next.initTrunkDiameterMm = Math.min(2.9, Number(((next.initTrunkDiameterMm ?? 2.35) + 0.15).toFixed(2)));
+    next.overhangAngleDeg = Math.min(56, Number((next.overhangAngleDeg ?? 45) + 4));
     action = "Reinforced tips & redundant trunks for " + failureModeLabel(dominantMode) + " (tip " + next.tipDiameterMm.toFixed(2) + " mm, spacing " + next.tipSpacingMm.toFixed(1) + " mm)";
   } else if (dominantMode === "neck_bending" || dominantMode === "neck_buckle" || dominantMode === "hinge_rocking" || dominantMode === "hinge_rock" || dominantMode === "tip_deflection") {
     next.targetMargin = Math.min(5.5, Number((next.targetMargin ?? 3.0) + 0.75));
@@ -249,7 +258,7 @@ export function optimizeToTargetConfidence(input = {}) {
   const vat = input.vat ? { ...simParams.vat, ...input.vat } : simParams.vat;
   const plateBounds = input.plateBounds || { minX: 0, maxX: cal.lcdLongMm || 218.88, minY: 0, maxY: cal.lcdShortMm || 122.88 };
   const targetConfidence = Math.max(0.5, Math.min(0.99, Number(input.targetConfidence ?? 0.90)));
-  const maxIterations = Math.max(2, Math.min(8, Math.round(Number(input.maxIterations ?? 5))));
+  const maxIterations = Math.max(2, Math.min(20, Math.round(Number(input.maxIterations ?? 5))));
   const allowOrientationChange = input.allowOrientationChange !== false;
   const preset = input.preset || "typical";
   const screenTrials = Math.max(24, Math.min(80, Math.round(Number(input.screenTrials ?? 48))));
@@ -276,6 +285,10 @@ export function optimizeToTargetConfidence(input = {}) {
     overhangAngleDeg: Number(input.overhangAngleDeg ?? 45),
     cylinderSides: 6,
     maxIterations: 4,
+    bladeMode: input.bladeMode ?? DEFAULT_TOPO_OPTIONS.bladeMode ?? "auto",
+    partType: input.partType ?? DEFAULT_TOPO_OPTIONS.partType ?? "rigid",
+    enableDashedBlades: input.enableDashedBlades ?? DEFAULT_TOPO_OPTIONS.enableDashedBlades,
+    enableDimples: input.enableDimples ?? DEFAULT_TOPO_OPTIONS.enableDimples,
   };
 
   const evaluatePoseWithSupports = (pose, topoOpts, trials, trialSeed, fullQuality = false) => {
@@ -416,7 +429,10 @@ export function optimizeToTargetConfidence(input = {}) {
   // ---------------------------------------------------------------- Stage 3: Closed-Loop Reinforcement + Basin Switching + Local Orientation Refinement
   let activeIdx = 0;
   let active = screened[0];
-  let triedLocalPerturb = false;
+  let triedLocalPerturb = !allowOrientationChange;
+  let noImprovePasses = 0;
+  let earlyStopped = false;
+  let earlyStopReason = null;
 
   for (let iter = 1; iter <= maxIterations; iter++) {
     if (bestOverall && bestOverall.summary.targetMet) break;
@@ -469,6 +485,26 @@ export function optimizeToTargetConfidence(input = {}) {
         if (isBetterCandidate(bestLocal, bestOverall)) {
           bestOverall = bestLocal;
           active = bestLocal;
+          noImprovePasses = 0;
+        } else {
+          noImprovePasses++;
+        }
+        if (activeIdx + 1 >= screened.length && triedLocalPerturb && noImprovePasses >= 3) {
+          earlyStopped = true;
+          earlyStopReason = "Plateau: 3 consecutive non-improving passes after all basins and local refinement.";
+          iterations.push({
+            step: iterations.length + 1,
+            stage: "early_stop",
+            basinLabel: bestOverall.basinLabel,
+            rotationDeg: bestOverall.pose ? bestOverall.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 },
+            overallPct: bestOverall.summary.overallPct,
+            minZPct: bestOverall.summary.minZPct,
+            worstZBand: bestOverall.summary.worstZBand,
+            dominantMode: bestOverall.summary.worstMode,
+            action: earlyStopReason,
+            supportVolumeMm3: Number(bestOverall.volumeMm3.toFixed(0)),
+          });
+          break;
         }
         continue;
       }
@@ -501,8 +537,33 @@ export function optimizeToTargetConfidence(input = {}) {
       supportVolumeMm3: Number(nextEv.volumeMm3.toFixed(0)),
     });
 
-    if (isBetterCandidate(nextEv, bestOverall)) bestOverall = nextEv;
+    if (isBetterCandidate(nextEv, bestOverall)) {
+      bestOverall = nextEv;
+      noImprovePasses = 0;
+    } else {
+      noImprovePasses++;
+    }
     active = nextEv;
+
+    // Early convergence stop once every screened basin and local refinement have been tried
+    const allExplored = activeIdx + 1 >= screened.length && triedLocalPerturb;
+    if (!nextEv.summary.targetMet && allExplored && noImprovePasses >= 3) {
+      earlyStopped = true;
+      earlyStopReason = "Plateau: 3 consecutive non-improving passes after all basins and local refinement.";
+      iterations.push({
+        step: iterations.length + 1,
+        stage: "early_stop",
+        basinLabel: bestOverall.basinLabel,
+        rotationDeg: bestOverall.pose ? bestOverall.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 },
+        overallPct: bestOverall.summary.overallPct,
+        minZPct: bestOverall.summary.minZPct,
+        worstZBand: bestOverall.summary.worstZBand,
+        dominantMode: bestOverall.summary.worstMode,
+        action: earlyStopReason,
+        supportVolumeMm3: Number(bestOverall.volumeMm3.toFixed(0)),
+      });
+      break;
+    }
 
     // Plateau escape: if confidence gain < 2% and target not met, switch to next diverse basin on next pass
     const gain = Math.max(nextEv.summary.minZProb - prevMinZ, nextEv.summary.overallProb - prevOverall);
@@ -512,15 +573,52 @@ export function optimizeToTargetConfidence(input = {}) {
     }
   }
 
-  // ---------------------------------------------------------------- Stage 4: Final High-Trial Verification
+  // ---------------------------------------------------------------- Stage 4: Final High-Trial Verification + Slice Island Closure
   report(88, "Stage 4: running " + finalTrials + "-trial verification on winning solution...");
-  const verified = evaluatePoseWithSupports(
+  let verifiedTopoOpts = { ...bestOverall.topoOpts };
+  let verified = evaluatePoseWithSupports(
     bestOverall.pose,
-    bestOverall.topoOpts,
+    verifiedTopoOpts,
     finalTrials,
     seed + 7777,
     true
   );
+  // Catch any residual above-plate slice islands (including tiny 0.02 mm2 overhangs) and seed support tips for them
+  const verifiedPartPos = bestOverall.pose
+    ? transformPartPositions(basePositions, {
+        rotationDeg: bestOverall.pose.rotationDeg,
+        offsetMm: bestOverall.pose.offsetMm,
+        absoluteZ: true,
+      })
+    : currentWorldPositions;
+  const accumSeeds = Array.isArray(verifiedTopoOpts.seedIslands) ? verifiedTopoOpts.seedIslands.slice() : [];
+  for (let fixPass = 0; fixPass < 2; fixPass++) {
+    const supPos = verified.sup?.positions;
+    if (!supPos || !supPos.length) break;
+    const combined = new Float32Array(verifiedPartPos.length + supPos.length);
+    combined.set(verifiedPartPos, 0);
+    combined.set(supPos, verifiedPartPos.length);
+    const sl = sliceMesh(combined, 0.05);
+    const floating = (sl.islandList || []).filter((isl) => !isl.on_plate && isl.z >= 1.2);
+    if (!floating.length) break;
+    let added = 0;
+    for (let i = 0; i < floating.length; i++) {
+      const f = floating[i];
+      if (accumSeeds.every((sd) => Math.hypot(sd.x - f.x, sd.y - f.y, sd.z - f.z) > 0.55)) {
+        accumSeeds.push({ x: f.x, y: f.y, z: f.z });
+        added++;
+      }
+    }
+    if (!added) break;
+    verifiedTopoOpts = { ...verifiedTopoOpts, seedIslands: accumSeeds.slice() };
+    verified = evaluatePoseWithSupports(
+      bestOverall.pose,
+      verifiedTopoOpts,
+      finalTrials,
+      seed + 7777,
+      true
+    );
+  }
   verified.basinLabel = bestOverall.basinLabel;
 
   const targetAchieved = verified.summary.targetMet;
@@ -549,6 +647,10 @@ export function optimizeToTargetConfidence(input = {}) {
       printability: verified.sup.printability,
       peelContacts: verified.sup.peelContacts,
       dimples: verified.sup.dimples,
+      skippedDimples: verified.sup.skippedDimples || [],
+      blades: verified.sup.blades || [],
+      bladeAudit: verified.sup.bladeAudit || null,
+      dimpleAudit: verified.sup.dimpleAudit || null,
       mode: "topo",
     },
     monteCarlo: {
@@ -564,6 +666,9 @@ export function optimizeToTargetConfidence(input = {}) {
       minZPct: s.summary.minZPct,
     })),
     iterations,
+    earlyStopped,
+    earlyStopReason,
+    maxIterations,
     bottleneck,
     elapsedMs,
   };

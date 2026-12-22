@@ -323,7 +323,9 @@ export function analyzeSupportPrintability(supportResult, opts = {}) {
     if (ang < minAngleDeg - tol) shallowBranchCount++;
 
     const hasTrunk = trunkMap.has(br.trunkId);
-    const hasTip = tipMap.size === 0 ? true : tipMap.has(br.tipId);
+    const isBladeFeed = br.kind === "blade_feed" || br.bladeId !== undefined;
+    const hasBlade = isBladeFeed && (supportResult?.blades || []).some((bl) => bl.id === br.bladeId);
+    const hasTip = isBladeFeed ? hasBlade : (tipMap.size === 0 ? true : tipMap.has(br.tipId));
     if (!hasTrunk || !hasTip) {
       orphanBranchCount++;
       continue;
@@ -411,11 +413,32 @@ export function analyzeSupportPrintability(supportResult, opts = {}) {
     reasons.push("max branch fan-out " + maxBranchFanout + " exceeds limit " + maxAllowedFanout);
   }
 
+  // 5. Notched blade audit (if supplied by generator or optimizer)
+  const bladeAudit = supportResult?.bladeAudit || null;
+  const invalidBladeCount = Number(bladeAudit?.invalidBladeCount || 0);
+  const unbracedVerticalFenceCount = Number(bladeAudit?.unbracedVerticalFenceCount || 0);
+  if (bladeAudit && Array.isArray(bladeAudit.reasons) && bladeAudit.reasons.length) {
+    for (let i = 0; i < bladeAudit.reasons.length; i++) reasons.push(bladeAudit.reasons[i]);
+  }
+
+  // 6. Subflush dimple audit (if supplied by generator or optimizer)
+  const dimpleAudit = supportResult?.dimpleAudit || null;
+  const dimpleNonMatingViolations = Number(dimpleAudit?.nonMatingViolations || 0);
+  const dimpleNonSubflushViolations = Number(dimpleAudit?.nonSubflushViolations || 0);
+  const dimpleClearanceViolations = Number(dimpleAudit?.clearanceViolations || 0);
+  const dimpleViolationCount = dimpleNonMatingViolations + dimpleNonSubflushViolations + dimpleClearanceViolations;
+  if (dimpleAudit && Array.isArray(dimpleAudit.reasons) && dimpleAudit.reasons.length) {
+    for (let i = 0; i < dimpleAudit.reasons.length; i++) reasons.push(dimpleAudit.reasons[i]);
+  }
+
   const printable =
     horizontalBraceCount === 0 &&
     totalShallowBranchAndTrunk === 0 &&
     orphanStrutCount === 0 &&
-    maxBranchFanout <= maxAllowedFanout;
+    maxBranchFanout <= maxAllowedFanout &&
+    invalidBladeCount === 0 &&
+    unbracedVerticalFenceCount === 0 &&
+    dimpleViolationCount === 0;
 
   return {
     minBraceAngleDeg: Number(minBraceAngleDeg.toFixed(1)),
@@ -430,6 +453,12 @@ export function analyzeSupportPrintability(supportResult, opts = {}) {
     maxBranchFanout,
     windowTieCount: windowTies.length,
     shallowWindowTieCount,
+    invalidBladeCount,
+    unbracedVerticalFenceCount,
+    dimpleNonMatingViolations,
+    dimpleNonSubflushViolations,
+    dimpleClearanceViolations,
+    dimpleViolationCount,
     printable,
     reasons,
   };

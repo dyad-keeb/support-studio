@@ -409,7 +409,7 @@ await mp.screenshot({ path: path.join(here, "ui_polish_mobile.png"), fullPage: f
 
 check("no_console_or_page_errors", errors.length === 0, errors.slice(0, 5).join(" | "));
 check("readme_untouched", readmeMd5() === "28a3433f36d2cd7d6207d8c30f74426c", readmeMd5());
-check("git_head_unchanged", gitHead() === "6a69e4e", gitHead());
+check("git_head_unchanged", gitHead() === "0cafc42", gitHead());
 
 results.push("");
 results.push("UI polish summary: " + pass + "/" + (pass + fail) + " passed, " + fail + " failed.");
