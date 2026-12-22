@@ -9,6 +9,8 @@ import { buildSelectionMesh, rleEncodeTags, rleDecodeTags } from './selection_en
 import { createSelectionUI, applyTagColorsToGeometry } from './selection_ui.js';
 import { createPeelUI, MARGIN_COLORS } from './peel_ui.js';
 import { createSupportUI } from './support_ui.js';
+import { calibrationStore } from './calibration_store.js';
+import { createAutoPoseUI } from './autopose_ui.js';
 
 const $ = (id) => document.getElementById(id);
 const DEG = Math.PI / 180;
@@ -874,7 +876,97 @@ supportUI = createSupportUI({
   onRunPeel: runPeelOnGenerated,
   getExportMeshes: exportMeshes,
   onDimplePreview: showDimpleMarkers,
+  getCalibration: () => calibrationStore.get(),
 });
+
+// ---------------------------------------------------------------- Phase 4: shared calibration + Auto-Pose
+function baseFramePositions(o) { return transformPositions(o.positions, o.base.elements); }
+
+function autoPoseInput() {
+  const o = tagTarget();
+  if (!o) return null;
+  syncTagTarget();
+  const tags = currentTags(o);
+  const d = plateDims(state.printer);
+  return {
+    part: o,
+    // Auto-Pose works from the loaded (base) orientation, so its rotation and offset map straight onto the Pose inputs.
+    positions: baseFramePositions(o),
+    tags: tags && tags.length === o.triangles ? tags : null,
+    plateBounds: { minX: 0, maxX: d.lcdLong, minY: 0, maxY: d.lcdShort },
+  };
+}
+
+// Auto-Pose composes rotations as Rz * Ry * Rx; the viewer composes the Pose inputs in 'XYZ' Euler order.
+// Convert so the applied orientation matches transformPartPositions() exactly.
+function appEulerFromAutoPose(rx, ry, rz) {
+  const D = Math.PI / 180;
+  const ax = rx * D, ay = ry * D, az = rz * D;
+  const cx = Math.cos(ax), sx = Math.sin(ax), cy = Math.cos(ay), sy = Math.sin(ay), cz = Math.cos(az), sz = Math.sin(az);
+  const m = new THREE.Matrix4().set(
+    cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx, 0,
+    sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx, 0,
+    -sy, cy * sx, cy * cx, 0,
+    0, 0, 0, 1);
+  const e = new THREE.Euler().setFromRotationMatrix(m, 'XYZ');
+  const clean = (v) => { const d = v / D; return Math.abs(d) < 1e-6 ? 0 : +d.toFixed(4); };
+  return [clean(e.x), clean(e.y), clean(e.z)];
+}
+
+function applyAutoPose(rec) {
+  const o = tagTarget();
+  if (!o || !rec) return false;
+  const r = rec.rotationDeg || {}, off = rec.offsetMm || {};
+  o.user.rot = appEulerFromAutoPose(Number(r.rx) || 0, Number(r.ry) || 0, Number(r.rz) || 0);
+  o.user.offset = [Number(off.x) || 0, Number(off.y) || 0, 0];
+  applyTransform(o);
+  // offsetMm.z is the absolute height of the lowest point above the plate.
+  const targetZ = Number.isFinite(Number(off.z)) ? Number(off.z) : 0;
+  o.user.offset[2] = targetZ - worldBounds(o).min[2];
+  applyTransform(o);
+  // Supports built for the previous pose no longer fit, so remove them; generate again for the new pose.
+  const oldSups = state.objects.filter((q) => q.role === 'support');
+  for (const q of oldSups) { modelGroup.remove(q.mesh); q.mesh.geometry.dispose(); }
+  if (oldSups.length) state.objects = state.objects.filter((q) => q.role !== 'support');
+  generated.part = null; generated.result = null; generated.poseKey = null; generated.support = null;
+  state.generatedPeelContacts = null;
+  clearDimpleMarkers();
+  select(o.id);
+  syncTransformInputs();
+  refreshList();
+  onObjectsChanged();
+  scheduleSlice();
+  scheduleSave();
+  if (supportUI) supportUI.refresh();
+  requestRender();
+  return true;
+}
+
+const autoPoseUI = createAutoPoseUI({
+  containerEl: $('autoPoseAnchor'),
+  getInput: autoPoseInput,
+  getCalibration: () => calibrationStore.get(),
+  onApplyPose: applyAutoPose,
+  formatRotation: (rot) => appEulerFromAutoPose(Number(rot.rx) || 0, Number(rot.ry) || 0, Number(rot.rz) || 0),
+});
+
+function editCalibration() {
+  setTab('peel');
+  const sec = document.getElementById('calibrationSection');
+  if (sec) sec.scrollIntoView({ block: 'start' });
+}
+
+function syncCalibrationPills() {
+  const custom = calibrationStore.state === 'custom';
+  const text = custom ? 'Custom override' : 'Assumed baseline';
+  for (const b of document.querySelectorAll('.calpill')) {
+    if (b.tagName === 'BUTTON') { b.textContent = 'Calibration: ' + text; b.title = 'Edit calibration in the Peel tab'; }
+    b.classList.toggle('custom', custom);
+  }
+}
+for (const b of document.querySelectorAll('button.calpill[data-act="editCal"]')) b.onclick = editCalibration;
+calibrationStore.subscribe(() => { syncCalibrationPills(); if (supportUI) supportUI.refresh(); });
+syncCalibrationPills();
 
 // ---------------------------------------------------------------- wiring
 function fillPrinters() {
@@ -949,6 +1041,7 @@ syncTransformInputs();
 updateSliceUI();
 restoreSession().then((ok) => {
   if (ok) setStatus('Restored your last session.');
+  autoPoseUI.refresh();
   document.body.dataset.ready = '1';
 });
 
@@ -1164,6 +1257,7 @@ peelUI = createPeelUI({
       setOverlayMode(overlayModeForTab('peel'));
     } else requestRender();
   },
+  calibration: calibrationStore,
 });
 peelUI.elements.heatChk.addEventListener('change', () => {
   if (currentTab === 'peel') setOverlayMode(overlayModeForTab('peel'));
@@ -1174,6 +1268,7 @@ function onObjectsChanged() {
   if (overlay.peel && !state.objects.length) overlay.peel = null;
   if (!state.objects.some((o) => o.generated)) clearDimpleMarkers();
   if (supportUI) supportUI.refresh();
+  if (typeof autoPoseUI !== 'undefined' && autoPoseUI) autoPoseUI.refresh();
   syncTagTarget();
   applyOverlay();
 }
@@ -1195,5 +1290,6 @@ window.SupportStudio = {
   get peelUI() { return peelUI; },
   get supportUI() { return supportUI; },
   generated, runPeelOnGenerated, exportMeshes,
+  calibrationStore, autoPoseUI, applyAutoPose, autoPoseInput, baseFramePositions,
   tagTarget, syncTagTarget, applyOverlay, pickPartFromEvent, resetView: defaultCamera,
 };

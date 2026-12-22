@@ -12,6 +12,7 @@
 
 import * as THREE from "./vendor/three/three.module.js";
 import { runPeelJob } from "./peel_worker.js";
+import { toPeelSimParams } from "./engine/calibration_profile.js";
 
 // ---------------------------------------------------------------- constants
 export const TENSION_PRESETS = Object.freeze({
@@ -333,6 +334,11 @@ const STYLE_ID = "peelUiStyle";
 const CSS = [
   ".peelui{display:grid;gap:10px;font-variant-numeric:tabular-nums}",
   ".peelui .seg{display:grid;grid-template-columns:1fr 1fr;gap:2px;background:#ececef;border-radius:9px;padding:2px}",
+  ".peelui .seg.seg3{grid-template-columns:repeat(3,1fr)}",
+  ".peelui .calhead{display:flex;align-items:center;justify-content:space-between;gap:8px}",
+  ".peelui .calsec{display:grid;gap:10px;padding-bottom:4px}",
+  ".peelui select{appearance:none;-webkit-appearance:none;background:#fff;border:1px solid #d2d2d7;border-radius:8px;padding:5px 10px;min-height:30px;font-size:13px;width:100%;color:#1d1d1f;font-family:inherit}",
+  ".peelui .row2{display:grid;grid-template-columns:1fr 1fr;gap:6px}",
   ".peelui .seg button{border:0;background:transparent;border-radius:7px;min-height:28px;font-size:12px;cursor:pointer;color:#6e6e73;padding:3px 4px;white-space:nowrap}",
   ".peelui .seg button[aria-pressed=true]{background:#fff;color:#1d1d1f;box-shadow:0 1px 3px rgba(0,0,0,.12)}",
   ".peelui .g2{display:grid;grid-template-columns:1fr 1fr;gap:8px}",
@@ -401,7 +407,7 @@ const fmt = (v, d = 2) => (Number.isFinite(Number(v)) ? Number(v).toFixed(d) : "
  * @param {Function}    [o.onResult]   optional callback with each result
  * @param {Function}    [o.requestRender] optional callback after overlay changes
  */
-export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelectZ, hooks, onResult, requestRender } = {}) {
+export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelectZ, hooks, onResult, requestRender, calibration } = {}) {
   if (!containerEl) throw new Error("createPeelUI needs containerEl.");
   const doc = containerEl.ownerDocument;
   ensureStyle(doc);
@@ -417,14 +423,36 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
 
   // ---- controls
   const root = el(doc, "div", "peelui");
+  // ---- Phase 4 shared calibration profile (only when the host passes the store)
+  const cal = calibration || null;
+  let calSyncing = false;
+  let calPill = null, fAdh = null, fSpeed = null, calNote = null, importBox = null, importArea = null;
+  if (cal) {
+    const csec = el(doc, "div", "calsec");
+    csec.id = "calibrationSection";
+    const head = el(doc, "div", "calhead");
+    head.appendChild(el(doc, "div", "sub", "Calibration"));
+    calPill = el(doc, "span", "calpill", "Assumed baseline");
+    calPill.dataset.el = "calPill";
+    head.appendChild(calPill);
+    csec.appendChild(head);
+    root.appendChild(csec);
+  }
   root.appendChild(el(doc, "div", "sub", "Vat tension"));
   const seg = el(doc, "div", "seg");
   const presetBtns = {};
-  for (const p of Object.values(TENSION_PRESETS)) {
+  const presetList = Object.values(TENSION_PRESETS).map((p) => ({ ...p }));
+  if (cal) { presetList.push({ id: "fast_peel", label: "Fast peel" }); seg.classList.add("seg3"); }
+  for (const p of presetList) {
     const b = el(doc, "button", null, p.label);
     b.type = "button";
     b.dataset.preset = p.id;
-    b.onclick = () => { pasteNote.textContent = ""; applyTension(p.T_short_N_per_mm, p.alpha, p.id); };
+    b.onclick = () => {
+      pasteNote.textContent = "";
+      if (cal && p.id === "fast_peel") { cal.applyPreset("fast_peel"); return; }
+      if (cal) { cal.applyPreset(p.id === "nominal" ? "nominal" : "aged_113k"); return; }
+      applyTension(p.T_short_N_per_mm, p.alpha, p.id);
+    };
     presetBtns[p.id] = b;
     seg.appendChild(b);
   }
@@ -458,7 +486,53 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
   const fTear = field(doc, "Tip tear strength (MPa)", { step: "0.5", min: "0.5", value: String(DEFAULT_RESIN_INPUTS.tipTearStrengthMpa) });
   const fBleed = field(doc, "Lateral bleed (mm)", { step: "0.01", min: "0", value: String(DEFAULT_RESIN_INPUTS.lateralBleedMm) });
   gR.append(fExp.label, fMod.label, fTear.label, fBleed.label);
+  if (cal) {
+    fAdh = field(doc, "Adhesion stress (MPa)", { step: "0.01", min: "0.02" });
+    gR.appendChild(fAdh.label);
+    const sp = el(doc, "label", null, "Peel speed");
+    fSpeed = doc.createElement("select");
+    fSpeed.dataset.el = "peelSpeed";
+    for (const [v, t] of [["slow", "Slow"], ["fast", "Fast"]]) { const o = doc.createElement("option"); o.value = v; o.textContent = t; fSpeed.appendChild(o); }
+    sp.appendChild(fSpeed);
+    gR.appendChild(sp);
+  }
   root.appendChild(gR);
+  if (cal) {
+    const acts = el(doc, "div", "row2");
+    const impBtn = el(doc, "button", "btn secondary", "Import calibration JSON");
+    const expBtn = el(doc, "button", "btn secondary", "Export calibration JSON");
+    const resetBtn = el(doc, "button", "btn secondary", "Reset to assumed");
+    for (const b of [impBtn, expBtn, resetBtn]) b.type = "button";
+    impBtn.dataset.act = "importCal"; expBtn.dataset.act = "exportCal"; resetBtn.dataset.act = "resetCal";
+    acts.append(impBtn, expBtn, resetBtn);
+    root.appendChild(acts);
+    importBox = el(doc, "div", "pastebox");
+    importArea = doc.createElement("textarea");
+    importArea.placeholder = "Paste calibration JSON or Film Tension Tuner JSON";
+    importArea.setAttribute("aria-label", "Calibration JSON");
+    importArea.dataset.el = "importArea";
+    const importApply = el(doc, "button", "btn secondary", "Apply");
+    importApply.type = "button";
+    importApply.dataset.act = "applyImport";
+    importBox.append(importArea, importApply);
+    importBox.hidden = true;
+    root.appendChild(importBox);
+    calNote = el(doc, "p", "note");
+    calNote.dataset.el = "calNote";
+    root.appendChild(calNote);
+
+    const setNote = (msg, err = false) => { calNote.textContent = msg || ""; calNote.classList.toggle("err", err); };
+    impBtn.onclick = async () => {
+      let text = "";
+      try { if (navigator.clipboard && navigator.clipboard.readText) text = await navigator.clipboard.readText(); } catch { text = ""; }
+      if (text && importCalibrationText(text)) return;
+      importBox.hidden = false;
+      importArea.focus();
+    };
+    importApply.onclick = () => importCalibrationText(importArea.value);
+    expBtn.onclick = () => exportCalibration();
+    resetBtn.onclick = () => { cal.reset(); setNote("Reset to the assumed baseline."); };
+  }
 
   // Support type: redundant trees (default) or single-stem autosupport. Passed as options.architecture.
   root.appendChild(el(doc, "div", "sub", "Support type"));
@@ -535,6 +609,52 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
     syncPresetButtons();
     updateTLong();
   }
+  function syncFromCalibration() {
+    if (!cal) return;
+    const p = cal.get();
+    calSyncing = true;
+    fTs.input.value = String(Number(p.T_short.toFixed(4)));
+    fAl.input.value = String(Number(p.alpha.toFixed(4)));
+    fExp.input.value = String(p.normalExposureS);
+    fMod.input.value = String(p.greenModulusMPa);
+    fTear.input.value = String(p.tipTearStrengthMPa);
+    fBleed.input.value = String(p.lateralBleedMm);
+    fAdh.input.value = String(p.adhesionStressMPa);
+    fSpeed.value = p.peelSpeedMode === "fast" ? "fast" : "slow";
+    const pr = cal.preset;
+    presetId = pr === "nominal" ? "nominal" : pr === "aged_113k" ? "aged113k" : pr === "fast_peel" ? "fast_peel" : null;
+    syncPresetButtons();
+    updateTLong();
+    const st = cal.state;
+    calPill.textContent = st === "assumed" ? "Assumed baseline" : "Custom override";
+    calPill.classList.toggle("custom", st === "custom");
+    calSyncing = false;
+  }
+  function importCalibrationText(text) {
+    try {
+      cal.importJSON(text);
+      importBox.hidden = true;
+      setCalNoteSafe("Imported calibration JSON.");
+      return true;
+    } catch (e) {
+      importBox.hidden = false;
+      setCalNoteSafe(e.message, true);
+      return false;
+    }
+  }
+  function setCalNoteSafe(msg, err = false) { if (calNote) { calNote.textContent = msg || ""; calNote.classList.toggle("err", err); } }
+  function exportCalibration() {
+    if (!cal) return null;
+    const text = cal.exportJSON();
+    const blob = new Blob([text], { type: "application/json" });
+    const a = doc.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "support_studio_calibration.json";
+    doc.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    setCalNoteSafe("Exported calibration JSON.");
+    return text;
+  }
   function applyTension(ts, alpha, id) {
     fTs.input.value = String(Number(ts.toFixed(4)));
     fAl.input.value = String(Number(alpha.toFixed(3)));
@@ -542,13 +662,29 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
     if (id === undefined) matchPreset(); else { syncPresetButtons(); updateTLong(); }
   }
   applyTension(TENSION_PRESETS.aged113k.T_short_N_per_mm, TENSION_PRESETS.aged113k.alpha, "aged113k");
-  fTs.input.oninput = matchPreset;
-  fAl.input.oninput = matchPreset;
+  if (cal) {
+    const push = (partial) => { if (!calSyncing) cal.update(partial, "edit"); };
+    const numOr = (inp) => (inp.value === "" || !Number.isFinite(Number(inp.value)) ? undefined : Number(inp.value));
+    fTs.input.oninput = () => { matchPreset(); const v = numOr(fTs.input); if (v > 0) push({ T_short: v }); };
+    fAl.input.oninput = () => { matchPreset(); const v = numOr(fAl.input); if (v > 0) push({ alpha: v }); };
+    fExp.input.oninput = () => { const v = numOr(fExp.input); if (v > 0) push({ normalExposureS: v }); };
+    fMod.input.oninput = () => { const v = numOr(fMod.input); if (v > 0) push({ greenModulusMPa: v }); };
+    fTear.input.oninput = () => { const v = numOr(fTear.input); if (v > 0) push({ tipTearStrengthMPa: v }); };
+    fBleed.input.oninput = () => { const v = numOr(fBleed.input); if (v !== undefined) push({ lateralBleedMm: v }); };
+    fAdh.input.oninput = () => { const v = numOr(fAdh.input); if (v > 0) push({ adhesionStressMPa: v }); };
+    fSpeed.onchange = () => push({ peelSpeedMode: fSpeed.value });
+    cal.subscribe(() => syncFromCalibration());
+    syncFromCalibration();
+  } else {
+    fTs.input.oninput = matchPreset;
+    fAl.input.oninput = matchPreset;
+  }
 
   function applyTunerText(text) {
     try {
       const t = parseFilmTensionTunerJSON(text);
       applyTension(t.T_short_N_per_mm, t.alpha);
+      if (cal) cal.update({ T_short: t.T_short_N_per_mm, alpha: t.alpha }, "import");
       pasteNote.classList.remove("err");
       pasteNote.textContent = "Loaded T_short " + fmt(t.T_short_N_per_mm, 3) + " N/mm, alpha " + fmt(t.alpha, 2) + (t.film_cycles ? ", " + Number(t.film_cycles).toLocaleString("en-US") + " cycles" : "") + ".";
       pasteBox.hidden = true;
@@ -572,6 +708,17 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
 
   // ---- inputs
   function readVat() {
+    if (cal) {
+      const cp = toPeelSimParams(cal.get());
+      const stc = getState ? getState() : null;
+      const vat = { ...cp.vat };
+      // Keep the selected printer's plate size when it differs from the calibration profile.
+      if (stc && stc.plate && stc.printer && stc.printer.id !== cp.calibration.printerId) {
+        vat.L_long_mm = stc.plate.winLong; vat.L_short_mm = stc.plate.winShort;
+        vat.lcd_long_mm = stc.plate.lcdLong; vat.lcd_short_mm = stc.plate.lcdShort;
+      }
+      return vat;
+    }
     const st = getState ? getState() : null;
     const p = (st && st.printer) || {};
     const vat = {
@@ -587,6 +734,11 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
     return vat;
   }
   function readResin() {
+    if (cal) {
+      const r = { ...toPeelSimParams(cal.get()).resin };
+      r.lateralBleedMm = Math.max(0, Number(r.lateralBleedMm) || 0);
+      return r;
+    }
     const n = (inp, d) => (inp.value === "" || !Number.isFinite(Number(inp.value)) ? d : Number(inp.value));
     return {
       normalExposureS: n(fExp.input, DEFAULT_RESIN_INPUTS.normalExposureS),
@@ -808,6 +960,9 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
     setArchitecture(id) { if (id === "trees" || id === "single_stem") { architecture = id; syncArchButtons(); } return architecture; },
     setTension: (ts, alpha) => applyTension(Number(ts), Number(alpha)),
     applyFilmTensionTunerJSON: applyTunerText,
+    importCalibrationJSON: (text) => (cal ? importCalibrationText(text) : null),
+    exportCalibrationJSON: exportCalibration,
+    syncCalibration: syncFromCalibration,
     setActiveZ,
     updateHeatmapOverlay,
     setHeatmapVisible: (v) => updateHeatmapOverlay(result, v),

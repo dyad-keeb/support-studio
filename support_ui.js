@@ -3,6 +3,7 @@
 
 import { encodeBinarySTL } from "./engine/support_generator.js";
 import { runSupportJob } from "./support_worker.js";
+import { createPhase4Runner } from "./autopose_ui.js";
 
 const FEATURES = [
   ["enableRedundantTrees", "Redundant trees"],
@@ -90,18 +91,30 @@ function download(buf, name) {
  * @param {Function} o.getExportMeshes () => { supports: Float32Array|null, parts: Float32Array[] }
  * @param {Function} o.onDimplePreview (visible) => void
  */
-export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel, getExportMeshes, onDimplePreview } = {}) {
+export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel, getExportMeshes, onDimplePreview, getCalibration } = {}) {
   const root = document.createElement("div");
   root.className = "supui";
   root.innerHTML =
     '<section class="supsec">' +
-      '<h2>Supports</h2>' +
+      '<div class="calhead"><h2>Supports</h2><button type="button" class="calpill" data-el="calPill" data-act="editCal">Assumed baseline</button></div>' +
+      '<div class="seg supmode" role="group" aria-label="Support engine">' +
+        '<button type="button" data-mode="standard" aria-pressed="true">Standard</button>' +
+        '<button type="button" data-mode="topo" aria-pressed="false">Topo-Opt</button>' +
+      "</div>" +
       '<p class="status suptarget" data-el="target">Load a part to generate supports.</p>' +
       '<div class="supfeat">' +
         FEATURES.map(([k, label]) => '<label class="chk"><input type="checkbox" data-feat="' + k + '" checked> ' + label + "</label>").join("") +
       "</div>" +
-      '<div class="grid2 supsizes">' +
+      '<div class="grid2 supsizes supstd">' +
         SIZES.map(([k, label, v, mn, mx, st]) => '<label>' + label + '<input type="number" data-size="' + k + '" value="' + v.toFixed(2) + '" min="' + mn + '" max="' + mx + '" step="' + st + '"></label>').join("") +
+      "</div>" +
+      '<div class="suptopo" data-el="topoCtl" hidden>' +
+        '<label class="supslider">Removability priority <span data-el="remVal">0.75</span>' +
+          '<input type="range" data-el="rem" min="0" max="1.5" step="0.05" value="0.75"></label>' +
+        '<div class="grid2 supsizes">' +
+          '<label>Target margin (x)<input type="number" data-el="targetMargin" value="2.0" min="0.5" max="10" step="0.1"></label>' +
+        "</div>" +
+        '<label class="chk"><input type="checkbox" data-el="n1" checked> Hard N-1 redundancy</label>' +
       "</div>" +
       '<button type="button" class="btn primary wide" data-act="generate" disabled>Generate supports</button>' +
       '<p class="status" data-el="status"></p>' +
@@ -117,6 +130,10 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
         GATE_ROWS.map(([id, label]) => '<div data-row="' + id + '"><dt>' + label + '</dt><dd><span class="supdot"></span><span data-el="detail">-</span></dd></div>').join("") +
       "</dl>" +
     "</section>" +
+    '<section class="supsec" data-el="optSec" hidden>' +
+      '<h2>Optimization summary</h2>' +
+      '<dl class="kv supstats" data-el="opt"></dl>' +
+    "</section>" +
     '<section class="supsec" data-el="statsSec" hidden>' +
       '<h2>Summary</h2>' +
       '<dl class="kv supstats" data-el="stats"></dl>' +
@@ -129,6 +146,46 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
   for (const n of root.querySelectorAll("[data-el]")) el[n.dataset.el] = n;
   const genBtn = q('[data-act="generate"]');
   const runner = createSupportRunner();
+  const topoRunner = createPhase4Runner();
+  let mode = "standard";
+  const modeLabel = () => (mode === "topo" ? "Optimize supports" : "Generate supports");
+
+  function setMode(m) {
+    if (m !== "standard" && m !== "topo") return mode;
+    mode = m;
+    for (const b of root.querySelectorAll(".supmode button")) b.setAttribute("aria-pressed", String(b.dataset.mode === mode));
+    el.topoCtl.hidden = mode !== "topo";
+    root.querySelector(".supfeat").hidden = mode === "topo";
+    root.querySelector(".supstd").hidden = mode === "topo";
+    if (!busy) genBtn.textContent = modeLabel();
+    if (result && result.mode !== mode) el.optSec.hidden = true;
+    return mode;
+  }
+  root.querySelector(".supmode").addEventListener("click", (e) => { const b = e.target.closest("button[data-mode]"); if (b) setMode(b.dataset.mode); });
+  el.rem.oninput = () => { el.remVal.textContent = Number(el.rem.value).toFixed(2); };
+
+  function readTopoOptions() {
+    const tm = parseFloat(el.targetMargin.value);
+    return {
+      removabilityWeight: Math.max(0, Math.min(1.5, parseFloat(el.rem.value) || 0)),
+      targetMargin: Number.isFinite(tm) && tm > 0 ? tm : 2.0,
+      redundancyRequired: el.n1.checked,
+    };
+  }
+
+  function showOptimization(res) {
+    const o = res.optimization;
+    if (!o) { el.optSec.hidden = true; return; }
+    el.optSec.hidden = false;
+    const rows = [
+      ["Volume reduction", "-" + Number(o.volumeReductionPct).toFixed(1) + "% (" + fmtInt(Math.round(o.initialVolumeMm3)) + " -> " + fmtInt(Math.round(o.finalVolumeMm3)) + " mm3)"],
+      ["Struts pruned", fmtInt(o.initialStruts) + " -> " + fmtInt(o.finalStruts)],
+      ["N-1 survival", Number(o.n1SurvivalPct).toFixed(0) + "%"],
+      ["Removability", Number(o.removabilityScore).toFixed(2)],
+      ["Runtime", Math.round(res.wallMs ?? o.runtimeMs) + " ms"],
+    ];
+    el.opt.innerHTML = rows.map(([k, v]) => "<div><dt>" + esc(k) + "</dt><dd>" + esc(v) + "</dd></div>").join("");
+  }
 
   let result = null;       // last worker result
   let generatedFor = null; // { partId, poseKey }
@@ -213,26 +270,41 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
     setStatus("Generating supports...");
     const t0 = performance.now();
     try {
-      const options = readOptions();
-      options.plateBounds = inp.plateBounds;
-      options.overhangAngleDeg = inp.overhangAngleDeg;
-      const res = await runner.run({ op: "generate", positions: inp.positions, tags: inp.tags, options });
+      const runMode = mode;
+      let res;
+      if (runMode === "topo") {
+        setStatus("Optimizing supports...");
+        const options = readTopoOptions();
+        options.plateBounds = inp.plateBounds;
+        options.overhangAngleDeg = inp.overhangAngleDeg;
+        options.calibration = getCalibration ? getCalibration() : null;
+        res = await topoRunner.run({ op: "topo", positions: inp.positions, tags: inp.tags, options });
+        res.threaded = topoRunner.threaded;
+      } else {
+        const options = readOptions();
+        options.plateBounds = inp.plateBounds;
+        options.overhangAngleDeg = inp.overhangAngleDeg;
+        res = await runner.run({ op: "generate", positions: inp.positions, tags: inp.tags, options });
+        res.threaded = runner.threaded;
+      }
+      const usedThreaded = res.threaded;
       lastWallMs = performance.now() - t0;
       res.wallMs = Number(lastWallMs.toFixed(1));
-      res.threaded = runner.threaded;
+      res.mode = runMode;
       result = res;
       generatedFor = { partId: inp.part.id, poseKey: inp.poseKey };
       if (onGenerated) onGenerated(res, inp);
       showGate(res.gate);
       showStats(res, lastWallMs);
-      setStatus("Generated in " + Math.round(lastWallMs) + " ms" + (runner.threaded ? "" : " on the main thread") + ".");
+      showOptimization(res);
+      setStatus((runMode === "topo" ? "Optimized in " : "Generated in ") + Math.round(lastWallMs) + " ms" + (usedThreaded ? "" : " on the main thread") + ".");
       return res;
     } catch (e) {
       setStatus(String((e && e.message) || e), true);
       return null;
     } finally {
       busy = false;
-      genBtn.textContent = "Generate supports";
+      genBtn.textContent = modeLabel();
       refresh();
     }
   }
@@ -270,7 +342,10 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
   return {
     root,
     runner,
+    topoRunner,
     generate,
+    setMode,
+    get mode() { return mode; },
     refresh,
     readOptions,
     get result() { return result; },
@@ -278,7 +353,7 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
     elements: { genBtn, status: el.status, badge: el.badge, dimChk: el.dimChk },
     clear() {
       result = null; generatedFor = null;
-      el.after.hidden = true; el.gateSec.hidden = true; el.statsSec.hidden = true;
+      el.after.hidden = true; el.gateSec.hidden = true; el.statsSec.hidden = true; el.optSec.hidden = true;
       setStatus("");
       refresh();
     },
