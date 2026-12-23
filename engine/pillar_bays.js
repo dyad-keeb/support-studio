@@ -6,6 +6,29 @@ const CLASS_AESTHETIC = 2;
 const CLASS_DIMPLE_ALLOWED = 3;
 const CLASS_CRITICAL_EDGE = 4;
 
+/**
+ * Mechanics-driven vertical backbone pillar diameter (mm) from pillar height and tributary load.
+ * Green resin tension + X-braced lateral stability:
+ *   H < 25 mm      -> 1.20 mm
+ *   25 <= H < 60   -> 1.40 mm
+ *   H >= 60 mm     -> 1.60 mm
+ * Smooth modest bump for multi-tip or heavy-anchor tributary peel demand, capped at maxDiamMm.
+ */
+export function computePillarDiameterMm(heightMm, opts = {}, loadInfo = {}) {
+  const h = Math.max(0, Number(heightMm) || 0);
+  const shortD = Number(opts.shortPillarDiameterMm ?? 1.20);
+  const midD = Number(opts.midPillarDiameterMm ?? 1.40);
+  const tallD = Number(opts.tallPillarDiameterMm ?? 1.60);
+  const maxD = Math.max(tallD, Number(opts.maxPillarDiameterMm ?? 2.00));
+
+  let d = h < 25.0 ? shortD : (h < 60.0 ? midD : tallD);
+  const loadCount = Math.max(1, Number(loadInfo.loadCount ?? 1));
+  const hasHeavy = Boolean(loadInfo.hasHeavy);
+  const bump = (hasHeavy ? 0.08 : 0.0) + Math.max(0, loadCount - 1) * 0.05;
+  d = Math.min(maxD, d + Math.min(0.32, bump));
+  return Number(d.toFixed(2));
+}
+
 export const DEFAULT_BAY_OPTIONS = Object.freeze({
   enableOrganizedBays: true,
   baySizeMm: 22.0,
@@ -17,6 +40,12 @@ export const DEFAULT_BAY_OPTIONS = Object.freeze({
   lightZFraction: 0.65,
   minPillarsPerBay: 2,
   pillarSpacingMm: 7.0,
+  autoGradePillarDiameters: true,
+  shortPillarDiameterMm: 1.20,
+  midPillarDiameterMm: 1.40,
+  tallPillarDiameterMm: 1.60,
+  maxPillarDiameterMm: 2.00,
+  maxBranchSpanMm: 10.0,
 });
 
 /**

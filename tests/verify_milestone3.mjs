@@ -76,7 +76,18 @@ function countBladeCrossBayXY(res) {
   let hits = 0;
   for (const a of bf) {
     for (const b of tb) {
-      if (a.bayId !== b.bayId && segmentsCross2D(a, b)) hits++;
+      if (a.bayId === b.bayId || !segmentsCross2D(a, b)) continue;
+      // Ignore vertical separation inside the exact same tip bay bounds (e.g., 36+ mm apart in Z)
+      const bBay = res.bays && res.bays[b.bayId];
+      const sameBayBounds = bBay &&
+        a.x0 >= bBay.bounds.minX - 0.05 && a.x0 <= bBay.bounds.maxX + 0.05 &&
+        a.y0 >= bBay.bounds.minY - 0.05 && a.y0 <= bBay.bounds.maxY + 0.05 &&
+        a.x1 >= bBay.bounds.minX - 0.05 && a.x1 <= bBay.bounds.maxX + 0.05 &&
+        a.y1 >= bBay.bounds.minY - 0.05 && a.y1 <= bBay.bounds.maxY + 0.05;
+      const aLo = Math.min(a.z0, a.z1), aHi = Math.max(a.z0, a.z1);
+      const bLo = Math.min(b.z0, b.z1), bHi = Math.max(b.z0, b.z1);
+      const zOverlap = aHi >= bLo - 1.0 && bHi >= aLo - 1.0;
+      if (!sameBayBounds || zOverlap) hits++;
     }
   }
   return hits;
@@ -318,6 +329,27 @@ check(
     "% braces=" + catSup.braces.length + " crossBay=" + (catSup.printability.crossBayBraceCount || 0) +
     " p50=" + catMc.marginDistribution.p50 + "x mc=" + catMc.successPct +
     "% zLayers=" + catMc.confidenceByZ.length
+);
+
+// ================================================================= Slim mechanics sizing & <= 10 mm blade-feed span cap
+check(
+  "slim_blade_feed_span_le_10mm",
+  [d45Res, d45PosedRes, boxRes].every((r) => {
+    const feeds = r.branches.filter((b) => b.kind === "blade_feed" || b.bladeId !== undefined);
+    const maxLen = feeds.reduce((m, b) => Math.max(m, Math.hypot(b.x1 - b.x0, b.y1 - b.y0, b.z1 - b.z0)), 0);
+    return feeds.length > 0 && maxLen <= 10.05 && r.stats.maxBladeFeedLenMm <= 10.05;
+  }),
+  "maxFeed(d45/posed/box)=" + [d45Res, d45PosedRes, boxRes].map((r) => r.stats.maxBladeFeedLenMm).join("/") + " mm"
+);
+check(
+  "slim_cat_0_0_90_branch_span_le_10mm",
+  (() => {
+    const tipBrs = catSup.branches.filter((b) => b.kind !== "blade_feed" && b.bladeId === undefined);
+    const maxLen = tipBrs.reduce((m, b) => Math.max(m, Math.hypot(b.x1 - b.x0, b.y1 - b.y0, b.z1 - b.z0)), 0);
+    return maxLen <= 10.05 && Math.abs(catSup.stats.braceDiameterMm - 0.7) < 1e-4 && catSup.stats.pillarDiameterRangeMm[1] <= 2.0;
+  })(),
+  "maxTipBranch=" + catSup.stats.maxTipBranchLenMm + " mm braceD=" + catSup.stats.braceDiameterMm +
+    " mm pillars=" + JSON.stringify(catSup.stats.pillarDiameterRangeMm)
 );
 
 console.log("\nSUMMARY: " + pass + " PASS, " + fail + " FAIL");

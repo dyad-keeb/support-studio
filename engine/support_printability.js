@@ -162,7 +162,7 @@ export function buildDiagonalBraces({
   raftZTop = 0.8,
   minClearanceMm = 0.6,
   noTouchClearanceMm = 0.6,
-  braceDiameterMm = 1.0,
+  braceDiameterMm = 0.70,
   braceSpacingZMm = 10.0,
   braceMaxSpanMm = 26.0,
   maxNeighbors = 2,
@@ -219,7 +219,7 @@ export function buildDiagonalBraces({
         const dxy0 = Math.hypot(pB0[0] - pA0[0], pB0[1] - pA0[1]);
         // Required vertical span for >= 47.2 deg diagonal (strictly >= 45 deg)
         const minDz = Math.max(4.5, dxy0 * 1.08);
-        const desiredDz = Math.max(minDz, Math.min(braceSpacingZMm * 1.35, dxy0 * 1.28));
+        const desiredDz = Math.max(minDz, braceSpacingZMm);
         let zNext = z + desiredDz;
         if (zNext > zMax) {
           // Only fit a final bay if remaining height still gives >= 47 deg

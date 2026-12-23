@@ -219,13 +219,15 @@ function reinforceOrganizedOptions(prevOpts, dominantMode, level = 1) {
     next.heavyTipDiameterMm = Math.min(0.75, Number(((next.heavyTipDiameterMm ?? 0.58) + 0.08).toFixed(3)));
     next.criticalTipDiameterMm = Math.min(0.75, Number(((next.criticalTipDiameterMm ?? 0.48) + 0.08).toFixed(3)));
     next.tipSpacingMm = Math.max(3.8, Number(((next.tipSpacingMm ?? 5.5) * 0.88).toFixed(2)));
-    next.trunkDiameterMm = Math.min(2.85, Number(((next.trunkDiameterMm ?? 2.10) + 0.20).toFixed(2)));
-    next.neckDiameterMm = Math.min(1.45, Number(((next.neckDiameterMm ?? 0.90) + 0.14).toFixed(2)));
+    next.autoGradePillarDiameters = false;
+    next.trunkDiameterMm = Math.min(2.40, Number(((next.trunkDiameterMm ?? 1.40) + 0.20).toFixed(2)));
+    next.neckDiameterMm = Math.min(1.30, Number(((next.neckDiameterMm ?? 0.78) + 0.14).toFixed(2)));
     action = "Reinforced graded bay tips & pillars for " + failureModeLabel(dominantMode) + " (tip " + next.tipDiameterMm.toFixed(2) + " mm, spacing " + next.tipSpacingMm.toFixed(1) + " mm)";
   } else if (dominantMode === "neck_bending" || dominantMode === "neck_buckle" || dominantMode === "hinge_rocking" || dominantMode === "hinge_rock" || dominantMode === "tip_deflection") {
-    next.neckDiameterMm = Math.min(1.50, Number(((next.neckDiameterMm ?? 0.90) + 0.16).toFixed(2)));
-    next.trunkDiameterMm = Math.min(2.95, Number(((next.trunkDiameterMm ?? 2.10) + 0.25).toFixed(2)));
-    next.braceDiameterMm = Math.min(1.40, Number(((next.braceDiameterMm ?? 0.95) + 0.15).toFixed(2)));
+    next.autoGradePillarDiameters = false;
+    next.neckDiameterMm = Math.min(1.35, Number(((next.neckDiameterMm ?? 0.78) + 0.16).toFixed(2)));
+    next.trunkDiameterMm = Math.min(2.40, Number(((next.trunkDiameterMm ?? 1.40) + 0.22).toFixed(2)));
+    next.braceDiameterMm = Math.min(1.20, Number(((next.braceDiameterMm ?? 0.70) + 0.15).toFixed(2)));
     next.tipDiameterMm = Math.min(0.68, Number(((next.tipDiameterMm ?? 0.45) + 0.07).toFixed(3)));
     next.tipSpacingMm = Math.max(3.8, Number(((next.tipSpacingMm ?? 5.5) * 0.88).toFixed(2)));
     next.enableDashedBlades = true;
@@ -241,7 +243,8 @@ function reinforceOrganizedOptions(prevOpts, dominantMode, level = 1) {
     action = "Strengthened raft & base blades for Base adhesion (raft " + next.raftThicknessMm.toFixed(1) + " mm, blade " + next.bladeThicknessMm.toFixed(2) + " mm)";
   } else {
     next.tipDiameterMm = Math.min(0.68, Number(((next.tipDiameterMm ?? 0.45) + 0.06 * level).toFixed(3)));
-    next.trunkDiameterMm = Math.min(2.85, Number(((next.trunkDiameterMm ?? 2.10) + 0.18).toFixed(2)));
+    next.autoGradePillarDiameters = false;
+    next.trunkDiameterMm = Math.min(2.40, Number(((next.trunkDiameterMm ?? 1.40) + 0.18).toFixed(2)));
     action = "Global organized bay reinforcement (trunk " + next.trunkDiameterMm.toFixed(2) + " mm)";
   }
 
@@ -327,6 +330,7 @@ export function optimizeToTargetConfidence(input = {}) {
   const baseTopoOpts = supportEngine === "organized"
     ? {
         ...DEFAULT_SUPPORT_OPTIONS,
+        autoGradePillarDiameters: true,
         plateBounds: pbCopy,
         calibration: cal,
         overhangAngleDeg: Number(input.overhangAngleDeg ?? 45),

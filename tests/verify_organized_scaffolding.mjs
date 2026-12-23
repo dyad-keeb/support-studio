@@ -331,5 +331,46 @@ check(
   "d45 & cat watertight + printability PASS"
 );
 
+// ================================================================= Slim mechanics sizing & <= 10 mm span cap
+check(
+  "slim_height_graded_pillar_diameters",
+  (() => {
+    const dShort = d45Res.trunks.filter((t) => t.heightMm < 25).map((t) => t.diameterMm);
+    const dMid = d45Res.trunks.filter((t) => t.heightMm >= 25 && t.heightMm < 60).map((t) => t.diameterMm);
+    const dTall = d45Res.trunks.filter((t) => t.heightMm >= 60).map((t) => t.diameterMm);
+    const okS = dShort.length > 0 && dShort.every((d) => d >= 1.18 && d <= 1.52);
+    const okM = dMid.length > 0 && dMid.every((d) => d >= 1.38 && d <= 1.72);
+    const okT = dTall.length > 0 && dTall.every((d) => d >= 1.58 && d <= 2.00);
+    return okS && okM && okT;
+  })(),
+  "range=" + JSON.stringify(d45Res.stats.pillarDiameterRangeMm)
+);
+check(
+  "slim_explicit_trunk_diameter_override",
+  (() => {
+    const ov = generateSupports({ positions: flatBox }, { bladeMode: "off", trunkDiameterMm: 1.95 });
+    return ov.trunks.length > 0 && ov.trunks.every((t) => Math.abs(t.diameterMm - 1.95) < 1e-4);
+  })(),
+  "explicit trunkDiameterMm=1.95 honored"
+);
+check(
+  "slim_cross_tie_diameter_0p70",
+  [ovRes, d45Res, catRes].every((r) =>
+    Math.abs(r.stats.braceDiameterMm - 0.7) < 1e-4 &&
+    r.braces.length > 0 &&
+    r.braces.every((b) => Math.abs(b.diameterMm - 0.7) < 1e-4)
+  ),
+  "braceDiam=" + [ovRes, d45Res, catRes].map((r) => r.stats.braceDiameterMm).join("/") + " mm"
+);
+check(
+  "slim_tip_branch_span_le_10mm",
+  [fbRes, ovRes, d45Res, catRes].every((r) => {
+    const tipBrs = r.branches.filter((b) => b.kind !== "blade_feed" && b.bladeId === undefined);
+    const maxLen = tipBrs.reduce((m, b) => Math.max(m, Math.hypot(b.x1 - b.x0, b.y1 - b.y0, b.z1 - b.z0)), 0);
+    return maxLen <= 10.05 && r.stats.maxTipBranchLenMm <= 10.05;
+  }),
+  "maxTipBranch(fb/ov/d45/cat)=" + [fbRes, ovRes, d45Res, catRes].map((r) => r.stats.maxTipBranchLenMm).join("/") + " mm"
+);
+
 console.log("\nSUMMARY: " + pass + " PASS, " + fail + " FAIL");
 process.exit(fail > 0 ? 1 : 0);
