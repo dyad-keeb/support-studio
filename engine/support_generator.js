@@ -19,6 +19,9 @@ import {
   auditNotchedBlades,
 } from "./notched_blade.js";
 import {
+  detectSliceTips,
+} from "./slice_tips.js";
+import {
   DEFAULT_DIMPLE_OPTIONS,
   planSubflushDimples,
   reconcileDimpleCarving,
@@ -39,6 +42,7 @@ export const CLASS_CRITICAL_EDGE = 4;
 export const DEFAULT_SUPPORT_OPTIONS = Object.freeze({
   plateBounds: Object.freeze({ minX: 0, maxX: 233, minY: 0, maxY: 142 }),
   overhangAngleDeg: 45,
+  enableSliceTips: true,
   // Tip and strut diameters (mm)
   tipDiameterMm: 0.45,
   aestheticTipDiameterMm: 0.30,
@@ -697,9 +701,19 @@ function detectContactsAndLowestEdges(grid, opts) {
       }
     }
     c.isIsland = isIsland;
+    c.source = "surface_overhang";
     if (isIsland) c.score += 20;
     if (c.tag === CLASS_AESTHETIC && !isIsland && c.nz > -0.82) {
       c.skip = true;
+    }
+  }
+
+  let sliceMeta = null;
+  if (opts.enableSliceTips !== false) {
+    const sliceRes = detectSliceTips(grid, opts);
+    sliceMeta = sliceRes.meta;
+    for (let i = 0; i < sliceRes.candidates.length; i++) {
+      rawCands.push(sliceRes.candidates[i]);
     }
   }
 
@@ -749,6 +763,8 @@ function detectContactsAndLowestEdges(grid, opts) {
       nx: c.nx, ny: c.ny, nz: c.nz,
       tag: c.tag,
       isIsland: c.isIsland,
+      source: c.source || "surface_overhang",
+      sliceIndex: c.sliceIndex !== undefined ? c.sliceIndex : -1,
       tipDiameterMm,
       spacing,
       faceIndex: c.t,
@@ -756,7 +772,7 @@ function detectContactsAndLowestEdges(grid, opts) {
     });
   }
 
-  return { tips, bladeEdges };
+  return { tips, bladeEdges, sliceMeta };
 }
 
 // ------------------------------------------------------------------ Window Cutout Tie Detection
@@ -855,7 +871,7 @@ export function generateSupports(partMesh, userOptions = {}) {
   const grid = buildPartSpatialGrid(positions, tags, 3.0);
 
   // 1. Detect candidate contacts and lowest-edge dashed blades
-  const { tips, bladeEdges } = detectContactsAndLowestEdges(grid, opts);
+  const { tips, bladeEdges, sliceMeta } = detectContactsAndLowestEdges(grid, opts);
 
   // 2. Plan subflush recessed dimples STRICTLY on Mating / Dimple faces
   const dimplePlan = planSubflushDimples(grid, tips, opts);
@@ -1453,6 +1469,7 @@ export function generateSupports(partMesh, userOptions = {}) {
     printability,
     bladeAudit,
     dimpleAudit,
+    sliceTips: sliceMeta,
     triCount: mb.triCount,
     roots,
     trunks,
@@ -1473,6 +1490,10 @@ export function generateSupports(partMesh, userOptions = {}) {
       trunkCount: trunks.length,
       branchCount: branches.length,
       tipCount: connectedTips.length,
+      sliceCount: sliceMeta ? sliceMeta.sliceCount : 0,
+      sliceIslandCount: sliceMeta ? sliceMeta.islandComponentCount : 0,
+      sliceOverhangTipCount: connectedTips.filter((t) => t.source === "slice_overhang").length,
+      sliceIslandTipCount: connectedTips.filter((t) => t.source === "slice_island").length,
       redundantTipCount: redundantTips.length,
       bladeCount: bladeEdges.length,
       bladeToothCount: bladeAudit.totalTeeth,

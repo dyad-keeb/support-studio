@@ -1,0 +1,613 @@
+// slice_tips.js - Pure-JS Z-slice island and overhang tip detector
+// Zero-dependency typed-array ES module runnable in Browser Web Workers and Node.
+// Coordinates: printer frame (+X right / long axis, +Y back / short axis, Z up, Z = 0 build plate).
+
+const DEG = Math.PI / 180;
+const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+
+const CLASS_NO_TOUCH = 1;
+const CLASS_AESTHETIC = 2;
+const CLASS_DIMPLE_ALLOWED = 3;
+const CLASS_CRITICAL_EDGE = 4;
+
+/**
+ * Compute exact Z intersection of vertical line (px, py) with triangle t if (px, py)
+ * lies inside the triangle's XY projection (with small barycentric tolerance).
+ * Returns z or null if outside or near-vertical.
+ */
+function verticalHitTriangleZ(positions, t, px, py) {
+  const b = t * 9;
+  const ax = positions[b], ay = positions[b + 1], az = positions[b + 2];
+  const bx = positions[b + 3], by = positions[b + 4], bz = positions[b + 5];
+  const cx = positions[b + 6], cy = positions[b + 7], cz = positions[b + 8];
+  const v0x = cx - ax, v0y = cy - ay;
+  const v1x = bx - ax, v1y = by - ay;
+  const v2x = px - ax, v2y = py - ay;
+  const denom = v0x * v1y - v1x * v0y;
+  if (Math.abs(denom) < 1e-9) return null;
+  const inv = 1 / denom;
+  const u = (v2x * v1y - v1x * v2y) * inv;
+  const v = (v0x * v2y - v2x * v0y) * inv;
+  if (u < -1e-3 || v < -1e-3 || u + v > 1.001) return null;
+  return az + u * (cz - az) + v * (bz - az);
+}
+
+/**
+ * Compute unit normal for triangle t. Returns null if degenerate.
+ */
+function triNormal(positions, t) {
+  const b = t * 9;
+  const ux = positions[b + 3] - positions[b];
+  const uy = positions[b + 4] - positions[b + 1];
+  const uz = positions[b + 5] - positions[b + 2];
+  const vx = positions[b + 6] - positions[b];
+  const vy = positions[b + 7] - positions[b + 1];
+  const vz = positions[b + 8] - positions[b + 2];
+  const nx = uy * vz - uz * vy;
+  const ny = uz * vx - ux * vz;
+  const nz = ux * vy - uy * vx;
+  const len = Math.hypot(nx, ny, nz);
+  if (len < 1e-7) return null;
+  return [nx / len, ny / len, nz / len];
+}
+
+/**
+ * Build a circular dilation offset table in grid cells for a given horizontal radius (mm).
+ */
+function buildDiskOffsets(radiusMm, cellMm) {
+  const rCells = Math.max(1, Math.ceil(radiusMm / cellMm));
+  const rLimit = radiusMm + 0.35 * cellMm;
+  const offsets = [];
+  for (let dy = -rCells; dy <= rCells; dy++) {
+    for (let dx = -rCells; dx <= rCells; dx++) {
+      if (Math.hypot(dx, dy) * cellMm <= rLimit) {
+        offsets.push(dx, dy);
+      }
+    }
+  }
+  return new Int32Array(offsets);
+}
+
+/**
+ * Detect unsupported Z-slice islands and >= overhangAngleDeg overhang contours.
+ *
+ * Returns {
+ *   candidates: Array<{ t, mx, my, mz, nx, ny, nz, tag, score, isIsland, source }>,
+ *   meta: { method, sliceCount, sliceStepMm, cellMm, islandComponentCount, overhangCellCount,
+ *           sliceIslandTips, sliceOverhangTips, runtimeMs }
+ * }
+ */
+export function detectSliceTips(grid, opts = {}) {
+  const t0 = now();
+  const { positions, tags, nTris, bounds } = grid;
+  const overhangAngleDeg = Number(opts.overhangAngleDeg ?? 45);
+  const overhangSin = Math.sin(overhangAngleDeg * DEG);
+  const overhangTan = Math.max(0.25, Math.tan(overhangAngleDeg * DEG));
+  const minSupportZ = Number(opts.minSliceSupportZMm ?? 1.2);
+  const { minX, maxX, minY, maxY, minZ, maxZ } = bounds;
+
+  const spanX = Math.max(1.0, maxX - minX);
+  const spanY = Math.max(1.0, maxY - minY);
+  const spanZ = Math.max(0.5, maxZ - minZ);
+
+  const cellMm = Number(opts.sliceCellMm ?? Math.max(1.0, Math.min(2.0, Math.max(spanX, spanY) / 110)));
+  const dz = Number(opts.sliceStepMm ?? Math.max(0.6, Math.min(1.1, spanZ / 85)));
+  const sliceCount = Math.max(1, Math.min(140, Math.ceil(spanZ / dz)));
+  const actualDz = spanZ / sliceCount;
+
+  const nx = Math.max(2, Math.ceil(spanX / cellMm) + 2);
+  const ny = Math.max(2, Math.ceil(spanY / cellMm) + 2);
+  const gridN = nx * ny;
+  const ox = minX - 0.5 * cellMm;
+  const oy = minY - 0.5 * cellMm;
+
+  // Bucket triangles by their starting slice index for O(total spanned slices) traversal.
+  // Also collect eligible downward-facing triangles into slice bands for exact surface mapping.
+  const startCounts = new Int32Array(sliceCount);
+  const triS0 = new Int32Array(nTris);
+  const triS1 = new Int32Array(nTris);
+  const triActive = new Uint8Array(nTris);
+
+  // Downward-face lookup buckets per slice (coarse XY cell -> array of triangle indices)
+  const mapStep = Math.max(cellMm * 1.5, 2.2);
+  const mnx = Math.max(1, Math.ceil(spanX / mapStep) + 1);
+  const mny = Math.max(1, Math.ceil(spanY / mapStep) + 1);
+  const downTris = [];
+  const downNormals = [];
+  const downTags = [];
+  const downSlices = Array.from({ length: sliceCount }, () => []);
+
+  for (let t = 0; t < nTris; t++) {
+    const b = t * 9;
+    const az = positions[b + 2], bz = positions[b + 5], cz = positions[b + 8];
+    const zLo = Math.min(az, bz, cz);
+    const zHi = Math.max(az, bz, cz);
+
+    // Half-integer slice planes: z(s) = minZ + (s + 0.5) * actualDz
+    let s0 = Math.floor((zLo - minZ) / actualDz + 0.5);
+    let s1 = Math.floor((zHi - minZ) / actualDz - 0.5);
+    if (s0 < 0) s0 = 0;
+    if (s1 >= sliceCount) s1 = sliceCount - 1;
+    if (s0 <= s1) {
+      triActive[t] = 1;
+      triS0[t] = s0;
+      triS1[t] = s1;
+      startCounts[s0]++;
+    }
+
+    const tag = tags ? tags[t] : 0;
+    if (tag === CLASS_NO_TOUCH) continue;
+    if (zHi < minSupportZ - 0.3) continue;
+
+    const nrm = triNormal(positions, t);
+    if (!nrm) continue;
+    const nrz = nrm[2];
+    let eligible = false;
+    if (tag === CLASS_CRITICAL_EDGE) {
+      eligible = nrz <= -0.15;
+    } else if (tag === CLASS_DIMPLE_ALLOWED) {
+      eligible = nrz <= -0.50;
+    } else if (tag === CLASS_AESTHETIC) {
+      eligible = nrz <= -Math.max(overhangSin, 0.72);
+    } else {
+      eligible = nrz <= -overhangSin;
+    }
+    if (!eligible) continue;
+
+    const idx = downTris.length;
+    downTris.push(t);
+    downNormals.push(nrm);
+    downTags.push(tag);
+    // Register in slice(s) covering zLo..zHi (with 1-slice cushion upward so bottom flats map cleanly)
+    let ds0 = Math.max(0, Math.floor((zLo - minZ) / actualDz));
+    let ds1 = Math.min(sliceCount - 1, Math.floor((zHi - minZ) / actualDz) + 1);
+    for (let s = ds0; s <= ds1; s++) downSlices[s].push(idx);
+  }
+
+  // Build CSR list of triangles starting at each slice
+  const startOff = new Int32Array(sliceCount + 1);
+  for (let s = 0; s < sliceCount; s++) startOff[s + 1] = startOff[s] + startCounts[s];
+  const startTris = new Int32Array(startOff[sliceCount]);
+  const writePtr = Int32Array.from(startOff);
+  for (let t = 0; t < nTris; t++) {
+    if (!triActive[t]) continue;
+    startTris[writePtr[triS0[t]]++] = t;
+  }
+
+  // Helper: map a slice point (px, py, sliceZ) onto the closest eligible downward face
+  // near slice s. Handles both small organic triangles and large planar CAD triangles.
+  const downCellMap = new Map();
+
+  function registerDownGridForSlice(s) {
+    downCellMap.clear();
+    const list = downSlices[s];
+    for (let i = 0; i < list.length; i++) {
+      const di = list[i];
+      const t = downTris[di];
+      const b = t * 9;
+      const ax = positions[b], ay = positions[b + 1];
+      const bx = positions[b + 3], by = positions[b + 4];
+      const cx = positions[b + 6], cy = positions[b + 7];
+      const ix0 = Math.max(0, Math.floor((Math.min(ax, bx, cx) - minX) / mapStep));
+      const ix1 = Math.min(mnx - 1, Math.floor((Math.max(ax, bx, cx) - minX) / mapStep));
+      const iy0 = Math.max(0, Math.floor((Math.min(ay, by, cy) - minY) / mapStep));
+      const iy1 = Math.min(mny - 1, Math.floor((Math.max(ay, by, cy) - minY) / mapStep));
+      // Cap very large triangles to avoid huge fill counts (still indexed tightly over bbox)
+      const capX = Math.min(ix1, ix0 + 80);
+      const capY = Math.min(iy1, iy0 + 80);
+      for (let iy = iy0; iy <= capY; iy++) {
+        const rowBase = iy * mnx;
+        for (let ix = ix0; ix <= capX; ix++) {
+          const key = rowBase + ix;
+          let arr = downCellMap.get(key);
+          if (!arr) { arr = []; downCellMap.set(key, arr); }
+          arr.push(di);
+        }
+      }
+    }
+  }
+
+  function mapPointToDownSurface(px, py, sliceZ, s) {
+    const ix = Math.max(0, Math.min(mnx - 1, Math.floor((px - minX) / mapStep)));
+    const iy = Math.max(0, Math.min(mny - 1, Math.floor((py - minY) / mapStep)));
+
+    let bestDi = -1;
+    let bestZ = sliceZ;
+    let bestD = Infinity;
+    let bestExact = false;
+
+    const searchR = 1;
+    for (let dy = -searchR; dy <= searchR; dy++) {
+      const yy = iy + dy;
+      if (yy < 0 || yy >= mny) continue;
+      for (let dx = -searchR; dx <= searchR; dx++) {
+        const xx = ix + dx;
+        if (xx < 0 || xx >= mnx) continue;
+        const arr = downCellMap.get(yy * mnx + xx);
+        if (!arr) continue;
+        for (let k = 0; k < arr.length; k++) {
+          const di = arr[k];
+          const t = downTris[di];
+          const hz = verticalHitTriangleZ(positions, t, px, py);
+          if (hz !== null && hz >= minSupportZ - 0.15 && Math.abs(hz - sliceZ) <= actualDz * 1.65) {
+            const d = Math.abs(hz - sliceZ);
+            const tag = downTags[di];
+            const scoreD = d - (tag === CLASS_CRITICAL_EDGE ? 0.4 : 0) - (tag === CLASS_DIMPLE_ALLOWED ? 0.2 : 0);
+            if (!bestExact || scoreD < bestD) {
+              bestExact = true;
+              bestD = scoreD;
+              bestDi = di;
+              bestZ = hz;
+            }
+          } else if (!bestExact) {
+            const b = t * 9;
+            const mx = (positions[b] + positions[b + 3] + positions[b + 6]) / 3;
+            const my = (positions[b + 1] + positions[b + 4] + positions[b + 7]) / 3;
+            const mz = (positions[b + 2] + positions[b + 5] + positions[b + 8]) / 3;
+            if (mz < minSupportZ - 0.1) continue;
+            const d = Math.hypot(mx - px, my - py) + Math.abs(mz - sliceZ) * 0.8;
+            if (d < cellMm * 2.6 + actualDz && d < bestD) {
+              bestD = d;
+              bestDi = di;
+              bestZ = mz;
+            }
+          }
+        }
+      }
+    }
+
+    if (bestDi < 0) return null;
+    const t = downTris[bestDi];
+    const nrm = downNormals[bestDi];
+    const tag = downTags[bestDi];
+    const hz = bestExact ? bestZ : Math.max(minSupportZ, bestZ);
+    return {
+      t,
+      mx: px,
+      my: py,
+      mz: hz,
+      nx: nrm[0],
+      ny: nrm[1],
+      nz: nrm[2],
+      tag,
+    };
+  }
+
+  // Sweep Z slices upward maintaining active triangle list
+  const overhangRadiusMm = actualDz / overhangTan;
+  const overhangOffsets = buildDiskOffsets(overhangRadiusMm, cellMm);
+  const islandTouchOffsets = buildDiskOffsets(Math.max(cellMm * 1.15, overhangRadiusMm * 0.75), cellMm);
+
+  let prev = new Uint8Array(gridN);
+  let cur = new Uint8Array(gridN);
+  const supported = new Uint8Array(gridN);
+  const touchPrev = new Uint8Array(gridN);
+  const compVisited = new Uint8Array(gridN);
+  const islandMask = new Uint8Array(gridN);
+  const bfsQueue = new Int32Array(gridN);
+  const rowXs = Array.from({ length: ny }, () => []);
+  const activeTris = [];
+
+  const candMap = new Map();
+  const dedupStep = Math.max(1.8, Math.min(2.6, cellMm * 1.8));
+  const dnx = Math.max(1, Math.ceil(spanX / dedupStep) + 1);
+  const dny = Math.max(1, Math.ceil(spanY / dedupStep) + 1);
+
+  let islandComponentCount = 0;
+  let overhangCellCount = 0;
+  let sliceIslandTips = 0;
+  let sliceOverhangTips = 0;
+
+  const pushCandidate = (c) => {
+    const vix = Math.max(0, Math.floor((c.mx - minX) / dedupStep));
+    const viy = Math.max(0, Math.floor((c.my - minY) / dedupStep));
+    const viz = Math.max(0, Math.floor((c.mz - minZ) / Math.max(1.4, actualDz * 1.5)));
+    const key = ((viz * dny + viy) * dnx + vix) * 8 + c.tag;
+    const prevC = candMap.get(key);
+    if (!prevC || c.score > prevC.score) {
+      candMap.set(key, c);
+      return !prevC;
+    }
+    return false;
+  };
+
+  for (let s = 0; s < sliceCount; s++) {
+    const z = minZ + (s + 0.5) * actualDz;
+
+    // Add newly starting triangles
+    const so0 = startOff[s], so1 = startOff[s + 1];
+    for (let k = so0; k < so1; k++) activeTris.push(startTris[k]);
+
+    // Compact finished triangles and intersect active triangles with plane z
+    for (let iy = 0; iy < ny; iy++) rowXs[iy].length = 0;
+
+    let writeIdx = 0;
+    for (let i = 0; i < activeTris.length; i++) {
+      const t = activeTris[i];
+      if (triS1[t] < s) continue;
+      activeTris[writeIdx++] = t;
+
+      const b = t * 9;
+      const ax = positions[b], ay = positions[b + 1], az = positions[b + 2];
+      const bx = positions[b + 3], by = positions[b + 4], bz = positions[b + 5];
+      const cx = positions[b + 6], cy = positions[b + 7], cz = positions[b + 8];
+
+      let hCount = 0;
+      let hx0 = 0, hy0 = 0, hx1 = 0, hy1 = 0;
+
+      if ((az < z) !== (bz < z)) {
+        const u = (z - az) / (bz - az);
+        hx0 = ax + u * (bx - ax); hy0 = ay + u * (by - ay); hCount = 1;
+      }
+      if ((bz < z) !== (cz < z)) {
+        const u = (z - bz) / (cz - bz);
+        const ix = bx + u * (cx - bx), iy = by + u * (cy - by);
+        if (hCount === 0) { hx0 = ix; hy0 = iy; hCount = 1; }
+        else { hx1 = ix; hy1 = iy; hCount = 2; }
+      }
+      if (hCount < 2 && (cz < z) !== (az < z)) {
+        const u = (z - cz) / (az - cz);
+        const ix = cx + u * (ax - cx), iy = cy + u * (ay - cy);
+        if (hCount === 0) { hx0 = ix; hy0 = iy; hCount = 1; }
+        else { hx1 = ix; hy1 = iy; hCount = 2; }
+      }
+      if (hCount < 2) continue;
+      if (Math.abs(hy1 - hy0) < 1e-7) continue;
+
+      const yMin = hy0 < hy1 ? hy0 : hy1;
+      const yMax = hy0 < hy1 ? hy1 : hy0;
+      let r0 = Math.ceil((yMin - oy) / cellMm - 0.5);
+      let r1 = Math.floor((yMax - oy) / cellMm - 0.5);
+      if (r0 < 0) r0 = 0;
+      if (r1 >= ny) r1 = ny - 1;
+      const invDy = 1 / (hy1 - hy0);
+      for (let ry = r0; ry <= r1; ry++) {
+        const py = oy + (ry + 0.5) * cellMm;
+        if ((hy0 < py) !== (hy1 < py)) {
+          const ix = hx0 + (py - hy0) * invDy * (hx1 - hx0);
+          rowXs[ry].push(ix);
+        }
+      }
+    }
+    activeTris.length = writeIdx;
+
+    // Rasterize filled interior using scanline even-odd parity
+    cur.fill(0);
+    for (let ry = 0; ry < ny; ry++) {
+      const xs = rowXs[ry];
+      if (xs.length < 2) continue;
+      if (xs.length === 2) {
+        if (xs[0] > xs[1]) { const tmp = xs[0]; xs[0] = xs[1]; xs[1] = tmp; }
+      } else {
+        xs.sort((a, b) => a - b);
+      }
+      const rowBase = ry * nx;
+      for (let k = 0; k + 1 < xs.length; k += 2) {
+        const xA = xs[k], xB = xs[k + 1];
+        if (xB - xA < 1e-5) continue;
+        let c0 = Math.ceil((xA - ox) / cellMm - 0.5);
+        let c1 = Math.floor((xB - ox) / cellMm - 0.5);
+        if (c0 < 0) c0 = 0;
+        if (c1 >= nx) c1 = nx - 1;
+        for (let cx = c0; cx <= c1; cx++) cur[rowBase + cx] = 1;
+      }
+    }
+
+    // Only detect supports above minSupportZ
+    if (z >= minSupportZ && downSlices[s].length > 0) {
+      // Dilate previous slice for overhang support and island connectivity
+      supported.fill(0);
+      touchPrev.fill(0);
+      if (s > 0) {
+        const nOff = overhangOffsets.length;
+        const nTouch = islandTouchOffsets.length;
+        for (let ry = 0; ry < ny; ry++) {
+          const rowBase = ry * nx;
+          for (let cx = 0; cx < nx; cx++) {
+            if (!prev[rowBase + cx]) continue;
+            for (let oi = 0; oi < nOff; oi += 2) {
+              const xx = cx + overhangOffsets[oi];
+              const yy = ry + overhangOffsets[oi + 1];
+              if (xx >= 0 && xx < nx && yy >= 0 && yy < ny) {
+                supported[yy * nx + xx] = 1;
+              }
+            }
+            for (let oi = 0; oi < nTouch; oi += 2) {
+              const xx = cx + islandTouchOffsets[oi];
+              const yy = ry + islandTouchOffsets[oi + 1];
+              if (xx >= 0 && xx < nx && yy >= 0 && yy < ny) {
+                touchPrev[yy * nx + xx] = 1;
+              }
+            }
+          }
+        }
+      }
+
+      // First find connected components of cur that have ZERO overlap with touchPrev (true islands)
+      compVisited.fill(0);
+      let sliceHasUnsupported = false;
+      islandMask.fill(0);
+      const islandSamples = [];
+      const overhangSamples = [];
+
+      for (let ry = 0; ry < ny; ry++) {
+        const rowBase = ry * nx;
+        for (let cx = 0; cx < nx; cx++) {
+          const idx = rowBase + cx;
+          if (!cur[idx] || supported[idx]) continue;
+          sliceHasUnsupported = true;
+          overhangCellCount++;
+
+          if (!compVisited[idx]) {
+            // BFS over the entire slice region (cur) connected to idx
+            let qh = 0, qt = 0;
+            let touches = false;
+            let sumX = 0, sumY = 0;
+            let minIx = cx, maxIx = cx, minIy = ry, maxIy = ry;
+            compVisited[idx] = 1;
+            bfsQueue[qt++] = idx;
+            while (qh < qt) {
+              const p = bfsQueue[qh++];
+              const py = Math.floor(p / nx);
+              const px = p - py * nx;
+              sumX += px;
+              sumY += py;
+              if (px < minIx) minIx = px;
+              if (px > maxIx) maxIx = px;
+              if (py < minIy) minIy = py;
+              if (py > maxIy) maxIy = py;
+              if (touchPrev[p]) touches = true;
+
+              for (let dy = -1; dy <= 1; dy++) {
+                const yy = py + dy;
+                if (yy < 0 || yy >= ny) continue;
+                const nb = yy * nx;
+                for (let dx = -1; dx <= 1; dx++) {
+                  if (dx === 0 && dy === 0) continue;
+                  const xx = px + dx;
+                  if (xx < 0 || xx >= nx) continue;
+                  const ni = nb + xx;
+                  if (cur[ni] && !compVisited[ni]) {
+                    compVisited[ni] = 1;
+                    bfsQueue[qt++] = ni;
+                  }
+                }
+              }
+            }
+
+            if (!touches) {
+              islandComponentCount++;
+              for (let qi = 0; qi < qt; qi++) islandMask[bfsQueue[qi]] = 1;
+              // Always sample island centroid (or nearest occupied cell to centroid)
+              const centX = ox + (sumX / qt + 0.5) * cellMm;
+              const centY = oy + (sumY / qt + 0.5) * cellMm;
+              islandSamples.push({ x: centX, y: centY, compCells: qt });
+
+              // For large floating islands (e.g. flat CAD bottom faces), also sample boundary corners/rows
+              const wCells = maxIx - minIx + 1;
+              const hCells = maxIy - minIy + 1;
+              if (qt >= 6 && (wCells >= 3 || hCells >= 3)) {
+                const stride = Math.max(2, Math.round(3.0 / cellMm));
+                for (let qi = 0; qi < qt; qi++) {
+                  const p = bfsQueue[qi];
+                  const py = Math.floor(p / nx);
+                  const px = p - py * nx;
+                  const isBoundary =
+                    px === 0 || !cur[p - 1] ||
+                    px === nx - 1 || !cur[p + 1] ||
+                    py === 0 || !cur[p - nx] ||
+                    py === ny - 1 || !cur[p + nx];
+                  if ((px - minIx) % stride === 0 && (py - minIy) % stride === 0) {
+                    islandSamples.push({
+                      x: ox + (px + 0.5) * cellMm,
+                      y: oy + (py + 0.5) * cellMm,
+                      compCells: qt,
+                      isBoundary,
+                    });
+                  } else if (isBoundary && ((px + py) % Math.max(2, stride) === 0)) {
+                    islandSamples.push({
+                      x: ox + (px + 0.5) * cellMm,
+                      y: oy + (py + 0.5) * cellMm,
+                      compCells: qt,
+                      isBoundary: true,
+                    });
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (sliceHasUnsupported) {
+        // Collect overhang boundary cells (unsupported and not already in an island component)
+        const stride = Math.max(1, Math.round(2.5 / cellMm));
+        for (let ry = 0; ry < ny; ry++) {
+          const rowBase = ry * nx;
+          for (let cx = 0; cx < nx; cx++) {
+            const idx = rowBase + cx;
+            if (!cur[idx] || supported[idx] || islandMask[idx]) continue;
+            const isBoundary =
+              cx === 0 || !cur[idx - 1] ||
+              cx === nx - 1 || !cur[idx + 1] ||
+              ry === 0 || !cur[idx - nx] ||
+              ry === ny - 1 || !cur[idx + nx];
+            if (isBoundary || (cx % stride === 0 && ry % stride === 0)) {
+              overhangSamples.push({
+                x: ox + (cx + 0.5) * cellMm,
+                y: oy + (ry + 0.5) * cellMm,
+                isBoundary,
+              });
+            }
+          }
+        }
+
+        if (islandSamples.length || overhangSamples.length) {
+          registerDownGridForSlice(s);
+
+          for (let i = 0; i < islandSamples.length; i++) {
+            const smp = islandSamples[i];
+            const mapped = mapPointToDownSurface(smp.x, smp.y, z, s);
+            if (!mapped) continue;
+            if (mapped.tag === CLASS_AESTHETIC && mapped.nz > -0.82) {
+              // True island still gets supported if downward-facing
+            }
+            const score =
+              35 - mapped.nz * 10 - (mapped.mz - minZ) * 0.05 +
+              (smp.isBoundary ? 2.5 : 0) +
+              (mapped.tag === CLASS_CRITICAL_EDGE ? 8 : 0) +
+              (mapped.tag === CLASS_DIMPLE_ALLOWED ? 4 : 0);
+            const added = pushCandidate({
+              ...mapped,
+              score,
+              isIsland: true,
+              source: "slice_island",
+              sliceIndex: s,
+              sliceZ: z,
+            });
+            if (added) sliceIslandTips++;
+          }
+
+          for (let i = 0; i < overhangSamples.length; i++) {
+            const smp = overhangSamples[i];
+            const mapped = mapPointToDownSurface(smp.x, smp.y, z, s);
+            if (!mapped) continue;
+            if (mapped.tag === CLASS_AESTHETIC && mapped.nz > -0.82) continue;
+            const score =
+              10 - mapped.nz * 10 - (mapped.mz - minZ) * 0.05 +
+              (smp.isBoundary ? 2.0 : 0) +
+              (mapped.tag === CLASS_CRITICAL_EDGE ? 8 : 0) +
+              (mapped.tag === CLASS_DIMPLE_ALLOWED ? 4 : 0);
+            const added = pushCandidate({
+              ...mapped,
+              score,
+              isIsland: false,
+              source: "slice_overhang",
+              sliceIndex: s,
+              sliceZ: z,
+            });
+            if (added) sliceOverhangTips++;
+          }
+        }
+      }
+    }
+
+    // Swap prev and cur
+    const tmp = prev; prev = cur; cur = tmp;
+  }
+
+  return {
+    candidates: Array.from(candMap.values()),
+    meta: {
+      method: "z-slice",
+      sliceCount,
+      sliceStepMm: Number(actualDz.toFixed(3)),
+      cellMm: Number(cellMm.toFixed(3)),
+      islandComponentCount,
+      overhangCellCount,
+      sliceIslandTips,
+      sliceOverhangTips,
+      runtimeMs: Number((now() - t0).toFixed(1)),
+    },
+  };
+}

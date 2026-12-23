@@ -1,0 +1,130 @@
+// verify_organized_scaffolding.mjs - Verification for Milestone 2 (Steps 6-10)
+// Pure-JS Node test suite (no browser required).
+
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const webRoot = path.resolve(here, "..");
+
+const { generateSupports } = await import(path.join(webRoot, "engine/support_generator.js"));
+const { runClearanceGate } = await import(path.join(webRoot, "engine/clearance_gate.js"));
+
+let pass = 0;
+let fail = 0;
+const check = (name, ok, detail = "") => {
+  ok ? pass++ : fail++;
+  console.log((ok ? "PASS " : "FAIL ") + name + (detail ? " - " + detail : ""));
+};
+
+function parseSTL(buf) {
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const n = dv.getUint32(80, true);
+  const out = new Float32Array(n * 9);
+  let o = 84;
+  for (let t = 0; t < n; t++) {
+    o += 12;
+    for (let k = 0; k < 9; k++) { out[t * 9 + k] = dv.getFloat32(o, true); o += 4; }
+    o += 2;
+  }
+  return out;
+}
+
+function makeBox(x0, y0, z0, x1, y1, z1) {
+  const v = [
+    [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+    [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+  ];
+  const f = [
+    [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+    [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5],
+    [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7],
+  ];
+  const out = new Float32Array(f.length * 9);
+  f.forEach((tri, i) => tri.forEach((vi, k) => {
+    out[i * 9 + k * 3] = v[vi][0];
+    out[i * 9 + k * 3 + 1] = v[vi][1];
+    out[i * 9 + k * 3 + 2] = v[vi][2];
+  }));
+  return out;
+}
+
+function concatMesh(...arrs) {
+  const len = arrs.reduce((s, a) => s + a.length, 0);
+  const out = new Float32Array(len);
+  let o = 0;
+  for (const a of arrs) { out.set(a, o); o += a.length; }
+  return out;
+}
+
+// Fixtures
+const flatBox = makeBox(80, 50, 10, 120, 80, 22);
+const overhangMesh = concatMesh(
+  makeBox(80, 60, 0, 92, 72, 24),
+  makeBox(80, 60, 18, 122, 72, 24),
+  makeBox(112, 62, 10, 120, 70, 18)
+);
+const d45 = parseSTL(readFileSync(path.join(webRoot, "samples/ripple_case_right_D45_part.stl")));
+const catPath = process.env.CAT_STL || "/workspace/cat_sculpture/grooming_cat_v2_90mm_solid.stl";
+const cat = parseSTL(readFileSync(catPath));
+
+// Run generation
+const fbRes = generateSupports({ positions: flatBox }, { bladeMode: "off" });
+const ovRes = generateSupports({ positions: overhangMesh }, { bladeMode: "off" });
+const d45Res = generateSupports({ positions: d45 }, {});
+const d45Res2 = generateSupports({ positions: d45 }, {});
+const catRes = generateSupports({ positions: cat }, {});
+
+// ================================================================= Step 6: Slice-based tip detection
+check(
+  "step6_slice_meta_exposed",
+  Boolean(d45Res.sliceTips && d45Res.sliceTips.method === "z-slice" && d45Res.sliceTips.sliceCount > 0),
+  JSON.stringify(d45Res.sliceTips)
+);
+check(
+  "step6_flat_box_slice_islands_full_coverage",
+  fbRes.tips.length >= 16 && fbRes.tips.every((t) => t.source === "slice_island" && Math.abs(t.z - 10) < 0.2),
+  "tips=" + fbRes.tips.length + " sources=" + new Set(fbRes.tips.map((t) => t.source)).size
+);
+check(
+  "step6_overhang_prong_catches_island_and_cantilever",
+  ovRes.tips.some((t) => t.source === "slice_island" && t.z < 11) &&
+    ovRes.tips.some((t) => t.source === "slice_overhang" && Math.abs(t.z - 18) < 0.6),
+  "islands=" + ovRes.tips.filter((t) => t.source === "slice_island").length +
+    " overhangs=" + ovRes.tips.filter((t) => t.source === "slice_overhang").length
+);
+check(
+  "step6_d45_uses_slice_tips_and_fast",
+  d45Res.stats.sliceIslandTipCount + d45Res.stats.sliceOverhangTipCount >= 10 && d45Res.stats.runtimeMs < 10000,
+  "tips=" + d45Res.stats.tipCount +
+    " sliceIslands=" + d45Res.stats.sliceIslandTipCount +
+    " sliceOverhangs=" + d45Res.stats.sliceOverhangTipCount +
+    " ms=" + d45Res.stats.runtimeMs
+);
+check(
+  "step6_d45_deterministic_tips",
+  d45Res.tips.length === d45Res2.tips.length &&
+    d45Res.tips.every((t, i) =>
+      Math.abs(t.x - d45Res2.tips[i].x) < 1e-4 &&
+      Math.abs(t.y - d45Res2.tips[i].y) < 1e-4 &&
+      Math.abs(t.z - d45Res2.tips[i].z) < 1e-4
+    ),
+  "tips=" + d45Res.tips.length
+);
+check(
+  "step6_cat_slice_tips_fast",
+  catRes.tips.length >= 4 && catRes.stats.runtimeMs < 5000,
+  "tips=" + catRes.stats.tipCount +
+    " sliceOverhangs=" + catRes.stats.sliceOverhangTipCount +
+    " ms=" + catRes.stats.runtimeMs
+);
+check(
+  "step6_d45_printability_pass",
+  d45Res.printability.printable === true &&
+    runClearanceGate({ positions: d45, tags: null }, d45Res, {}).checks.find((c) => c.id === "printability")?.status === "PASS",
+  "printable=" + d45Res.printability.printable
+);
+
+console.log("\nSUMMARY: " + pass + " PASS, " + fail + " FAIL");
+process.exit(fail > 0 ? 1 : 0);
