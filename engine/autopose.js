@@ -23,6 +23,7 @@ import {
   planNotchedBladeRun,
   bladePeelContacts,
 } from "./notched_blade.js";
+import { detectSuctionCups } from "./cup_detector.js";
 
 const CLASS_NO_TOUCH = 1;
 const CLASS_AESTHETIC = 2;
@@ -978,6 +979,7 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
   const peelMargin = peel.minMargin;
   const firstLayerStart = measureFirstLayerStartMesh(mesh, Math.min(opts.stage3PixelMm, 1.0));
   const supportEstimate = estimateSupportCost(contacts, mesh.bounds.zMin, cand.unsupportedMinima ?? 0);
+  const cupInfo = detectSuctionCups(mesh);
 
   // First-layer start penalty: penalizes long abrupt edge/face starts relative to clean corner starts.
   // Tall parts resting on a flat base (self-supporting) take a lighter face penalty than thin flat plates.
@@ -1012,6 +1014,17 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
     Math.min(16.0, supportEstimate.volumeMm3 * 0.0018) +
     Math.min(10.0, supportEstimate.maxHeightMm * 0.08) +
     Math.min(20.0, supportEstimate.appendageTips * 1.1);
+  // Penalize unvented suction cups / trapped air-resin pockets detected via top-down cavity flood-fill.
+  const cupPenalty =
+    cupInfo.cupCount > 0
+      ? Math.min(
+          280.0,
+          180.0 +
+          cupInfo.cupCount * 40.0 +
+          cupInfo.maxCupVolumeMm3 * 0.005 +
+          cupInfo.maxCupAreaMm2 * 0.03
+        )
+      : 0.0;
 
   // Composite score (higher is better):
   // - Strongly rewards peel margin (especially crossing STOP 1.0x and WARN 3.0x)
@@ -1029,7 +1042,8 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
     heightMm * 0.18 +
     flPenalty +
     minimaPenalty +
-    supportCostPenalty;
+    supportCostPenalty +
+    cupPenalty;
 
   const score = Number((marginScore - penalty).toFixed(2));
 
@@ -1057,6 +1071,12 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
     "est. " + supportEstimate.tipCount + " tips (" + supportEstimate.appendageTips + " appendage), " +
     supportEstimate.volumeMm3.toFixed(0) + " mm3, maxH " + supportEstimate.maxHeightMm.toFixed(1) + " mm"
   );
+  if (cupInfo.cupCount > 0) {
+    rationaleParts.push(
+      cupInfo.cupCount + " suction cup" + (cupInfo.cupCount === 1 ? "" : "s") +
+      " (max " + cupInfo.maxCupVolumeMm3.toFixed(0) + " mm3, " + cupInfo.maxCupAreaMm2.toFixed(0) + " mm2)"
+    );
+  }
   if (cand.noTouchOverhangMm2 < 1.0) {
     rationaleParts.push("zero No-Touch overhang");
   } else {
@@ -1092,6 +1112,9 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
       earlyAreaRamp: firstLayerStart.earlyAreaRamp,
     },
     supportEstimate,
+    cupCount: cupInfo.cupCount,
+    maxCupVolumeMm3: cupInfo.maxCupVolumeMm3,
+    maxCupAreaMm2: cupInfo.maxCupAreaMm2,
     score,
     rationale: rationaleParts.join("; "),
     _mcData: { layers, contacts },
@@ -1657,6 +1680,48 @@ export function searchAutoPose(partMesh, userOptions = {}) {
         label: "Tilt " + p.rx + "/" + p.ry + "/" + p.rz + " (" + p.posLabel + ")",
         stage2RankScore: p.kProxy * 12000.0 - p.stage1Penalty * 0.001,
       });
+    }
+  }
+
+  // If any top Stage 1 orientation forms an unvented suction cup, add flipped (+180 deg)
+  // and sideways/tilted drainage candidates so cup-free poses are always verified in Stage 3.
+  let hasStage1Cup = false;
+  for (let i = 0; i < Math.min(3, topOrients.length); i++) {
+    const o = topOrients[i];
+    const tmp = transformToEngineMesh(positions, origBounds, o.rx, o.ry, o.rz, centerPlateX, centerPlateY, opts.targetClearanceMm);
+    const cupChk = detectSuctionCups(tmp, { pixelMm: 2.5, layerStepMm: 3.0, maxSlices: 20 });
+    if (cupChk.cupCount > 0) { hasStage1Cup = true; break; }
+  }
+  if (hasStage1Cup) {
+    const drainRots = [
+      [180, 0, 0],
+      [135, 0, 0],
+      [-135, 0, 0],
+      [90, 0, 0],
+      [-90, 0, 0],
+      [0, 90, 0],
+      [0, -90, 0],
+      [45, 0, 0],
+    ];
+    for (const [drx, dry, drz] of drainRots) {
+      if (stage3Queue.some((q) => Math.abs(wrapDelta(q.rx - drx)) < 6 && Math.abs(q.ry - dry) < 6 && Math.abs(wrapDelta(q.rz - drz)) < 6)) continue;
+      const sc = scoreOrientationFast(sample, drx, dry, drz, cosOverhang, maxSpanX, maxSpanY, opts.maxHeightMm);
+      if (!sc) continue;
+      const halfX = 0.5 * sc.sizeX;
+      const halfY = 0.5 * sc.sizeY;
+      const plX = opts.allowOffCenter ? Math.min(centerPlateX, usableMinX + halfX) : centerPlateX;
+      const plY = opts.allowOffCenter ? Math.min(centerPlateY, usableMinY + halfY) : centerPlateY;
+      const drainCand = {
+        ...sc,
+        plateCenterX: plX,
+        plateCenterY: plY,
+        posLabel: opts.allowOffCenter ? "front-left" : "center",
+        targetMinZ: opts.targetClearanceMm,
+        kProxy: membraneStiffnessProxy(vat, plX, plY, sc.sizeX, sc.sizeY),
+        label: "Drain " + drx + "/" + dry + "/" + drz + " (" + (opts.allowOffCenter ? "front-left" : "center") + ")",
+        stage2RankScore: 0,
+      };
+      stage3Queue.push(drainCand);
     }
   }
 

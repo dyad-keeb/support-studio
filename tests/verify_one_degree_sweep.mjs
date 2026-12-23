@@ -208,6 +208,71 @@ const d45 = parseSTL(readFileSync(path.join(webRoot, "samples/ripple_case_right_
 
 }
 
+// ---------------------------------------------------------------- 1e. Step 5: hollow cup / suction-cup detection
+{
+  const { detectSuctionCups } = await import(path.join(webRoot, "engine/cup_detector.js"));
+  // Watertight open-top hollow cylinder (R_out=20, R_in=17, H=28, baseT=3, 3 mm walls).
+  const rOut = 20, rIn = 17, h = 28, baseT = 3, segs = 32;
+  const tris = [];
+  const push = (a, b, c) => tris.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+  for (let i = 0; i < segs; i++) {
+    const a0 = (i / segs) * Math.PI * 2;
+    const a1 = ((i + 1) / segs) * Math.PI * 2;
+    const c0 = Math.cos(a0), s0 = Math.sin(a0), c1 = Math.cos(a1), s1 = Math.sin(a1);
+    const o0b = [rOut * c0, rOut * s0, 0], o1b = [rOut * c1, rOut * s1, 0];
+    const o0t = [rOut * c0, rOut * s0, h], o1t = [rOut * c1, rOut * s1, h];
+    const i0b = [rIn * c0, rIn * s0, baseT], i1b = [rIn * c1, rIn * s1, baseT];
+    const i0t = [rIn * c0, rIn * s0, h], i1t = [rIn * c1, rIn * s1, h];
+    push(o0b, o1b, o1t); push(o0b, o1t, o0t);
+    push(i0b, i1t, i1b); push(i0b, i0t, i1t);
+    push([0, 0, 0], o1b, o0b);
+    push([0, 0, baseT], i0b, i1b);
+    push(o0t, o1t, i1t); push(o0t, i1t, i0t);
+  }
+  const cupOpenUp = new Float32Array(tris);
+  // Flip 180 deg around X so the open mouth points downward (forming a closed-roof suction cup).
+  const cupOpenDown = transformPartPositions(cupOpenUp, { rotationDeg: { rx: 180, ry: 0, rz: 0 }, offsetMm: { x: 0, y: 0, z: 6 } });
+
+  const toMeshSimple = (verts) => {
+    const triCount = verts.length / 9;
+    const triZMin = new Float32Array(triCount), triZMax = new Float32Array(triCount);
+    let lx = Infinity, hx = -Infinity, ly = Infinity, hy = -Infinity, lz = Infinity, hz = -Infinity;
+    for (let t = 0; t < triCount; t++) {
+      const o = t * 9; let mn = Infinity, mx = -Infinity;
+      for (let k = 0; k < 3; k++) {
+        const x = verts[o + k * 3], y = verts[o + k * 3 + 1], z = verts[o + k * 3 + 2];
+        if (x < lx) lx = x; if (x > hx) hx = x;
+        if (y < ly) ly = y; if (y > hy) hy = y;
+        if (z < lz) lz = z; if (z > hz) hz = z;
+        if (z < mn) mn = z; if (z > mx) mx = z;
+      }
+      triZMin[t] = mn; triZMax[t] = mx;
+    }
+    return { triCount, verts, triZMin, triZMax, bounds: { longMin: lx, longMax: hx, shortMin: ly, shortMax: hy, zMin: lz, zMax: hz } };
+  };
+
+  const cDown = detectSuctionCups(toMeshSimple(cupOpenDown));
+  const cUp = detectSuctionCups(toMeshSimple(cupOpenUp));
+  const cTilt = detectSuctionCups(toMeshSimple(transformPartPositions(cupOpenUp, { rotationDeg: { rx: 45, ry: 0, rz: 0 }, offsetMm: { x: 0, y: 0, z: 6 } })));
+  check("cup_detector_open_down_flags_suction_cup",
+    cDown.cupCount >= 1 && cDown.maxCupVolumeMm3 > 15000 && cDown.maxCupAreaMm2 > 500,
+    "openDown=" + JSON.stringify(cDown));
+  check("cup_detector_open_up_and_tilted_zero_cups",
+    cUp.cupCount === 0 && cTilt.cupCount === 0,
+    "openUp=" + cUp.cupCount + " tilted=" + cTilt.cupCount);
+
+  const rc = searchAutoPose({ positions: cupOpenDown }, {});
+  const cb = rc.baseline;
+  const crecs = rc.recommendations || [];
+  check("autopose_cup_down_baseline_reports_cup",
+    Boolean(cb && cb.cupCount >= 1 && cb.maxCupVolumeMm3 > 0 && cb.maxCupAreaMm2 > 0),
+    "baseline cupCount=" + (cb && cb.cupCount) + " maxVol=" + (cb && cb.maxCupVolumeMm3) + " maxArea=" + (cb && cb.maxCupAreaMm2));
+  check("autopose_cup_draining_pose_wins",
+    Boolean(crecs[0] && crecs[0].cupCount === 0 && crecs[0].score > cb.score),
+    "top=" + JSON.stringify(crecs[0] && { rot: crecs[0].rotationDeg, cupCount: crecs[0].cupCount, score: crecs[0].score }) +
+    " base=" + JSON.stringify({ cupCount: cb && cb.cupCount, score: cb && cb.score }));
+}
+
 // ---------------------------------------------------------------- 2. Confidence optimizer +/-1 deg refinement
 {
   const src = readFileSync(path.join(webRoot, "engine/confidence_optimizer.js"), "utf8");
