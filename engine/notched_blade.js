@@ -11,6 +11,7 @@
 //   vertical column fence). Direct raft connection only when the spine sits too close to Z=0.
 // - Stiff geometric parts only; flexible parts stay tree-only to prevent warping on release.
 
+import { trimTrunkToZ as __trimTrunkToZ } from "./support_printability.js";
 import {
   TARGET_GEN_TAN,
   MAX_BRANCH_FANOUT,
@@ -545,6 +546,279 @@ function mergeCollinearRimEdges(edges, maxAngleDeg = 8.0, maxGapMm = 0.65, maxZG
   return chains;
 }
 
+
+// ---------------------------------------------------------------- geometric edge detection (all heights)
+// Finds convex sharp edges that border a downward-facing face, at any Z, including edges that run
+// diagonally upward away from the build plate (edge slope up to bladeMaxEdgeSlopeDeg). Edges hidden
+// under other part geometry (a downward ray just outside the edge hits the part) are skipped.
+function buildBladeEdgeTable(positions) {
+  const nTris = Math.floor(positions.length / 9);
+  const normals = new Float32Array(nTris * 3);
+  const map = new Map();
+  const vk = (i) => Math.round(positions[i] * 1000) + "," + Math.round(positions[i + 1] * 1000) + "," + Math.round(positions[i + 2] * 1000);
+  for (let t = 0; t < nTris; t++) {
+    const b = t * 9;
+    const ux = positions[b + 3] - positions[b], uy = positions[b + 4] - positions[b + 1], uz = positions[b + 5] - positions[b + 2];
+    const vx = positions[b + 6] - positions[b], vy = positions[b + 7] - positions[b + 1], vz = positions[b + 8] - positions[b + 2];
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const l = Math.hypot(nx, ny, nz);
+    normals[t * 3] = l > 1e-12 ? nx / l : 0;
+    normals[t * 3 + 1] = l > 1e-12 ? ny / l : 0;
+    normals[t * 3 + 2] = l > 1e-12 ? nz / l : 0;
+    if (l < 1e-12) continue;
+    const ks = [vk(b), vk(b + 3), vk(b + 6)];
+    for (let e = 0; e < 3; e++) {
+      const a = ks[e], c = ks[(e + 1) % 3];
+      if (a === c) continue;
+      const key = a < c ? a + "|" + c : c + "|" + a;
+      let arr = map.get(key);
+      if (!arr) { arr = []; map.set(key, arr); }
+      arr.push(t * 3 + e);
+    }
+  }
+  return { map, normals, nTris };
+}
+
+function buildDownRayIndex(positions, bounds, cell) {
+  const nx = Math.max(1, Math.ceil((bounds.maxX - bounds.minX) / cell) + 1);
+  const ny = Math.max(1, Math.ceil((bounds.maxY - bounds.minY) / cell) + 1);
+  const buckets = new Array(nx * ny);
+  for (let i = 0; i < buckets.length; i++) buckets[i] = [];
+  for (let t = 0; t < positions.length; t += 9) {
+    const x0 = Math.min(positions[t], positions[t + 3], positions[t + 6]);
+    const x1 = Math.max(positions[t], positions[t + 3], positions[t + 6]);
+    const y0 = Math.min(positions[t + 1], positions[t + 4], positions[t + 7]);
+    const y1 = Math.max(positions[t + 1], positions[t + 4], positions[t + 7]);
+    const i0 = Math.max(0, Math.floor((x0 - bounds.minX) / cell));
+    const i1 = Math.min(nx - 1, Math.floor((x1 - bounds.minX) / cell));
+    const j0 = Math.max(0, Math.floor((y0 - bounds.minY) / cell));
+    const j1 = Math.min(ny - 1, Math.floor((y1 - bounds.minY) / cell));
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) buckets[j * nx + i].push(t);
+  }
+  return { nx, ny, buckets, cell, minX: bounds.minX, minY: bounds.minY };
+}
+
+// Highest part surface strictly below z at (x, y); -Infinity if nothing is below.
+function highestSurfaceBelow(idx, positions, x, y, z, skip) {
+  const i = Math.floor((x - idx.minX) / idx.cell);
+  const j = Math.floor((y - idx.minY) / idx.cell);
+  if (i < 0 || j < 0 || i >= idx.nx || j >= idx.ny) return -Infinity;
+  let best = -Infinity;
+  const list = idx.buckets[j * idx.nx + i];
+  for (let q = 0; q < list.length; q++) {
+    const t = list[q];
+    const ax = positions[t], ay = positions[t + 1], az = positions[t + 2];
+    const bx = positions[t + 3], by = positions[t + 4], bz = positions[t + 5];
+    const cx = positions[t + 6], cy = positions[t + 7], cz = positions[t + 8];
+    const d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+    if (Math.abs(d) < 1e-12) continue;
+    const l1 = ((by - cy) * (x - cx) + (cx - bx) * (y - cy)) / d;
+    const l2 = ((cy - ay) * (x - cx) + (ax - cx) * (y - cy)) / d;
+    const l3 = 1 - l1 - l2;
+    if (l1 < -1e-9 || l2 < -1e-9 || l3 < -1e-9) continue;
+    const hz = l1 * az + l2 * bz + l3 * cz;
+    if (hz < z - skip && hz > best) best = hz;
+  }
+  return best;
+}
+
+function thirdVertexOfTri(positions, t, keyA, keyB) {
+  for (let e = 0; e < 3; e++) {
+    const i = t * 9 + e * 3;
+    const k = Math.round(positions[i] * 1000) + "," + Math.round(positions[i + 1] * 1000) + "," + Math.round(positions[i + 2] * 1000);
+    if (k !== keyA && k !== keyB) return [positions[i], positions[i + 1], positions[i + 2]];
+  }
+  return null;
+}
+
+export function detectGeometricEdgeRuns(grid, rawOpts = {}, pointMinDistFn = null) {
+  const opts = resolveBladeOptions(rawOpts);
+  const { positions, tags, bounds } = grid;
+  const creaseDeg = Math.max(10, Number(opts.bladeEdgeCreaseDeg ?? 25));
+  const cosCrease = Math.cos(creaseDeg * DEG);
+  const downNz = -0.25;
+  const maxSlopeDeg = Math.max(10, Math.min(80, Number(opts.bladeMaxEdgeSlopeDeg ?? 62)));
+  const minLen = Math.max(1.0, Number(opts.bladeMinRunLengthMm ?? 4.0));
+  const straightTol = 0.35;
+  const noTouchClear = Number(opts.noTouchClearanceMm ?? 1.2);
+  const { map, normals } = buildBladeEdgeTable(positions);
+  const rayIdx = buildDownRayIndex(positions, bounds, 2.0);
+  const edges = [];
+  for (const [key, arr] of map) {
+    const tris = [];
+    for (const v of arr) { const t = Math.floor(v / 3); if (!tris.includes(t)) tris.push(t); }
+    if (tris.length < 2) continue;
+    const [kA, kB] = key.split("|");
+    const p0 = kA.split(",").map((v) => Number(v) / 1000);
+    const p1 = kB.split(",").map((v) => Number(v) / 1000);
+    const dx = p1[0] - p0[0], dy = p1[1] - p0[1], dz = p1[2] - p0[2];
+    const len = Math.hypot(dx, dy, dz);
+    const xy = Math.hypot(dx, dy);
+    if (len < 1e-4 || xy < 1e-4) continue;
+    const slope = Math.atan2(Math.abs(dz), xy) / DEG;
+    if (slope > maxSlopeDeg) continue;
+    if (Math.min(p0[2], p1[2]) < 1.2) continue;
+    // sharp crease?
+    let sharp = false;
+    for (let i = 0; i < tris.length && !sharp; i++) {
+      for (let j = i + 1; j < tris.length; j++) {
+        const a = tris[i] * 3, b = tris[j] * 3;
+        const dot = normals[a] * normals[b] + normals[a + 1] * normals[b + 1] + normals[a + 2] * normals[b + 2];
+        if (dot < cosCrease) { sharp = true; break; }
+      }
+    }
+    if (!sharp) continue;
+    // convex edge: the third vertex of one face lies behind the other face's outward plane
+    let convex = false;
+    for (let i = 0; i < tris.length && !convex; i++) {
+      for (let j = 0; j < tris.length; j++) {
+        if (i === j) continue;
+        const tv = thirdVertexOfTri(positions, tris[i], kA, kB);
+        if (!tv) continue;
+        const b = tris[j] * 3;
+        const sd = (tv[0] - p0[0]) * normals[b] + (tv[1] - p0[1]) * normals[b + 1] + (tv[2] - p0[2]) * normals[b + 2];
+        if (sd < -1e-6) { convex = true; break; }
+      }
+    }
+    if (!convex) continue;
+    const downFaces = tris.filter((t) => normals[t * 3 + 2] < downNz);
+    if (!downFaces.length) continue;
+    if (tags && tris.some((t) => tags[t] === CLASS_NO_TOUCH_VAL || tags[t] === CLASS_AESTHETIC_VAL)) continue;
+    // exposed from below: cast downward just outside the edge
+    const mx = 0.5 * (p0[0] + p1[0]), my = 0.5 * (p0[1] + p1[1]), mz = 0.5 * (p0[2] + p1[2]);
+    if (tags && pointMinDistFn && pointMinDistFn(grid, mx, my, mz, noTouchClear, CLASS_NO_TOUCH_VAL) < noTouchClear) continue;
+    const ex = dx / xy, ey = dy / xy;
+    const dirs = [];
+    for (const t of downFaces) {
+      const b = t * 9;
+      const cx = (positions[b] + positions[b + 3] + positions[b + 6]) / 3;
+      const cy = (positions[b + 1] + positions[b + 4] + positions[b + 7]) / 3;
+      let ox = mx - cx, oy = my - cy;
+      const al = ox * ex + oy * ey;
+      ox -= al * ex; oy -= al * ey;
+      const l = Math.hypot(ox, oy);
+      if (l > 1e-6) dirs.push([ox / l, oy / l]);
+    }
+    for (const t of tris) {
+      if (downFaces.includes(t)) continue;
+      const l = Math.hypot(normals[t * 3], normals[t * 3 + 1]);
+      if (l > 0.3) dirs.push([normals[t * 3] / l, normals[t * 3 + 1] / l]);
+    }
+    let exposed = false;
+    for (const [ox, oy] of dirs) {
+      const hz = highestSurfaceBelow(rayIdx, positions, mx + ox * 0.35, my + oy * 0.35, mz, 0.05);
+      if (!Number.isFinite(hz)) { exposed = true; break; }
+    }
+    if (!exposed) continue;
+    edges.push({ p0, p1, k0: kA, k1: kB, len, d: [dx, dy, dz] });
+  }
+
+  // Chain through shared vertices while the 3D tangent stays within 20 deg
+  const adj = new Map();
+  edges.forEach((e, i) => {
+    for (const k of [e.k0, e.k1]) {
+      if (!adj.has(k)) adj.set(k, []);
+      adj.get(k).push(i);
+    }
+  });
+  const used = new Uint8Array(edges.length);
+  const dirFrom = (e, from) => { const sg = e.k0 === from ? 1 : -1; return [e.d[0] * sg / e.len, e.d[1] * sg / e.len, e.d[2] * sg / e.len]; };
+  const cosChain = Math.cos(20 * DEG);
+  const chains = [];
+  for (let i = 0; i < edges.length; i++) {
+    if (used[i]) continue;
+    used[i] = 1;
+    const e0 = edges[i];
+    const kpos = new Map([[e0.k0, e0.p0], [e0.k1, e0.p1]]);
+    const seq = [e0.k0, e0.k1];
+    for (const endSide of [1, 0]) {
+      let endK = endSide ? e0.k1 : e0.k0;
+      let d = dirFrom(e0, endSide ? e0.k0 : e0.k1);
+      let go = true;
+      while (go) {
+        go = false;
+        let best = -1, bd = -2;
+        for (const j of adj.get(endK) || []) {
+          if (used[j]) continue;
+          const dj = dirFrom(edges[j], endK);
+          const dd = dj[0] * d[0] + dj[1] * d[1] + dj[2] * d[2];
+          if (dd > bd) { bd = dd; best = j; }
+        }
+        if (best >= 0 && bd > cosChain) {
+          used[best] = 1;
+          const e = edges[best];
+          kpos.set(e.k0, e.p0); kpos.set(e.k1, e.p1);
+          endK = e.k0 === endK ? e.k1 : e.k0;
+          if (endSide) seq.push(endK); else seq.unshift(endK);
+          d = dirFrom(e, e.k0 === endK ? e.k1 : e.k0);
+          go = true;
+        }
+      }
+    }
+    chains.push(seq.map((k) => kpos.get(k)));
+  }
+
+  // Split chains into straight pieces (3D deviation <= straightTol)
+  const pieces = [];
+  const plen = (pts) => { let L = 0; for (let k = 1; k < pts.length; k++) L += Math.hypot(pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1], pts[k][2] - pts[k - 1][2]); return L; };
+  for (const pts of chains) {
+    let i = 0;
+    while (i < pts.length - 1) {
+      let j = i + 1;
+      let last = j;
+      while (j < pts.length) {
+        const a = pts[i], b = pts[j];
+        const ddx = b[0] - a[0], ddy = b[1] - a[1], ddz = b[2] - a[2];
+        const L2 = ddx * ddx + ddy * ddy + ddz * ddz;
+        let md = 0;
+        for (let k = i + 1; k < j; k++) {
+          const p = pts[k];
+          const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * ddx + (p[1] - a[1]) * ddy + (p[2] - a[2]) * ddz) / (L2 || 1)));
+          md = Math.max(md, Math.hypot(p[0] - a[0] - ddx * t, p[1] - a[1] - ddy * t, p[2] - a[2] - ddz * t));
+        }
+        if (md > straightTol) break;
+        last = j;
+        j++;
+      }
+      const pc = pts.slice(i, last + 1);
+      const L = plen(pc);
+      if (L >= minLen) pieces.push({ pts: pc, L });
+      i = last;
+    }
+  }
+
+  // Group near-parallel duplicates (same edge split by chamfers / tessellation bands), keep the longest
+  pieces.sort((a, b) => b.L - a.L || a.pts[0][0] - b.pts[0][0] || a.pts[0][1] - b.pts[0][1]);
+  const distToSeg = (p, a, b) => {
+    const d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    const L2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1] + (p[2] - a[2]) * d[2]) / (L2 || 1)));
+    return Math.hypot(p[0] - a[0] - d[0] * t, p[1] - a[1] - d[1] * t, p[2] - a[2] - d[2] * t);
+  };
+  const kept = [];
+  const cosPar = Math.cos(12 * DEG);
+  for (const pc of pieces) {
+    const a = pc.pts[0], b = pc.pts[pc.pts.length - 1];
+    const da = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    const la = Math.hypot(da[0], da[1], da[2]) || 1;
+    let dup = false;
+    for (const k of kept) {
+      const ka = k.pts[0], kb = k.pts[k.pts.length - 1];
+      const db = [kb[0] - ka[0], kb[1] - ka[1], kb[2] - ka[2]];
+      const lb = Math.hypot(db[0], db[1], db[2]) || 1;
+      const c = Math.abs((da[0] * db[0] + da[1] * db[1] + da[2] * db[2]) / (la * lb));
+      if (c < cosPar) continue;
+      const m = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
+      const mk = [(ka[0] + kb[0]) / 2, (ka[1] + kb[1]) / 2, (ka[2] + kb[2]) / 2];
+      const dd = Math.min(distToSeg(m, ka, kb), distToSeg(mk, a, b));
+      if (dd < 2.5) { dup = true; break; }
+    }
+    if (!dup) kept.push(pc);
+  }
+  const maxRuns = Math.max(1, Math.round(Number(opts.bladeMaxGeometricRuns ?? 40)));
+  return kept.slice(0, maxRuns).map((pc) => pc.pts.map((p) => ({ x: p[0], y: p[1], z: p[2] })));
+}
+
 // Detect qualifying overhanging lower rim/edge contours for notched blades.
 export function detectBladeRuns(grid, rawOpts = {}, pointMinDistFn = null) {
   const opts = resolveBladeOptions(rawOpts);
@@ -733,6 +1007,36 @@ export function detectBladeRuns(grid, rawOpts = {}, pointMinDistFn = null) {
         if (!blocked && pts.length >= 2) runs.push(pts);
       }
     }
+  }
+
+  // Additional qualifying geometric edges at any height, including edges running diagonally
+  // upward away from the build plate. Existing bottom-rim runs are kept; new edges are added
+  // only where no existing blade run already covers them.
+  const geoRuns = detectGeometricEdgeRuns(grid, opts, pointMinDistFn);
+  const runSegDist = (p, a, b) => {
+    const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+    const L2 = dx * dx + dy * dy + dz * dz;
+    const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy + (p.z - a.z) * dz) / (L2 || 1)));
+    return Math.hypot(p.x - a.x - dx * t, p.y - a.y - dy * t, p.z - a.z - dz * t);
+  };
+  const coveredBy = (p, run) => {
+    let best = Infinity;
+    for (let i = 1; i < run.length; i++) best = Math.min(best, runSegDist(p, run[i - 1], run[i]));
+    return best;
+  };
+  for (const g of geoRuns) {
+    const a = g[0], b = g[g.length - 1];
+    const samples = [];
+    for (let k = 0; k <= 6; k++) {
+      const f = k / 6;
+      samples.push({ x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f, z: a.z + (b.z - a.z) * f });
+    }
+    const covered = runs.some((run) => {
+      if (run.length < 2) return false;
+      const near = samples.filter((p) => coveredBy(p, run) < 2.0).length;
+      return near >= 5;
+    });
+    if (!covered) { g.geometricEdge = true; runs.push(g); }
   }
 
   return runs;
@@ -1062,175 +1366,368 @@ export function planNotchedBladeRun(runPts, rawOpts = {}, runId = 0, raftZTop = 
   };
 }
 
-// Emit watertight outward-oriented mesh geometry for a planned notched blade.
+// Append a watertight closed loft through sections that are convex N-gons (>= 3 verts) in consistent loop order.
+function pushWatertightLoftN(mb, sections) {
+  const m = sections.length;
+  if (m < 2) return;
+  const n = sections[0].length;
+  if (n < 3) return;
+  const tris = [];
+  const cap = (sec, reverse) => {
+    const c = [0, 0, 0];
+    for (let i = 0; i < n; i++) { c[0] += sec[i][0] / n; c[1] += sec[i][1] / n; c[2] += sec[i][2] / n; }
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      if (reverse) tris.push([c, sec[j], sec[i]]);
+      else tris.push([c, sec[i], sec[j]]);
+    }
+  };
+  cap(sections[0], true);
+  cap(sections[m - 1], false);
+  for (let k = 0; k < m - 1; k++) {
+    const A = sections[k], B = sections[k + 1];
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      tris.push([A[i], A[j], B[j]]);
+      tris.push([A[i], B[j], B[i]]);
+    }
+  }
+  let vol6 = 0;
+  for (let i = 0; i < tris.length; i++) {
+    const [a, b, c] = tris[i];
+    vol6 += signedVolume6(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+  }
+  const flip = vol6 < 0;
+  for (let i = 0; i < tris.length; i++) {
+    const [a, b, c] = tris[i];
+    if (flip) mb.addTri(a[0], a[1], a[2], c[0], c[1], c[2], b[0], b[1], b[2]);
+    else mb.addTri(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+  }
+}
+
+function bladeFrameAt(blade, s) {
+  const sp = blade.spineSamples;
+  const clamped = Math.max(sp[0].s, Math.min(sp[sp.length - 1].s, s));
+  let idx = 0;
+  while (idx < sp.length - 2 && sp[idx + 1].s < clamped) idx++;
+  const a = sp[idx], b = sp[idx + 1];
+  const f = Math.max(0, Math.min(1, (clamped - a.s) / Math.max(1e-6, b.s - a.s)));
+  let nx = a.nx + (b.nx - a.nx) * f, ny = a.ny + (b.ny - a.ny) * f;
+  const nl = Math.hypot(nx, ny) || 1;
+  nx /= nl; ny /= nl;
+  return {
+    s: clamped,
+    x: a.x + (b.x - a.x) * f,
+    y: a.y + (b.y - a.y) * f,
+    zEdge: a.zEdge + (b.zEdge - a.zEdge) * f,
+    zTop: a.zTop + (b.zTop - a.zTop) * f,
+    zBot: a.zBot + (b.zBot - a.zBot) * f,
+    nx, ny, tx: -ny, ty: nx,
+  };
+}
+
+// Plan lower-web compliance V-notches and crack-stop hole panels for a continuous-contact blade.
+// B5: crest and fracture neck run unbroken along the whole edge; compliance comes from 45 deg
+// V-notches cut up from the bottom of the lower web, with the apex bladeComplianceClearMm
+// (0.8-1.0) below the fracture neck, leaving a continuous top strip.
+export function planContinuousBladeFeatures(blade, rawOpts = {}) {
+  const opts = resolveBladeOptions(rawOpts);
+  const L = blade.spineSamples[blade.spineSamples.length - 1].s;
+  const neckOff = blade.neckOffsetMm;
+  const clear = Math.max(0.8, Math.min(1.0, Number(opts.bladeComplianceClearMm ?? 0.9)));
+  const slotW = Math.max(0.2, Number(opts.bladeComplianceSlotWidthMm ?? 0.35));
+  const slotPitch = Math.max(slotW + 1.2, Number(opts.bladeComplianceSlotPitchMm ?? 5.0));
+  const holes = [];
+  const cs = blade.crackStopHole;
+  if (cs && cs.radiusMm > 0.05) holes.push({ s: cs.s, z: cs.position[2], r: cs.radiusMm, sides: cs.sides || 12, role: "low_z_anchor" });
+  for (const t of blade.teeth || []) {
+    if (t.hasCrackStopHole && t.holeRole === "curve_corner") {
+      holes.push({ s: t.sc, z: t.crackStopZ, r: t.crackStopRadiusMm || 0.2, sides: t.crackStopSides || 12, role: "curve_corner" });
+    }
+  }
+  holes.sort((a, b) => a.s - b.s);
+  const panels = [];
+  for (const h of holes) {
+    const half = Math.max(0.75, h.r * 3.5);
+    const a = Math.max(0, h.s - half), b = Math.min(L, h.s + half);
+    if (b - a < h.r * 2.6) continue;
+    if (panels.length && a < panels[panels.length - 1].b + 0.1) continue;
+    panels.push({ a, b, hole: h });
+  }
+  const wedge = blade.crackStarterEndCut;
+  const apexRise = slotW * 0.5;
+  const notches = [];
+  const endMargin = 1.2;
+  const count = Math.floor((L - 2 * endMargin) / slotPitch) + 1;
+  if (count >= 1 && L > 2 * endMargin + slotW) {
+    const span = (count - 1) * slotPitch;
+    const s0 = (L - span) * 0.5;
+    for (let i = 0; i < count; i++) {
+      const sc = s0 + i * slotPitch;
+      if (sc - slotW * 0.5 < 0.6 || sc + slotW * 0.5 > L - 0.6) continue;
+      if (wedge && sc + slotW * 0.5 > wedge.sStart - 0.3 && sc - slotW * 0.5 < wedge.sEnd + 0.3) continue;
+      if (panels.some((p) => sc + slotW * 0.5 + 0.25 > p.a && sc - slotW * 0.5 - 0.25 < p.b)) continue;
+      const fr = bladeFrameAt(blade, sc);
+      const zNeck = fr.zEdge - neckOff;
+      const zApex = zNeck - clear;
+      if (zApex - apexRise - fr.zBot < 0.15) continue;
+      notches.push({ s: sc, halfW: slotW * 0.5, zApex, zMouthTop: zApex - apexRise, clearMm: clear });
+    }
+  }
+  return { L, clearMm: clear, slotWidthMm: slotW, slotPitchMm: slotPitch, flankDeg: 45, panels, notches };
+}
+
+// Emit watertight outward-oriented mesh geometry for a planned notched blade with a
+// continuous unbroken contact crest and fracture neck (B5 continuous blade).
 export function emitNotchedBladeMesh(mb, blade) {
   if (!blade || !blade.spineSamples || blade.spineSamples.length < 2) return;
   const twHalf = blade.thicknessMm * 0.5;
   const cwHalf = blade.contactWidthMm * 0.5;
   const nwHalf = blade.neckWidthMm * 0.5;
   const swHalf = blade.spineWidthMm * 0.5;
+  const neckOff = blade.neckOffsetMm;
+  const embed = (blade.teeth && blade.teeth.length) ? (blade.teeth[0].zCrest - blade.teeth[0].z) : 0.03;
+  const flareTan = Math.tan(Math.max(25, Math.min(75, Number(blade.flareAngleDeg || 43))) * DEG);
+  const flareH = Math.max(0.08, (twHalf - nwHalf) / flareTan);
+  const feat = planContinuousBladeFeatures(blade, {});
+  blade.continuousContact = true;
+  blade.complianceNotches = feat.notches.map((n) => ({
+    s: Number(n.s.toFixed(3)), widthMm: Number((2 * n.halfW).toFixed(3)), flankDeg: 45, clearBelowNeckMm: n.clearMm,
+  }));
+  const L = feat.L;
+  const sp = blade.spineSamples;
 
-  // 1. Continuous lower spine / rail (crack-stop holes sit directly below the fracture neck inside teeth;
-  // fallback to spine panel only if a blade has zero teeth).
-  const cs = blade.crackStopHole;
-  const hasToothHole = blade.teeth && blade.teeth.some((t) => t.hasCrackStopHole);
-  if (!hasToothHole && cs && cs.radiusMm > 0.05 && cs.spanEndS - cs.spanStartS > cs.radiusMm * 2.4) {
-    // Build a clean hole-punched panel around the low-Z crack-stop hole (0 open edges!),
-    // plus watertight lofted spine section(s) covering the rest of the run cleanly.
-    const holeHalfSpan = 0.5 * (cs.spanEndS - cs.spanStartS);
-    const holeMidS = 0.5 * (cs.spanStartS + cs.spanEndS);
-    const sArrSp = blade.spineSamples.map((sp) => sp.s);
-    const spStartS = sArrSp[0];
-    const spEndS = sArrSp[sArrSp.length - 1];
-    // Helper to linearly interpolate spine sample at any arc-length s
-    const spAt = (sVal) => {
-      const clamped = Math.max(spStartS, Math.min(spEndS, sVal));
-      let idx = 0;
-      while (idx < sArrSp.length - 2 && sArrSp[idx + 1] < clamped) idx++;
-      const a = blade.spineSamples[idx], b = blade.spineSamples[idx + 1];
-      const f = Math.max(0, Math.min(1, (clamped - a.s) / Math.max(1e-6, b.s - a.s)));
-      return {
-        s: clamped,
-        x: a.x + (b.x - a.x) * f,
-        y: a.y + (b.y - a.y) * f,
-        zTop: a.zTop + (b.zTop - a.zTop) * f,
-        zBot: a.zBot + (b.zBot - a.zBot) * f,
-        nx: a.nx + (b.nx - a.nx) * f,
-        ny: a.ny + (b.ny - a.ny) * f,
-      };
-    };
-    const panelStart = spAt(cs.spanStartS);
-    const panelEnd = spAt(cs.spanEndS);
-    const originX = cs.position[0] - cs.tx * cs.s;
-    const originY = cs.position[1] - cs.ty * cs.s;
-    const makeRing = (sp) => [
-      [sp.x - sp.nx * swHalf, sp.y - sp.ny * swHalf, sp.zBot],
-      [sp.x + sp.nx * swHalf, sp.y + sp.ny * swHalf, sp.zBot],
-      [sp.x + sp.nx * twHalf, sp.y + sp.ny * twHalf, sp.zTop],
-      [sp.x - sp.nx * twHalf, sp.y - sp.ny * twHalf, sp.zTop],
-    ];
-    // Left solid spine span [spStartS .. cs.spanStartS]
-    if (cs.spanStartS > spStartS + 0.08) {
-      const leftSecs = [makeRing(blade.spineSamples[0])];
-      for (let i = 1; i < blade.spineSamples.length; i++) {
-        if (blade.spineSamples[i].s < cs.spanStartS - 0.05) leftSecs.push(makeRing(blade.spineSamples[i]));
-      }
-      leftSecs.push(makeRing(panelStart));
-      pushWatertightLoft4(mb, leftSecs);
+  const wedgeTooth = (blade.teeth || []).find((t) => t.hasCrackStarterWedge && !t.hasCrackStopHole);
+  const wedge = blade.crackStarterEndCut;
+  // Continuous crest: the 18 deg crack-starter cut is measured over the wedge length itself
+  // (drop = wedge length * tan 18 deg), not over the old tooth span.
+  void wedgeTooth;
+  const wedgeDrop = wedge ? Math.abs(Number(wedge.dropMm) || 0) : 0;
+  const highAtStart = blade.highEndIndex === 0;
+  const wLen = wedge ? Math.max(0.2, wedge.sEnd - wedge.sStart) : 0;
+  const wedgeFrac = (s) => {
+    if (!wedge || wLen <= 0) return 0;
+    if (highAtStart) return s < wedge.sEnd ? Math.max(0, Math.min(1, (wedge.sEnd - s) / wLen)) : 0;
+    return s > wedge.sStart ? Math.max(0, Math.min(1, (s - wedge.sStart) / wLen)) : 0;
+  };
+
+  const stations = new Set([0, L]);
+  for (const p of sp) stations.add(p.s);
+  if (wedge) { stations.add(wedge.sStart); stations.add(wedge.sEnd); }
+  for (const p of feat.panels) { stations.add(p.a); stations.add(p.b); }
+  // Merge stations closer than 0.01 mm (e.g. a spine sample a few microns before the end) so no
+  // zero-length loft segment emits degenerate triangles or duplicated end caps.
+  const Sraw = Array.from(stations).filter((v) => v >= -1e-9 && v <= L + 1e-9).sort((a, b) => a - b);
+  const S = [];
+  for (const v of Sraw) {
+    if (S.length && v - S[S.length - 1] < 0.01) {
+      if (Math.abs(v - L) < 1e-9 || Math.abs(S[S.length - 1] - L) < 1e-9) S[S.length - 1] = L;
+      else if (Math.abs(v) < 1e-9) S[S.length - 1] = 0;
+      continue;
     }
-    // Hole-punched low-Z crack-stop panel [cs.spanStartS .. cs.spanEndS]
-    // Slightly overlap solid spans into the hole panel margins only away from the hole (exact end face match: no z-fighting)
-    emitSpinePanelWithHole(
-      mb,
-      cs.spanStartS, cs.spanEndS,
-      panelStart.zBot, panelEnd.zBot,
-      panelStart.zTop, panelEnd.zTop,
-      cs.position[0] - cs.tx * cs.s, cs.position[1] - cs.ty * cs.s,
-      cs.tx, cs.ty, cs.nx, cs.ny,
-      swHalf, twHalf,
-      cs.s, cs.position[2], cs.radiusMm, cs.sides || 12
-    );
-    // Right solid spine span [cs.spanEndS .. spEndS]
-    if (spEndS > cs.spanEndS + 0.08) {
-      const rightSecs = [makeRing(panelEnd)];
-      for (let i = 0; i < blade.spineSamples.length; i++) {
-        if (blade.spineSamples[i].s > cs.spanEndS + 0.05 && blade.spineSamples[i].s < spEndS - 0.05) {
-          rightSecs.push(makeRing(blade.spineSamples[i]));
-        }
-      }
-      rightSecs.push(makeRing(blade.spineSamples[blade.spineSamples.length - 1]));
-      pushWatertightLoft4(mb, rightSecs);
-    }
-    void holeHalfSpan; void holeMidS; void originX; void originY;
-  } else {
-    const sections = [];
-    for (let i = 0; i < blade.spineSamples.length; i++) {
-      const sp = blade.spineSamples[i];
-      const nx = sp.nx, ny = sp.ny;
-      sections.push([
-        [sp.x - nx * swHalf, sp.y - ny * swHalf, sp.zBot],
-        [sp.x + nx * swHalf, sp.y + ny * swHalf, sp.zBot],
-        [sp.x + nx * twHalf, sp.y + ny * twHalf, sp.zTop],
-        [sp.x - nx * twHalf, sp.y - ny * twHalf, sp.zTop],
+    S.push(v);
+  }
+  if (S.length && Math.abs(S[S.length - 1] - L) > 1e-9 && L - S[S.length - 1] < 0.01) S[S.length - 1] = L;
+  if (S.length < 2) { S.length = 0; S.push(0, L); }
+
+  const prof = (s) => {
+    const fr = bladeFrameAt(blade, s);
+    const d = wedgeDrop * wedgeFrac(s);
+    const zCrest = fr.zEdge + embed - d;
+    let zNeck = fr.zEdge - neckOff;
+    if (d > 0) zNeck = Math.min(zNeck, zCrest - Math.max(0.06, neckOff));
+    const zFlare = Math.min(fr.zEdge - neckOff - flareH, zNeck - 0.05);
+    let zStripBot = fr.zEdge - neckOff - feat.clearMm;
+    zStripBot = Math.min(zStripBot, zFlare - 0.05);
+    zStripBot = Math.max(zStripBot, fr.zBot + 0.05);
+    return { fr, zCrest, zNeck, zFlare, zStripBot };
+  };
+  const P = (fr, hw, z, side) => [fr.x + fr.nx * hw * side, fr.y + fr.ny * hw * side, z];
+  const PT = (s, hw, z, side) => { const fr = bladeFrameAt(blade, s); return P(fr, hw, z, side); };
+
+  // 1. Continuous crest -> fracture neck cap, unbroken along the full edge (18 deg wedge at high end)
+  {
+    const secs = [];
+    for (const s of S) {
+      const q = prof(s);
+      const neckZ = q.zNeck - BLADE_SEAM_OVERLAP_MM;
+      secs.push([
+        P(q.fr, cwHalf, q.zCrest, -1), P(q.fr, cwHalf, q.zCrest, +1),
+        P(q.fr, nwHalf, neckZ, +1), P(q.fr, nwHalf, neckZ, -1),
       ]);
     }
-    pushWatertightLoft4(mb, sections);
+    pushWatertightLoft4(mb, secs);
   }
 
-  // 2. Individual notched trapezoidal teeth above the spine (each tooth is a closed outward solid)
-  for (let i = 0; i < blade.teeth.length; i++) {
-    const t = blade.teeth[i];
-    const tx = t.tx, ty = t.ty;
-    const nx = t.nx, ny = t.ny;
-    const halfCrest = (t.s1 - t.s0) * 0.5;
-    const halfBase = (t.baseS1 - t.baseS0) * 0.5;
-    const cX = t.x, cY = t.y;
-    const bCenterS = 0.5 * (t.baseS0 + t.baseS1) - t.sc;
+  // 2. Continuous web from the fracture neck down to the strip bottom (solid spans + crack-stop hole panels)
+  const webSection = (s) => {
+    const q = prof(s);
+    const topZ = q.zNeck + BLADE_SEAM_OVERLAP_MM * 0.5;
+    const flareZ = Math.min(q.zFlare, topZ - 0.02);
+    return [
+      P(q.fr, twHalf, q.zStripBot, -1), P(q.fr, twHalf, q.zStripBot, +1),
+      P(q.fr, twHalf, flareZ, +1), P(q.fr, nwHalf, topZ, +1),
+      P(q.fr, nwHalf, topZ, -1), P(q.fr, twHalf, flareZ, -1),
+    ];
+  };
+  const panelAt = (s) => feat.panels.find((p) => Math.abs(p.a - s) < 1e-6 && p.b - p.a > 1e-6);
+  let run = [];
+  for (let i = 0; i < S.length; i++) {
+    const s = S[i];
+    run.push(webSection(s));
+    const pn = panelAt(s);
+    if (pn) {
+      if (run.length >= 2 && s - S[i - run.length + 1] > 1e-4) pushWatertightLoftN(mb, run);
+      const qa = prof(pn.a), qb = prof(pn.b);
+      const h = pn.hole;
+      const fh = bladeFrameAt(blade, h.s);
+      // The hole panel maps s along (tx, ty) from an origin at s = 0. Frame tangents (-ny, nx) can
+      // point against increasing s, which would mirror the panel so the low-s end gets the high-s
+      // heights (a spike above the edge at one end, a dip at the other). Keep tx along +s.
+      let ptx = fh.tx, pty = fh.ty;
+      const fPrev = bladeFrameAt(blade, Math.max(0, h.s - 0.5)), fNext = bladeFrameAt(blade, Math.min(L, h.s + 0.5));
+      if (ptx * (fNext.x - fPrev.x) + pty * (fNext.y - fPrev.y) < 0) { ptx = -ptx; pty = -pty; }
+      const ox = fh.x - ptx * h.s, oy = fh.y - pty * h.s;
+      const topA = qa.zNeck + BLADE_SEAM_OVERLAP_MM * 0.5, topB = qb.zNeck + BLADE_SEAM_OVERLAP_MM * 0.5;
+      emitContinuousWebPanelWithHole(mb, ox, oy, ptx, pty, fh.nx, fh.ny,
+        Math.max(0, pn.a - 0.03), Math.min(L, pn.b + 0.03),
+        qa.zStripBot, qb.zStripBot,
+        Math.min(qa.zFlare, topA - 0.02), Math.min(qb.zFlare, topB - 0.02),
+        topA, topB, twHalf, nwHalf, h.s, h.z, h.r, h.sides);
+      run = [];
+      let j = i + 1;
+      while (j < S.length && S[j] < pn.b - 1e-6) j++;
+      i = j - 1;
+      continue;
+    }
+    if (i === S.length - 1 && run.length >= 2) pushWatertightLoftN(mb, run);
+    if (run.length === 0) run = [webSection(s)];
+  }
 
-    // 2a. Contact crest -> fracture neck (high-Z end tooth gets the 18 deg crack-starter wedge taper!)
-    let zCrestNeg = t.zCrest, zCrestPos = t.zCrest;
-    let zNeckNeg = t.zNeck, zNeckPos = t.zNeck;
-    let zFlareNeg = t.zFlare, zFlarePos = t.zFlare;
-    if (t.hasCrackStarterWedge && !t.hasCrackStopHole) {
-      const drop = Number(t.wedgeDropMm) || 0;
-      const neckGap = Math.max(0.06, t.zCrest - t.zNeck);
-      if (t.wedgeEndIndex === 1) {
-        zCrestPos = t.zCrest - drop;
-        zNeckPos = Math.min(t.zNeck, zCrestPos - neckGap);
-      } else {
-        zCrestNeg = t.zCrest - drop;
-        zNeckNeg = Math.min(t.zNeck, zCrestNeg - neckGap);
+  // 3. Lower web pads between bottom-open 45 deg V compliance notches, overlapping up into the strip
+  {
+    const cuts = feat.notches.slice().sort((a, b) => a.s - b.s);
+    const pads = [];
+    let a = 0, slopeA = false;
+    for (const c of cuts) {
+      pads.push({ a, b: c.s - c.halfW, slopeA, slopeB: true });
+      a = c.s + c.halfW;
+      slopeA = true;
+    }
+    pads.push({ a, b: L, slopeA, slopeB: false });
+    for (const pad of pads) {
+      if (pad.b - pad.a < 0.08) continue;
+      const sts = [pad.a];
+      for (const s of S) if (s > pad.a + 0.02 && s < pad.b - 0.02) sts.push(s);
+      sts.push(pad.b);
+      const secs = [];
+      for (let k = 0; k < sts.length; k++) {
+        const s = sts[k];
+        const q = prof(s);
+        const zT = q.zStripBot + 0.10;
+        const rise = Math.max(0.05, zT - q.fr.zBot);
+        let sNeg = s, sPos = s;
+        const shift = Math.min(rise, (pad.b - pad.a) * 0.45);
+        if (k === 0 && pad.slopeA) { sNeg = s + shift; sPos = s + shift; }
+        if (k === sts.length - 1 && pad.slopeB) { sNeg = s - shift; sPos = s - shift; }
+        secs.push([
+          PT(s, swHalf, q.fr.zBot, -1), PT(s, swHalf, q.fr.zBot, +1),
+          PT(sPos, swHalf, zT, +1), PT(sNeg, swHalf, zT, -1),
+        ]);
       }
-      // Keep the flare strictly below the neck on both ends.
-      zFlareNeg = Math.min(t.zFlare, zNeckNeg - 0.05);
-      zFlarePos = Math.min(t.zFlare, zNeckPos - 0.05);
-      zFlareNeg = Math.max(zFlareNeg, t.zBase + 0.05);
-      zFlarePos = Math.max(zFlarePos, t.zBase + 0.05);
+      if (secs.length >= 2) pushWatertightLoft4(mb, secs);
     }
-    const crest = [
-      [cX - tx * halfCrest - nx * cwHalf, cY - ty * halfCrest - ny * cwHalf, zCrestNeg],
-      [cX + tx * halfCrest - nx * cwHalf, cY + ty * halfCrest - ny * cwHalf, zCrestPos],
-      [cX + tx * halfCrest + nx * cwHalf, cY + ty * halfCrest + ny * cwHalf, zCrestPos],
-      [cX - tx * halfCrest + nx * cwHalf, cY - ty * halfCrest + ny * cwHalf, zCrestNeg],
-    ];
-    const neck = [
-      [cX - tx * halfCrest - nx * nwHalf, cY - ty * halfCrest - ny * nwHalf, zNeckNeg],
-      [cX + tx * halfCrest - nx * nwHalf, cY + ty * halfCrest - ny * nwHalf, zNeckPos],
-      [cX + tx * halfCrest + nx * nwHalf, cY + ty * halfCrest + ny * nwHalf, zNeckPos],
-      [cX - tx * halfCrest + nx * nwHalf, cY - ty * halfCrest + ny * nwHalf, zNeckNeg],
-    ];
-    if (t.hasCrackStopHole && t.crackStopRadiusMm > 0.05) {
-      // Closed crest -> neck cap sitting flush on top of the hole-punched tooth web panel
-      const seamNeck = neck.map((q) => [q[0], q[1], q[2] - BLADE_SEAM_OVERLAP_MM]);
-      pushWatertightLoft4(mb, [crest, seamNeck]);
-      const hR = t.crackStopRadiusMm;
-      const hZ = Number.isFinite(t.crackStopZ) ? t.crackStopZ : Math.max(t.zBase + hR + 0.14, t.zNeck - (t.crackStopNeckClearMm ?? 0.05) - hR);
-      emitToothWebWithHole(
-        mb,
-        cX, cY, tx, ty, nx, ny,
-        bCenterS - halfBase, bCenterS + halfBase,
-        -halfCrest, halfCrest,
-        t.zBase, t.zFlare, t.zNeck,
-        twHalf, nwHalf,
-        0.0, hZ, hR, t.crackStopSides || 12
-      );
+  }
+
+  // 4. Elevated (tree-fed) continuous blades: the bottom-open compliance slots split the lower web into
+  // separate pads, so each pad would start in mid-air. A continuous base rail under the pads (the
+  // elevated equivalent of the raft that B5 blades stand on) joins every pad bottom and carries the
+  // tree-feed anchors. Slightly inset so its side faces are not coplanar with the pad sides.
+  if (blade.feedMode === "tree" && feat.notches.length > 0) {
+    const railH = 0.6;
+    const railHalf = Math.max(0.15, swHalf - 0.04);
+    const secs = [];
+    for (const s of S) {
+      const q = prof(s);
+      const zb = q.fr.zBot;
+      secs.push([
+        // Rail bottom sits on the spine bottom, level with the tree-feed anchors (zBot + 0.02).
+        // Hanging the rail below the spine left its low end starting in mid-air under the feeds.
+        P(q.fr, railHalf, zb, -1), P(q.fr, railHalf, zb, +1),
+        P(q.fr, railHalf, zb + railH, +1), P(q.fr, railHalf, zb + railH, -1),
+      ]);
+    }
+    if (secs.length >= 2) pushWatertightLoft4(mb, secs);
+    blade.baseRailHeightMm = railH;
+  }
+}
+
+// Hole panel for the continuous web: silhouette follows the strip bottom, the 43 deg flare and the neck,
+// with sloped top/bottom allowed along a diagonal edge.
+function emitContinuousWebPanelWithHole(mb, originX, originY, tx, ty, nx, ny, sA, sB, zBotA, zBotB, zFlareA, zFlareB, zTopA, zTopB, twHalf, nwHalf, holeS, holeZ, holeR, holeSides = 12) {
+  const nSides = Math.max(8, Math.min(20, Math.round(holeSides)));
+  const lerp = (a, b, s) => a + (b - a) * Math.max(0, Math.min(1, (s - sA) / Math.max(1e-6, sB - sA)));
+  const widthAt = (s, z) => {
+    const zf = lerp(zFlareA, zFlareB, s), zt = lerp(zTopA, zTopB, s);
+    if (z <= zf) return twHalf;
+    const f = Math.max(0, Math.min(1, (z - zf) / Math.max(1e-6, zt - zf)));
+    return twHalf + (nwHalf - twHalf) * f;
+  };
+  const pt3 = (sLoc, z, sideSign) => {
+    const hw = widthAt(sLoc, z) * sideSign;
+    return [originX + tx * sLoc + nx * hw, originY + ty * sLoc + ny * hw, z];
+  };
+  const outer2D = [[sA, zBotA], [sB, zBotB], [sB, zFlareB], [sB, zTopB], [sA, zTopA], [sA, zFlareA]];
+  const hole2D = [];
+  for (let i = 0; i < nSides; i++) {
+    const ang = (i * 2 * Math.PI) / nSides;
+    hole2D.push([holeS + holeR * Math.cos(ang), holeZ + holeR * Math.sin(ang)]);
+  }
+  // Radial triangulation between the convex outer polygon and the hole ring, ordered by angle.
+  const angOf = (p) => Math.atan2(p[1] - holeZ, p[0] - holeS);
+  const events = [];
+  outer2D.forEach((p, i) => events.push({ kind: "o", p, a: angOf(p), i }));
+  hole2D.forEach((p, i) => events.push({ kind: "h", p, a: angOf(p), i }));
+  events.sort((u, v) => u.a - v.a);
+  const annulus = [];
+  // start from first outer vertex event
+  const startIdx = events.findIndex((e) => e.kind === "o");
+  const seq = events.slice(startIdx).concat(events.slice(0, startIdx));
+  let curO = seq[0].p;
+  let curH = null;
+  // find hole vertex just before start (last hole event)
+  for (let k = seq.length - 1; k >= 0; k--) if (seq[k].kind === "h") { curH = seq[k].p; break; }
+  for (let k = 1; k <= seq.length; k++) {
+    const e = seq[k % seq.length];
+    if (e.kind === "h") {
+      annulus.push([curO, curH, e.p]);
+      curH = e.p;
     } else {
-      // 2b. 43 deg lateral flare + 45 deg V-notch flank widening down to web thickness
-      const flare = [
-        [cX + tx * (bCenterS - halfBase) - nx * twHalf, cY + ty * (bCenterS - halfBase) - ny * twHalf, zFlareNeg],
-        [cX + tx * (bCenterS + halfBase) - nx * twHalf, cY + ty * (bCenterS + halfBase) - ny * twHalf, zFlarePos],
-        [cX + tx * (bCenterS + halfBase) + nx * twHalf, cY + ty * (bCenterS + halfBase) + ny * twHalf, zFlarePos],
-        [cX + tx * (bCenterS - halfBase) + nx * twHalf, cY + ty * (bCenterS - halfBase) + ny * twHalf, zFlareNeg],
-      ];
-      // 2c. Straight web base overlapping slightly into spine top
-      const base = [
-        [cX + tx * (bCenterS - halfBase) - nx * twHalf, cY + ty * (bCenterS - halfBase) - ny * twHalf, t.zBase],
-        [cX + tx * (bCenterS + halfBase) - nx * twHalf, cY + ty * (bCenterS + halfBase) - ny * twHalf, t.zBase],
-        [cX + tx * (bCenterS + halfBase) + nx * twHalf, cY + ty * (bCenterS + halfBase) + ny * twHalf, t.zBase],
-        [cX + tx * (bCenterS - halfBase) + nx * twHalf, cY + ty * (bCenterS - halfBase) + ny * twHalf, t.zBase],
-      ];
-      pushWatertightLoft4(mb, [crest, neck, flare, base]);
+      annulus.push([curO, curH, e.p]);
+      curO = e.p;
     }
+  }
+  const tris = [];
+  for (const [a, b, c] of annulus) {
+    tris.push([pt3(a[0], a[1], -1), pt3(b[0], b[1], -1), pt3(c[0], c[1], -1)]);
+    tris.push([pt3(a[0], a[1], +1), pt3(c[0], c[1], +1), pt3(b[0], b[1], +1)]);
+  }
+  for (let e = 0; e < outer2D.length; e++) {
+    const a = outer2D[e], b = outer2D[(e + 1) % outer2D.length];
+    tris.push([pt3(a[0], a[1], -1), pt3(b[0], b[1], -1), pt3(b[0], b[1], +1)]);
+    tris.push([pt3(a[0], a[1], -1), pt3(b[0], b[1], +1), pt3(a[0], a[1], +1)]);
+  }
+  for (let i = 0; i < nSides; i++) {
+    const a = hole2D[i], b = hole2D[(i + 1) % nSides];
+    tris.push([pt3(a[0], a[1], -1), pt3(b[0], b[1], +1), pt3(b[0], b[1], -1)]);
+    tris.push([pt3(a[0], a[1], -1), pt3(a[0], a[1], +1), pt3(b[0], b[1], +1)]);
+  }
+  let vol6 = 0;
+  for (const [a, b, c] of tris) vol6 += signedVolume6(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+  const flip = vol6 < 0;
+  for (const [a, b, c] of tris) {
+    if (flip) mb.addTri(a[0], a[1], a[2], c[0], c[1], c[2], b[0], b[1], b[2]);
+    else mb.addTri(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
   }
 }
 
@@ -1468,6 +1965,52 @@ export function connectBladesWithTreeFeeds({
   return { linkedAnchors, spawnedTrunks };
 }
 
+
+// Drop added geometric-edge blades whose spine could not be fully linked to angled tree feeds,
+// together with any feed branches / blade trunks / roots that only served them.
+export function dropUnlinkedGeometricBlades({ blades, trunks, roots, branches }) {
+  if (!Array.isArray(blades) || !blades.length) return 0;
+  const bad = blades.filter((bl) => bl.geometricEdge && bl.feedMode === "tree" &&
+    ((Number(bl.unlinkedAnchorCount) || 0) > 0 || !bl.trunkIds || bl.trunkIds.length === 0));
+  if (!bad.length) return 0;
+  const badIds = new Set(bad.map((bl) => bl.id));
+  const badTrunkIds = new Set();
+  const affectedTrunkIds = new Set();
+  for (const bl of bad) for (const t of bl.trunkIds || []) badTrunkIds.add(t);
+  for (let i = branches.length - 1; i >= 0; i--) {
+    const br = branches[i];
+    if (br.bladeId !== undefined && badIds.has(br.bladeId)) { badTrunkIds.add(br.trunkId); affectedTrunkIds.add(br.trunkId); branches.splice(i, 1); }
+  }
+  // Keep trunks still used by other blades or tips
+  for (const bl of blades) {
+    if (badIds.has(bl.id)) continue;
+    for (const t of bl.trunkIds || []) badTrunkIds.delete(t);
+  }
+  for (const br of branches) badTrunkIds.delete(br.trunkId);
+  for (const tr of trunks) if (tr && tr.tipIds && tr.tipIds.length) badTrunkIds.delete(tr.id);
+  const removedRoots = new Set();
+  for (let i = trunks.length - 1; i >= 0; i--) {
+    const tr = trunks[i];
+    if (tr && badTrunkIds.has(tr.id) && tr.bladeId !== undefined) { removedRoots.add(tr.rootId); trunks.splice(i, 1); }
+  }
+  for (let i = roots.length - 1; i >= 0; i--) {
+    if (removedRoots.has(roots[i].id) && !trunks.some((tr) => tr.rootId === roots[i].id)) roots.splice(i, 1);
+  }
+  for (let i = blades.length - 1; i >= 0; i--) if (badIds.has(blades[i].id)) blades.splice(i, 1);
+  // Re-trim shared trunks that lost their highest blade feed so no dangling stub remains
+  for (const tr of trunks) {
+    if (!tr || !affectedTrunkIds.has(tr.id)) continue;
+    let maxAtt;
+    for (const br of branches) {
+      if (br.trunkId !== tr.id) continue;
+      const z = Math.min(Number(br.z0), Number(br.z1 ?? br.z0));
+      if (maxAtt === undefined || z > maxAtt) maxAtt = z;
+    }
+    if (maxAtt !== undefined && tr.hubZ !== undefined && maxAtt < tr.hubZ - 0.1) __trimTrunkToZ(tr, maxAtt);
+  }
+  return bad.length;
+}
+
 // Convert planned notched blades into accurate peelContacts reflecting true fracture-neck area.
 export function bladePeelContacts(blades, opts = {}) {
   const out = [];
@@ -1478,7 +2021,10 @@ export function bladePeelContacts(blades, opts = {}) {
     const midX = 0.5 * (bl.x0 + bl.x1);
     const midY = 0.5 * (bl.y0 + bl.y1);
     const midZ = 0.5 * (bl.z0 + bl.z1);
-    const duty = bl.isNotched ? Math.max(0.05, Math.min(1.0, Number(bl.dutyCycle ?? 0.5))) : 1.0;
+    // Continuous-contact blades keep an unbroken fracture neck along the full edge (compliance
+    // comes from V-notches in the lower web), so the discrete-tooth duty cycle does not apply.
+    const continuous = Boolean(bl.continuousContact);
+    const duty = continuous ? 1.0 : (bl.isNotched ? Math.max(0.05, Math.min(1.0, Number(bl.dutyCycle ?? 0.5))) : 1.0);
     out.push({
       longMm: midX,
       shortMm: midY,
@@ -1493,7 +2039,7 @@ export function bladePeelContacts(blades, opts = {}) {
       trunkCount,
       braceSpacingMm: braceSpacing,
       bladeLengthMm: Number(bl.lengthMm ?? 4.0),
-      toothCount: Number(bl.toothCount ?? 0),
+      toothCount: continuous ? 0 : Number(bl.toothCount ?? 0),
       toothWidthMm: Number(bl.toothWidthMm ?? 0),
       toothPitchMm: Number(bl.toothPitchMm ?? 0),
       notchDepthMm: Number(bl.notchDepthMm ?? 0),

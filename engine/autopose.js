@@ -25,6 +25,13 @@ const CLASS_DIMPLE_ALLOWED = 3;
 const CLASS_CRITICAL_EDGE = 4;
 
 const DEG = Math.PI / 180;
+function wrapDelta(d) {
+  let v = d;
+  while (v > 180) v -= 360;
+  while (v < -180) v += 360;
+  return v;
+}
+
 const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 
 export const DEFAULT_AUTOPOSE_OPTIONS = Object.freeze({
@@ -564,41 +571,159 @@ export function searchAutoPose(partMesh, userOptions = {}) {
   const cosOverhang = Math.cos(opts.overhangAngleDeg * DEG);
   const sample = buildSampledFaces(positions, faceTags, origBounds, opts.maxSampleTris);
 
-  if (opts.onProgress) opts.onProgress({ stage: 1, pct: 10, detail: "Coarse orientation sweep" });
+  if (opts.onProgress) opts.onProgress({ stage: 1, pct: 10, detail: "Global orientation sweep" });
 
-  // ------------------------------------------------------------------ Stage 1: Orientation Sweep
-  const tiltGrid = [
-    [0, 0],
-    [15, 0], [-15, 0], [30, 0], [-30, 0], [45, 0], [-45, 0],
-    [0, 15], [0, -15], [0, 30], [0, -30], [0, 45], [0, -45],
-    [20, 20], [20, -20], [-20, 20], [-20, -20],
-    [35, 25], [35, -25], [-35, 25], [-35, -25],
-    [45, 30], [-45, 30], [30, -45], [-30, -45],
-    [60, 0], [-60, 0], [0, 60], [0, -60],
-  ];
-  const yawAngles = opts.allowYawSearch ? [0, 30, -30, 60, 90] : [0];
-
+  // ------------------------------------------------------------------ Stage 1: Global orientation sweep
+  // Coarse-to-fine multi-stage sweep resolved to 1 deg on rx, ry and rz:
+  //   Stage 1: globalAngleStepDeg grid over the full orientation space (rx/rz -180..180, ry -90..90)
+  //   Stage 1b: 3 deg sweep of the local neighborhood around the top diverse basins
+  //   Stage 1c: 1 deg sweep (neighborhood + coordinate descent + per-axis line sweeps) around each basin
+  const globalStep = Math.max(5, Math.round(Number(opts.globalAngleStepDeg ?? 6)));
+  const mediumStep = 3;
+  const sweepSample = buildSampledFaces(positions, faceTags, origBounds, Math.min(opts.maxSampleTris, 900));
+  const wrap180 = (a) => {
+    let v = Math.round(a);
+    while (v > 180) v -= 360;
+    while (v < -180) v += 360;
+    return v;
+  };
   const orientScores = [];
+  const seenOrient = new Set();
   let baselineOrient = null;
+  const addOrient = (rx, ry, rz) => {
+    rx = wrap180(rx); ry = Math.round(ry); rz = wrap180(rz);
+    const key = rx + "," + ry + "," + rz;
+    if (seenOrient.has(key)) return null;
+    seenOrient.add(key);
+    const sc = scoreOrientationFast(sweepSample, rx, ry, rz, cosOverhang, maxSpanX, maxSpanY, opts.maxHeightMm);
+    if (!sc) return null;
+    orientScores.push(sc);
+    return sc;
+  };
 
-  for (let i = 0; i < tiltGrid.length; i++) {
-    const [rx, ry] = tiltGrid[i];
-    const yaws = (rx === 0 && ry === 0) ? (opts.allowYawSearch ? [0, 45, 90] : [0]) : yawAngles;
-    for (let j = 0; j < yaws.length; j++) {
-      const rz = yaws[j];
-      const sc = scoreOrientationFast(sample, rx, ry, rz, cosOverhang, maxSpanX, maxSpanY, opts.maxHeightMm);
-      if (!sc) continue;
-      if (rx === 0 && ry === 0 && rz === 0) baselineOrient = sc;
-      orientScores.push(sc);
+  for (let rx = -180; rx < 180; rx += globalStep) {
+    for (let ry = -90; ry <= 90; ry += globalStep) {
+      if (!opts.allowYawSearch) { addOrient(rx, ry, 0); continue; }
+      for (let rz = -180; rz < 180; rz += globalStep) addOrient(rx, ry, rz);
     }
   }
+  // Anchor orientations (0/0/0 baseline and 90 deg yaw) are always scored
+  addOrient(0, 0, 0);
+  if (opts.allowYawSearch) addOrient(0, 0, 90);
+  const globalCount = orientScores.length;
 
   // Fallback if baseline somehow exceeded strict LCD bounds
+  baselineOrient = orientScores.find(o => o.rx === 0 && o.ry === 0 && o.rz === 0) || null;
   if (!baselineOrient) {
     baselineOrient = scoreOrientationFast(sample, 0, 0, 0, cosOverhang, 9999, 9999, 9999);
   }
+  // Score everything on the sweep sample so penalties are comparable across stages.
+  orientScores.sort((a, b) => a.stage1Penalty - b.stage1Penalty || a.rx - b.rx || a.ry - b.ry || a.rz - b.rz);
 
-  orientScores.sort((a, b) => a.stage1Penalty - b.stage1Penalty);
+  // Pick diverse basins from the global sweep (at least 15 deg apart)
+  const basinSeeds = [];
+  const basinTarget = Math.max(opts.stage1KeepCount, Math.round(Number(opts.refineBasinCount ?? 10)));
+  for (let i = 0; i < orientScores.length && basinSeeds.length < basinTarget; i++) {
+    const o = orientScores[i];
+    let tooClose = false;
+    for (let k = 0; k < basinSeeds.length; k++) {
+      const p = basinSeeds[k];
+      const dAng = Math.hypot(wrapDelta(o.rx - p.rx), o.ry - p.ry, wrapDelta(o.rz - p.rz) * 0.7);
+      if (dAng < 15.0) { tooClose = true; break; }
+    }
+    if (!tooClose) basinSeeds.push(o);
+  }
+
+  const yawOk = (rz) => opts.allowYawSearch || wrap180(rz) === 0;
+  const evalCached = (rx, ry, rz) => {
+    rx = wrap180(rx); ry = Math.round(ry); rz = wrap180(rz);
+    if (!yawOk(rz)) return null;
+    const key = rx + "," + ry + "," + rz;
+    if (refineCache.has(key)) return refineCache.get(key);
+    const sc = scoreOrientationFast(sweepSample, rx, ry, rz, cosOverhang, maxSpanX, maxSpanY, opts.maxHeightMm);
+    refineCache.set(key, sc);
+    if (sc && !seenOrient.has(key)) { seenOrient.add(key); orientScores.push(sc); }
+    return sc;
+  };
+  const refineCache = new Map();
+  const better = (a, b) => a && (!b || a.stage1Penalty < b.stage1Penalty - 1e-9);
+  let mediumCount = 0;
+  let fineCount = 0;
+
+  // ---------------------------------------------------------- Stage 1b: 3 deg neighborhood sweep around each basin
+  if (opts.onProgress) opts.onProgress({ stage: 1, pct: 20, detail: "Refining top orientations in 3 deg steps" });
+  const mediumBest = [];
+  for (const seed of basinSeeds) {
+    let best = seed;
+    const R = globalStep;
+    for (let dx = -R; dx <= R; dx += mediumStep) {
+      for (let dy = -R; dy <= R; dy += mediumStep) {
+        for (let dz = (opts.allowYawSearch ? -R : 0); dz <= R; dz += mediumStep) {
+          const sc = evalCached(seed.rx + dx, seed.ry + dy, seed.rz + dz);
+          mediumCount++;
+          if (better(sc, best)) best = sc;
+        }
+      }
+    }
+    mediumBest.push(best);
+  }
+
+  // ---------------------------------------------------------- Stage 1c: true 1 deg sweep around each basin
+  if (opts.onProgress) opts.onProgress({ stage: 1, pct: 26, detail: "Refining orientations to 1 deg" });
+  const fineBest = [];
+  const fineOneDeg = (start) => {
+    let best = start;
+    // 1 deg neighborhood: all offsets -2..2 on each axis
+    for (let dx = -2; dx <= 2; dx++) {
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dz = (opts.allowYawSearch ? -2 : 0); dz <= 2; dz++) {
+          const sc = evalCached(best.rx + dx, best.ry + dy, best.rz + dz);
+          fineCount++;
+          if (better(sc, best)) best = sc;
+        }
+      }
+    }
+    // 1 deg coordinate descent (with diagonals) until a local optimum at 1 deg precision
+    for (let round = 0; round < 12; round++) {
+      let improved = false;
+      const axes = opts.allowYawSearch ? [0, 1, 2] : [0, 1];
+      const trials = [];
+      for (const ax of axes) for (const d of [-1, 1]) { const t = [0, 0, 0]; t[ax] = d; trials.push(t); }
+      for (let a = 0; a < axes.length; a++) {
+        for (let b = a + 1; b < axes.length; b++) {
+          for (const sa of [-1, 1]) for (const sb of [-1, 1]) {
+            const t = [0, 0, 0]; t[axes[a]] = sa; t[axes[b]] = sb; trials.push(t);
+          }
+        }
+      }
+      for (const t of trials) {
+        const sc = evalCached(best.rx + t[0], best.ry + t[1], best.rz + t[2]);
+        fineCount++;
+        if (better(sc, best)) { best = sc; improved = true; }
+      }
+      if (!improved) break;
+    }
+    // 1 deg line sweeps along each axis (+/- mediumStep neighborhood) so no 1 deg improvement is missed
+    for (let pass = 0; pass < 2; pass++) {
+      let improved = false;
+      const axes = opts.allowYawSearch ? [0, 1, 2] : [0, 1];
+      for (const ax of axes) {
+        const base = [best.rx, best.ry, best.rz];
+        for (let d = -mediumStep - 2; d <= mediumStep + 2; d++) {
+          if (d === 0) continue;
+          const t = base.slice(); t[ax] += d;
+          const sc = evalCached(t[0], t[1], t[2]);
+          fineCount++;
+          if (better(sc, best)) { best = sc; improved = true; }
+        }
+      }
+      if (!improved) break;
+    }
+    return best;
+  };
+  for (const m of mediumBest) fineBest.push(fineOneDeg(m));
+
+  orientScores.sort((a, b) => a.stage1Penalty - b.stage1Penalty || a.rx - b.rx || a.ry - b.ry || a.rz - b.rz);
 
   // Deduplicate top orientations (at least 15 deg apart in angle space)
   const topOrients = [];
@@ -620,6 +745,45 @@ export function searchAutoPose(partMesh, userOptions = {}) {
   if (opts.allowYawSearch && !topOrients.some(o => o.rx === 0 && o.ry === 0 && o.rz === 90)) {
     const yaw90 = orientScores.find(o => o.rx === 0 && o.ry === 0 && o.rz === 90);
     if (yaw90) topOrients.push(yaw90);
+  }
+
+  // Re-score the orientations that continue to Stage 2 on the full Stage 1 sample so placement
+  // sizes and overhang penalties match the full-resolution proxy (sweep sample is only for coverage).
+  for (let i = 0; i < topOrients.length; i++) {
+    const o = topOrients[i];
+    const full = scoreOrientationFast(sample, o.rx, o.ry, o.rz, cosOverhang, maxSpanX, maxSpanY, opts.maxHeightMm);
+    if (full) topOrients[i] = full;
+  }
+
+  // Previous coarse anchor grid (kept so orientations the earlier search relied on stay verified)
+  const legacyGrid = [
+    [0, 0],
+    [15, 0], [-15, 0], [30, 0], [-30, 0], [45, 0], [-45, 0],
+    [0, 15], [0, -15], [0, 30], [0, -30], [0, 45], [0, -45],
+    [20, 20], [20, -20], [-20, 20], [-20, -20],
+    [35, 25], [35, -25], [-35, 25], [-35, -25],
+    [45, 30], [-45, 30], [30, -45], [-30, -45],
+    [60, 0], [-60, 0], [0, 60], [0, -60],
+  ];
+  const legacyYaws = opts.allowYawSearch ? [0, 30, -30, 60, 90] : [0];
+  const legacyOrients = [];
+  for (let i = 0; i < legacyGrid.length; i++) {
+    const [rx, ry] = legacyGrid[i];
+    const yaws = (rx === 0 && ry === 0) ? (opts.allowYawSearch ? [0, 45, 90] : [0]) : legacyYaws;
+    for (let j = 0; j < yaws.length; j++) {
+      const rz = yaws[j];
+      if (topOrients.some(o => o.rx === rx && o.ry === ry && o.rz === rz)) continue;
+      const sc = scoreOrientationFast(sample, rx, ry, rz, cosOverhang, maxSpanX, maxSpanY, opts.maxHeightMm);
+      if (sc) legacyOrients.push(sc);
+    }
+  }
+  legacyOrients.sort((a, b) => a.stage1Penalty - b.stage1Penalty);
+  const legacyKeep = Math.max(0, Math.round(Number(opts.legacyAnchorKeepCount ?? 6)));
+  const legacyTop = [];
+  for (let i = 0; i < legacyOrients.length && legacyTop.length < legacyKeep; i++) {
+    const o = legacyOrients[i];
+    const dup = topOrients.concat(legacyTop).some(p => Math.hypot(wrapDelta(o.rx - p.rx), o.ry - p.ry, wrapDelta(o.rz - p.rz) * 0.7) < 8.0);
+    if (!dup) legacyTop.push(o);
   }
 
   if (opts.onProgress) opts.onProgress({ stage: 2, pct: 35, detail: "Off-center plate search" });
@@ -686,6 +850,34 @@ export function searchAutoPose(partMesh, userOptions = {}) {
 
   stage2Candidates.sort((a, b) => b.stage2RankScore - a.stage2RankScore);
   const stage3Queue = stage2Candidates.slice(0, opts.stage3MaxCandidates);
+  // Add best placements of the legacy anchor orientations so earlier verified poses are never lost
+  for (const o of legacyTop) {
+    const halfX = 0.5 * o.sizeX;
+    const halfY = 0.5 * o.sizeY;
+    const loX = Math.min(centerPlateX, usableMinX + halfX);
+    const hiX = Math.max(centerPlateX, usableMaxX - halfX);
+    const loY = Math.min(centerPlateY, usableMinY + halfY);
+    const hiY = Math.max(centerPlateY, usableMaxY - halfY);
+    const placements = [{ x: centerPlateX, y: centerPlateY, posLabel: "center" }];
+    if (opts.allowOffCenter) {
+      placements.push(
+        { x: loX, y: hiY, posLabel: "back-left" },
+        { x: hiX, y: hiY, posLabel: "back-right" },
+        { x: loX, y: loY, posLabel: "front-left" },
+        { x: hiX, y: loY, posLabel: "front-right" }
+      );
+    }
+    const scored = placements.map(pl => ({ ...o, plateCenterX: pl.x, plateCenterY: pl.y, posLabel: pl.posLabel, targetMinZ: opts.targetClearanceMm, kProxy: membraneStiffnessProxy(vat, pl.x, pl.y, o.sizeX, o.sizeY) }));
+    scored.sort((a, b) => b.kProxy - a.kProxy);
+    for (const p of scored.slice(0, 2)) {
+      stage2Candidates.push(p);
+      stage3Queue.push({
+        ...p,
+        label: "Tilt " + p.rx + "/" + p.ry + "/" + p.rz + " (" + p.posLabel + ")",
+        stage2RankScore: p.kProxy * 12000.0 - p.stage1Penalty * 0.001,
+      });
+    }
+  }
 
   if (opts.onProgress) opts.onProgress({ stage: 3, pct: 55, detail: "Phase 2 peel verification" });
 
@@ -772,6 +964,16 @@ export function searchAutoPose(partMesh, userOptions = {}) {
   return {
     baseline: baselineResult,
     recommendations,
+    angleSweep: {
+      globalStepDeg: globalStep,
+      mediumStepDeg: mediumStep,
+      fineStepDeg: 1,
+      globalOrientations: globalCount,
+      mediumEvaluations: mediumCount,
+      fineEvaluations: fineCount,
+      basinsRefined: fineBest.length,
+      refinedBasins: fineBest.map((o) => ({ rx: o.rx, ry: o.ry, rz: o.rz, stage1Penalty: Number(o.stage1Penalty.toFixed(2)) })),
+    },
     candidatesEvaluated: {
       stage1Orientations: orientScores.length,
       stage2Placements: stage2Candidates.length,

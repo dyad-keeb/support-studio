@@ -43,6 +43,7 @@ import {
   planNotchedBladeRun,
   emitNotchedBladeMesh,
   connectBladesWithTreeFeeds,
+  dropUnlinkedGeometricBlades,
   bladePeelContacts,
   auditNotchedBlades,
 } from "./notched_blade.js";
@@ -1287,6 +1288,7 @@ export function optimizeSupports(partMesh, userOptions = {}) {
   const bladeRuns = detectBladeRuns(grid, opts, pointMinDistToGrid);
   for (let ri = 0; ri < bladeRuns.length; ri++) {
     const bl = planNotchedBladeRun(bladeRuns[ri], opts, blades.length, raftZTop);
+    if (bl) bl.geometricEdge = Boolean(bladeRuns[ri].geometricEdge);
     if (bl) blades.push(bl);
   }
   const bladeRootZ0 = opts.enableSplitRafts ? Math.max(0.55, opts.raftThicknessMm * 0.65) : 0.0;
@@ -1304,6 +1306,7 @@ export function optimizeSupports(partMesh, userOptions = {}) {
     segmentClearanceCheck,
     clusterIdBase: clusters.length + 100,
   });
+  dropUnlinkedGeometricBlades({ blades: blades, trunks, roots, branches });
 
   // Split / island chamfered rafts around active roots + blades
   const rafts = [];
@@ -1348,6 +1351,8 @@ export function optimizeSupports(partMesh, userOptions = {}) {
       });
     }
   }
+
+  if (rafts.length > 1) rafts.splice(0, rafts.length, ...mergeCloseRafts(rafts, convexHull2D));
 
   // ------------------------------------------------------------------ 6. Watertight Tessellation & Volume Tally
   const mb = new WatertightMeshBuilder(Math.max(4096, trunks.length * 120 + branches.length * 60 + connectedTips.length * 60));
@@ -1563,4 +1568,64 @@ export function optimizeSupports(partMesh, userOptions = {}) {
 
   if (opts.onProgress) opts.onProgress({ stage: "done", pct: 100, detail: "Topology optimization complete" });
   return result;
+}
+
+
+// Merge rafts whose hulls overlap or nearly touch (< 1.5 mm apart). Separate raft outlines that sit
+// this close leave bottom chamfer vertices of one raft just outside the other, which breaks the
+// outward-flare check and prints as slivers between rafts.
+function mergeCloseRafts(rafts, hullFn, gapMm = 1.5) {
+  if (!rafts || rafts.length < 2) return rafts;
+  const inside = (poly, x, y) => {
+    let c = false;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const xi = poly[i][0], yi = poly[i][1], xj = poly[j][0], yj = poly[j][1];
+      if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) c = !c;
+    }
+    return c;
+  };
+  const dseg = (px, py, a, b) => {
+    const dx = b[0] - a[0], dy = b[1] - a[1];
+    const t = Math.max(0, Math.min(1, ((px - a[0]) * dx + (py - a[1]) * dy) / (dx * dx + dy * dy || 1)));
+    return Math.hypot(px - a[0] - t * dx, py - a[1] - t * dy);
+  };
+  const cross = (a, b, c, d) => {
+    const o = (p, q, r) => Math.sign((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]));
+    return o(a, b, c) !== o(a, b, d) && o(c, d, a) !== o(c, d, b);
+  };
+  const close = (A, B) => {
+    if (A.some((p) => inside(B, p[0], p[1])) || B.some((p) => inside(A, p[0], p[1]))) return true;
+    for (let i = 0; i < A.length; i++) {
+      const a0 = A[i], a1 = A[(i + 1) % A.length];
+      for (let j = 0; j < B.length; j++) {
+        const b0 = B[j], b1 = B[(j + 1) % B.length];
+        if (cross(a0, a1, b0, b1)) return true;
+        if (Math.min(dseg(a0[0], a0[1], b0, b1), dseg(a1[0], a1[1], b0, b1), dseg(b0[0], b0[1], a0, a1), dseg(b1[0], b1[1], a0, a1)) < gapMm) return true;
+      }
+    }
+    return false;
+  };
+  let list = rafts.map((r) => ({ ...r, hull: r.hull.map((p) => [p[0], p[1]]) }));
+  let merged = true;
+  while (merged) {
+    merged = false;
+    outer:
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        if (!close(list[i].hull, list[j].hull)) continue;
+        const hull = hullFn(list[i].hull.concat(list[j].hull));
+        let area = 0;
+        for (let k = 0; k < hull.length; k++) {
+          const q = hull[(k + 1) % hull.length];
+          area += hull[k][0] * q[1] - q[0] * hull[k][1];
+        }
+        list[i] = { ...list[i], hull, areaMm2: Number((Math.abs(area) * 0.5).toFixed(2)), anchorCount: (list[i].anchorCount || 0) + (list[j].anchorCount || 0) };
+        list.splice(j, 1);
+        merged = true;
+        break outer;
+      }
+    }
+  }
+  list.forEach((r, i) => { r.id = i; });
+  return list;
 }

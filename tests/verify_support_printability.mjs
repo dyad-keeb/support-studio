@@ -452,7 +452,7 @@ check("browser_zero_errors", errors.length === 0, errors.join(" | "));
 // Verify git HEAD and README.md untouched
 const head = execFileSync("git", ["-C", webRoot, "rev-parse", "--short", "HEAD"], { encoding: "utf8" }).trim();
 const readmeMd5 = execFileSync("md5sum", [path.join(webRoot, "README.md")], { encoding: "utf8" }).split(" ")[0];
-check("git_head_0cafc42", head === "0cafc42", head);
+check("git_head_25f2218", head === "25f2218", head);
 check("readme_untouched", readmeMd5 === "28a3433f36d2cd7d6207d8c30f74426c", readmeMd5);
 
 await browser.close();

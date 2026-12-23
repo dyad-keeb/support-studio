@@ -450,13 +450,17 @@ export function optimizeToTargetConfidence(input = {}) {
       active = screened[activeIdx];
     } else if (needSwitch && !triedLocalPerturb) {
       triedLocalPerturb = true;
-      // Local orientation refinement (+/- 12 deg around bestOverall) to escape coarse-grid local minima
+      // Local orientation refinement (1 deg steps around bestOverall) to settle the pose at 1 deg precision
       const baseRot = bestOverall.pose ? bestOverall.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 };
       const corner = bestOverall.pose?.posLabel || "front-left";
+      // 1 deg steps on each axis around the best pose
       const deltas = [
-        { drx: 0, dry: 12, drz: 0 },
-        { drx: -12, dry: 0, drz: 0 },
-        { drx: 0, dry: -12, drz: 12 },
+        { drx: 1, dry: 0, drz: 0 },
+        { drx: -1, dry: 0, drz: 0 },
+        { drx: 0, dry: 1, drz: 0 },
+        { drx: 0, dry: -1, drz: 0 },
+        { drx: 0, dry: 0, drz: 1 },
+        { drx: 0, dry: 0, drz: -1 },
       ];
       let bestLocal = null;
       for (let di = 0; di < deltas.length; di++) {
@@ -479,7 +483,7 @@ export function optimizeToTargetConfidence(input = {}) {
           minZPct: bestLocal.summary.minZPct,
           worstZBand: bestLocal.summary.worstZBand,
           dominantMode: bestLocal.summary.worstMode,
-          action: "Local orientation refinement (+/-12 deg around best basin)",
+          action: "Local orientation refinement (1 deg steps on rx, ry, rz around best basin)",
           supportVolumeMm3: Number(bestLocal.volumeMm3.toFixed(0)),
         });
         if (isBetterCandidate(bestLocal, bestOverall)) {

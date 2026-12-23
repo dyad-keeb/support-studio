@@ -157,7 +157,7 @@ export function createAutoPoseUI({ containerEl, getInput, getCalibration, onAppl
       result = res;
       render();
       saveJobResult("autopose", res);
-      setStatus("Found " + res.recommendations.length + " poses in " + Math.round(lastWallMs) + " ms" + (runner.threaded ? "" : " on the main thread") + ".");
+      setStatus("Found " + res.recommendations.length + " poses in " + Math.round(lastWallMs) + " ms, refined to 1 deg" + (runner.threaded ? "" : " on the main thread") + ".");
       return res;
     } catch (e) {
       if (signal && signal.aborted) setStatus("Auto-Pose cancelled.");

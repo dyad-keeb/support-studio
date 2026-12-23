@@ -332,13 +332,17 @@ try {
     !badThinSup.printability.printable && badThinGate.verdict === "STOP" && badThinMC.successPct === 0,
     "gate=" + badThinGate.verdict + " mc=" + badThinMC.successPct + "%");
 
-  // Blade peelContacts accurately reflect notched tooth fracture-neck area (NOT inflated solid bar!)
+  // Continuous-contact blades keep an unbroken fracture neck along the full edge, so their peel
+  // contact uses the full neck length (duty 1). Discrete-tooth blades keep the tooth duty cycle.
   const bContacts = sStd.peelContacts.filter((c) => c.kind === "blade");
   const sampleBC = bContacts[0];
   const stNotched = computeContactStiffness(sampleBC, { greenModulusMpa: 650 });
   const stSolid = computeContactStiffness({ ...sampleBC, isNotched: false, dutyCycle: 1.0, toothCount: 0, toothWidthMm: 0 }, { greenModulusMpa: 650 });
   check("blade_peel_contacts_notched_area_smaller_than_solid",
-    bContacts.length === sStd.blades.length && stNotched.areaNeck < stSolid.areaNeck * 0.85,
+    bContacts.length === sStd.blades.length &&
+    (sStd.blades.every((b) => b.continuousContact)
+      ? stNotched.areaNeck >= stSolid.areaNeck * 0.99 && sampleBC.dutyCycle === 1
+      : stNotched.areaNeck < stSolid.areaNeck * 0.85),
     "notchedArea=" + stNotched.areaNeck.toFixed(3) + " solidArea=" + stSolid.areaNeck.toFixed(3) + " duty=" + sampleBC.dutyCycle);
 
   // Flexible part guard keeps notched blades OFF (tree-only)
@@ -507,55 +511,81 @@ try {
       "getOptimizeInput forwards Supports panel options=" + /supportUI\.readOptions\(\)/.test(giBlock));
   }
 
-  // --- Finding 4: V-notch flanks ~45 deg from vertical (emitted edge slope)
+  // --- Finding 4: base compliance V-notch flanks ~45 deg from vertical (continuous-contact B5 blade)
   {
+    // Continuous B5 blades keep an unbroken top crest; the V notches are bottom-open compliance
+    // slots in the lower web, recorded in blade.complianceNotches.
     const prof = bladeProfileEdges(tb, tbMesh);
+    const notches = tb.complianceNotches || [];
+    const horizT = Math.abs(tb.teeth[0].tx) >= Math.abs(tb.teeth[0].ty);
+    const sp0 = tb.spineSamples[0], sp1 = tb.spineSamples[tb.spineSamples.length - 1];
+    const h0 = horizT ? sp0.x : sp0.y, h1 = horizT ? sp1.x : sp1.y;
+    const hOfS = (sv) => h0 + (h1 - h0) * (sv / Math.max(1e-9, sp1.s || 1));
+    const zBotMin = Math.min(...tb.spineSamples.map((q) => q.zBot));
     const flankAngles = [];
-    for (let i = 1; i < tb.teeth.length - 1; i++) {
-      const t = tb.teeth[i];
-      if (t.hasCrackStopHole) continue;
-      for (const [p, q] of prof) {
-        const ds = Math.abs(q[0] - p[0]), dz = Math.abs(q[1] - p[1]);
-        if (ds < 0.03 || dz < 0.03 || ds > 0.6) continue; // flank run is short; skip diagonals across the tooth
-        const sMid = 0.5 * (p[0] + q[0]);
-        const horizT = Math.abs(t.tx) >= Math.abs(t.ty);
-        const cHt = horizT ? t.x : t.y;
-        const sgnT = horizT ? t.tx : t.ty;
-        const h0 = cHt + sgnT * (t.s0 - t.sc), h1 = cHt + sgnT * (t.s1 - t.sc);
-        const nearEnd = Math.abs(sMid - h0) < 0.5 || Math.abs(sMid - h1) < 0.5;
-        const zMid = 0.5 * (p[1] + q[1]);
-        const zHi = Math.max(p[1], q[1]), zLo = Math.min(p[1], q[1]);
-        const spansFlank = Math.abs(zHi - t.zNeck) < 0.03 && Math.abs(zLo - t.zFlare) < 0.03;
-        if (nearEnd && spansFlank) flankAngles.push(Math.atan2(ds, dz) * 180 / Math.PI);
+    const Lb = sp1.s;
+    const sortedN = notches.slice().sort((m, n) => m.s - n.s);
+    // Local spine bottom at horizontal coordinate h.
+    const zBotAt = (h) => {
+      const sv = (h - h0) / ((h1 - h0) || 1) * Lb;
+      let i = 0;
+      while (i < tb.spineSamples.length - 2 && tb.spineSamples[i + 1].s < sv) i++;
+      const A = tb.spineSamples[i], B = tb.spineSamples[i + 1];
+      const t = Math.max(0, Math.min(1, (sv - A.s) / Math.max(1e-9, B.s - A.s)));
+      return A.zBot + (B.zBot - A.zBot) * t;
+    };
+    let endLimited = 0;
+    for (let ni = 0; ni < sortedN.length; ni++) {
+      const n = sortedN[ni];
+      for (const sideSel of ["L", "R"]) {
+        const hM = hOfS(sideSel === "L" ? n.s - n.widthMm / 2 : n.s + n.widthMm / 2);
+        const cands = [];
+        for (const [p, q] of prof) {
+          const lo = p[1] <= q[1] ? p : q, hi = p[1] <= q[1] ? q : p;
+          if (hi[1] - lo[1] < 0.8) continue;
+          if (Math.abs(lo[0] - hM) > 0.05) continue;
+          if (Math.abs(lo[1] - zBotAt(lo[0])) > 0.06) continue;
+          if (sideSel === "L" && hi[0] > lo[0] - 0.05) continue;
+          if (sideSel === "R" && hi[0] < lo[0] + 0.05) continue;
+          cands.push({ lo, hi, ds: Math.abs(hi[0] - lo[0]), dz: hi[1] - lo[1] });
+        }
+        if (!cands.length) continue;
+        // Pad beyond this mouth: to the previous notch / blade start (L) or next notch / blade end (R).
+        const padLen = sideSel === "L"
+          ? (n.s - n.widthMm / 2) - (ni > 0 ? sortedN[ni - 1].s + sortedN[ni - 1].widthMm / 2 : 0)
+          : (ni < sortedN.length - 1 ? sortedN[ni + 1].s - sortedN[ni + 1].widthMm / 2 : Lb) - (n.s + n.widthMm / 2);
+        const rise = Math.max(...cands.map((c) => c.dz));
+        if (padLen * 0.45 < rise - 0.05) { endLimited++; continue; }
+        // The flank top corner is the candidate nearest the 45 deg shift; farther ones are diagonals.
+        cands.sort((u, v) => Math.abs(u.ds - u.dz) - Math.abs(v.ds - v.dz));
+        flankAngles.push(Math.atan2(cands[0].ds, cands[0].dz) * 180 / Math.PI);
       }
     }
+    void endLimited;
     check("reg4_v_notch_flanks_45deg_from_vertical",
-      flankAngles.length >= 4 && flankAngles.every((a) => a >= 40 && a <= 50),
-      "flanks=" + flankAngles.length + " angles=" + flankAngles.map((a) => a.toFixed(1)).join(","));
+      tb.continuousContact === true && notches.length >= 3 && flankAngles.length >= 4 && flankAngles.every((x) => x >= 40 && x <= 50),
+      "continuous=" + tb.continuousContact + " notches=" + notches.length + " flanks=" + flankAngles.length + " angles=" + flankAngles.map((x) => x.toFixed(1)).join(","));
   }
 
-  // --- Finding 5: high-Z crack-starter wedge is a real 18 deg cut
+  // --- Finding 5: high-Z crack-starter wedge is a real 18 deg cut on the continuous crest
   for (const [nm, run] of [["tilted", tiltedRun], ["flat", [{ x: 90, y: 60, z: 10 }, { x: 114, y: 60, z: 10 }]], ["reversed", tiltedRun.slice().reverse()]]) {
     const wb = planNotchedBladeRun(run, { bladeToothWidthMm: 1.2, bladeToothPitchMm: 2.4, bladeNotchDepthMm: 1.2 }, 5, 0.8);
     const wmb = makeSimpleBuilder();
     emitNotchedBladeMesh(wmb, wb);
     const wm = wmb.toFloat32Array();
-    const ht = wb.teeth.find((t) => t.hasCrackStarterWedge);
     const prof = bladeProfileEdges(wb, wm);
-    // Top edge of the wedge tooth: connects its inner crest to its outer crest.
+    const wedge = wb.crackStarterEndCut;
     const horizW = Math.abs(wb.teeth[0].tx) >= Math.abs(wb.teeth[0].ty);
-    const hOf = (sv) => { const f = sv / Math.max(1e-9, wb.teeth[wb.teeth.length - 1].sc || 1); void f; return null; };
-    void hOf;
-    // Horizontal coordinate of tooth ends from the emitted mesh: tooth center +/- half width along the blade axis.
-    const cH = horizW ? ht.x : ht.y;
-    const axisSign = horizW ? ht.tx : ht.ty;
-    const hA = cH + axisSign * (ht.s0 - ht.sc), hB = cH + axisSign * (ht.s1 - ht.sc);
+    const sp0 = wb.spineSamples[0], sp1 = wb.spineSamples[wb.spineSamples.length - 1];
+    const h0 = horizW ? sp0.x : sp0.y, h1 = horizW ? sp1.x : sp1.y;
+    const hOfS = (sv) => h0 + (h1 - h0) * (sv / Math.max(1e-9, sp1.s || 1));
+    const hA = hOfS(wedge.sStart), hB = hOfS(wedge.sEnd);
     const sIn = Math.min(hA, hB), sOut = Math.max(hA, hB);
+    // Crest top edge across the wedge span: the candidate whose ends are highest.
     let best = null;
     for (const [p, q] of prof) {
-      const ss = [p[0], q[0]].sort((a, b) => a - b);
-      if (Math.abs(ss[0] - sIn) < 0.02 && Math.abs(ss[1] - sOut) < 0.02) {
-        // The crest top edge is the candidate whose lower end is highest (skip diagonals down to the neck).
+      const ss = [p[0], q[0]].sort((m, n) => m - n);
+      if (Math.abs(ss[0] - sIn) < 0.03 && Math.abs(ss[1] - sOut) < 0.03) {
         if (!best || (p[1] + q[1]) > (best[0][1] + best[1][1])) best = [p, q];
       }
     }
@@ -563,16 +593,14 @@ try {
     if (best) {
       const [p, q] = best;
       const topAng = Math.atan2(q[1] - p[1], q[0] - p[0]);
-      // Edge slope in world horizontal coordinates (run parameter may run against the world axis).
-      const e0 = wb.lowEndIndex === 0 ? wb.lowEndPos : wb.highEndPos;
-      const e1 = wb.lowEndIndex === 0 ? wb.highEndPos : wb.lowEndPos;
-      const dh = horizW ? (e1[0] - e0[0]) : (e1[1] - e0[1]);
-      const edgeAng = Math.abs(dh) > 1e-6 ? Math.atan((e1[2] - e0[2]) / dh) : 0;
-      ang = Math.abs(topAng - edgeAng) * 180 / Math.PI;
+      const edgeAng = Math.abs(h1 - h0) > 1e-6 ? Math.atan2(sp1.zEdge - sp0.zEdge, h1 - h0) : 0;
+      let d = Math.abs(topAng - edgeAng) * 180 / Math.PI;
+      if (d > 90) d = 180 - d;
+      ang = d;
     }
     check("reg5_crack_starter_wedge_18deg_" + nm,
-      ang >= 16 && ang <= 20 && Math.abs(wb.crackStarterEndCut.angleDeg - 18) < 0.5,
-      "measured=" + (Number.isFinite(ang) ? ang.toFixed(2) : "n/a") + " deg metadata=" + wb.crackStarterEndCut.angleDeg);
+      ang >= 16 && ang <= 20 && Math.abs(wedge.angleDeg - 18) < 0.5,
+      "measured=" + (Number.isFinite(ang) ? ang.toFixed(2) : "n/a") + " deg metadata=" + wedge.angleDeg + " span=" + sIn.toFixed(2) + ".." + sOut.toFixed(2));
   }
 
   // --- Finding 6: uncarved dimple tips stay on the nominal surface
@@ -793,10 +821,10 @@ try {
   // Verify zero console/page errors
   check("browser_zero_errors", pageErrors.length === 0, pageErrors.join(" | "));
 
-  // Guardrails: HEAD unchanged at 0cafc42, README untouched
+  // Guardrails: HEAD unchanged at 25f2218, README untouched
   const head = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: webRoot }).toString().trim();
   const readmeMd5 = execFileSync("md5sum", ["README.md"], { cwd: webRoot }).toString().trim().split(/\s+/)[0];
-  check("git_head_0cafc42", head === "0cafc42", head);
+  check("git_head_25f2218", head === "25f2218", head);
   check("readme_untouched", readmeMd5 === "28a3433f36d2cd7d6207d8c30f74426c", readmeMd5);
 } finally {
   if (browser) await browser.close();

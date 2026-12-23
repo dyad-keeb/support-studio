@@ -14,6 +14,7 @@ import {
   planNotchedBladeRun,
   emitNotchedBladeMesh,
   connectBladesWithTreeFeeds,
+  dropUnlinkedGeometricBlades,
   bladePeelContacts,
   auditNotchedBlades,
 } from "./notched_blade.js";
@@ -676,6 +677,7 @@ function detectContactsAndLowestEdges(grid, opts) {
   const bladeEdges = [];
   for (let ri = 0; ri < bladeRuns.length; ri++) {
     const bl = planNotchedBladeRun(bladeRuns[ri], opts, bladeEdges.length, raftZTopForBlades);
+    if (bl) bl.geometricEdge = Boolean(bladeRuns[ri].geometricEdge);
     if (bl) bladeEdges.push(bl);
   }
 
@@ -1245,6 +1247,7 @@ export function generateSupports(partMesh, userOptions = {}) {
     segmentClearanceCheck,
     clusterIdBase: clusters.length + 100,
   });
+  dropUnlinkedGeometricBlades({ blades: bladeEdges, trunks, roots, branches });
 
     // 5. Inter-trunk diagonal X-bracing (strictly >= 45 deg, ZERO horizontal braces)
   const braceR = opts.braceDiameterMm * 0.5;
@@ -1314,6 +1317,8 @@ export function generateSupports(partMesh, userOptions = {}) {
     }
   }
 
+  if (rafts.length > 1) rafts.splice(0, rafts.length, ...mergeCloseRafts(rafts, convexHull2D));
+
   // 8. Tessellate all 5 support families into a single watertight, outward-oriented Float32Array
   const mb = new MeshBuilder(Math.max(4096, trunks.length * 120 + branches.length * 60 + tips.length * 60));
   const sides = opts.cylinderSides;
@@ -1340,6 +1345,12 @@ export function generateSupports(partMesh, userOptions = {}) {
   for (let i = 0; i < branches.length; i++) {
     const br = branches[i];
     mb.addFrustum(br.x0, br.y0, br.z0, br.x1, br.y1, br.z1, br.r0, br.r1, sides);
+    if (br.kind === "blade_feed") {
+      // Joint sphere at the blade anchor: the angled feed ends in a tilted cap, so on a diagonal
+      // blade the low-end bottom corner on the far side of the feed can start as a loose sliver.
+      // The sphere fills the full blade bottom width around the anchor and stays inside the blade.
+      mb.addJointSphere(br.x1, br.y1, br.z1, br.r1);
+    }
   }
 
   for (let i = 0; i < tips.length; i++) {
@@ -1480,4 +1491,64 @@ export function generateSupports(partMesh, userOptions = {}) {
       runtimeMs: Number(runtimeMs.toFixed(1)),
     },
   };
+}
+
+
+// Merge rafts whose hulls overlap or nearly touch (< 1.5 mm apart). Separate raft outlines that sit
+// this close leave bottom chamfer vertices of one raft just outside the other, which breaks the
+// outward-flare check and prints as slivers between rafts.
+function mergeCloseRafts(rafts, hullFn, gapMm = 1.5) {
+  if (!rafts || rafts.length < 2) return rafts;
+  const inside = (poly, x, y) => {
+    let c = false;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const xi = poly[i][0], yi = poly[i][1], xj = poly[j][0], yj = poly[j][1];
+      if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) c = !c;
+    }
+    return c;
+  };
+  const dseg = (px, py, a, b) => {
+    const dx = b[0] - a[0], dy = b[1] - a[1];
+    const t = Math.max(0, Math.min(1, ((px - a[0]) * dx + (py - a[1]) * dy) / (dx * dx + dy * dy || 1)));
+    return Math.hypot(px - a[0] - t * dx, py - a[1] - t * dy);
+  };
+  const cross = (a, b, c, d) => {
+    const o = (p, q, r) => Math.sign((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]));
+    return o(a, b, c) !== o(a, b, d) && o(c, d, a) !== o(c, d, b);
+  };
+  const close = (A, B) => {
+    if (A.some((p) => inside(B, p[0], p[1])) || B.some((p) => inside(A, p[0], p[1]))) return true;
+    for (let i = 0; i < A.length; i++) {
+      const a0 = A[i], a1 = A[(i + 1) % A.length];
+      for (let j = 0; j < B.length; j++) {
+        const b0 = B[j], b1 = B[(j + 1) % B.length];
+        if (cross(a0, a1, b0, b1)) return true;
+        if (Math.min(dseg(a0[0], a0[1], b0, b1), dseg(a1[0], a1[1], b0, b1), dseg(b0[0], b0[1], a0, a1), dseg(b1[0], b1[1], a0, a1)) < gapMm) return true;
+      }
+    }
+    return false;
+  };
+  let list = rafts.map((r) => ({ ...r, hull: r.hull.map((p) => [p[0], p[1]]) }));
+  let merged = true;
+  while (merged) {
+    merged = false;
+    outer:
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        if (!close(list[i].hull, list[j].hull)) continue;
+        const hull = hullFn(list[i].hull.concat(list[j].hull));
+        let area = 0;
+        for (let k = 0; k < hull.length; k++) {
+          const q = hull[(k + 1) % hull.length];
+          area += hull[k][0] * q[1] - q[0] * hull[k][1];
+        }
+        list[i] = { ...list[i], hull, areaMm2: Number((Math.abs(area) * 0.5).toFixed(2)), anchorCount: (list[i].anchorCount || 0) + (list[j].anchorCount || 0) };
+        list.splice(j, 1);
+        merged = true;
+        break outer;
+      }
+    }
+  }
+  list.forEach((r, i) => { r.id = i; });
+  return list;
 }

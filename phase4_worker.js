@@ -44,6 +44,7 @@ export function runPhase4Job(req) {
       baseline: res.baseline,
       recommendations: res.recommendations,
       candidatesEvaluated: res.candidatesEvaluated,
+      angleSweep: res.angleSweep || null,
       calibrationUsed: calSummary(res.calibration),
       runtimeMs: res.runtimeMs,
       wallMs: Number((now() - t0).toFixed(1)),
