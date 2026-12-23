@@ -84,7 +84,7 @@ export const DEFAULT_SUPPORT_OPTIONS = Object.freeze({
   dimpleRadiusMm: 0.35,
   // Cross-bracing and sacrificial window ties
   enableCrossBracing: true,
-  braceSpacingZMm: 11.0,
+  braceSpacingZMm: 12.0,
   braceMaxSpanMm: 26.0,
   // Near-horizontal sacrificial window ties are not printable (< 45 deg), so off by default
   enableWindowTies: false,
@@ -1413,11 +1413,20 @@ export function generateSupports(partMesh, userOptions = {}) {
         braceDiameterMm: opts.braceDiameterMm,
         braceSpacingZMm: opts.braceSpacingZMm,
         braceMaxSpanMm: opts.braceMaxSpanMm,
-        maxNeighbors: 3,
+        maxNeighbors: 2,
         slendernessLimit: 0,
+        enforceSameBay: true,
+        fullXBracing: true,
         segmentClearanceCheck,
       })
     : [];
+
+  // Record brace assignments back onto each tip bay for break-away inspection
+  for (let i = 0; i < bays.length; i++) bays[i].braceIds = [];
+  for (let i = 0; i < braces.length; i++) {
+    const bid = braces[i].bayId;
+    if (bid >= 0 && bid < bays.length) bays[bid].braceIds.push(braces[i].id);
+  }
 
   // 6. Sacrificial window ties
   const windowTies = detectWindowTies(grid, opts);
@@ -1653,6 +1662,8 @@ export function generateSupports(partMesh, userOptions = {}) {
       bladeToothCount: bladeAudit.totalTeeth,
       windowTieCount: windowTies.length,
       braceCount: braces.length,
+      crossBayBraceCount: printability.crossBayBraceCount || 0,
+      intraBayBraceCount: braces.length - (printability.crossBayBraceCount || 0),
       raftCount: rafts.length,
       dimpleCount: activeDimples.length,
       dimpleSkippedCount: skippedDimples.length,

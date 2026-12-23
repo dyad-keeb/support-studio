@@ -167,6 +167,8 @@ export function buildDiagonalBraces({
   braceMaxSpanMm = 26.0,
   maxNeighbors = 2,
   slendernessLimit = 0,
+  enforceSameBay = false,
+  fullXBracing = false,
   segmentClearanceCheck,
 }) {
   const braces = [];
@@ -184,8 +186,13 @@ export function buildDiagonalBraces({
     for (let j = 0; j < trunks.length; j++) {
       if (j === i) continue;
       const b = trunks[j];
+      if (enforceSameBay) {
+        if (a.bayId === undefined || b.bayId === undefined || a.bayId < 0 || a.bayId !== b.bayId) {
+          continue;
+        }
+      }
       const d = Math.hypot(a.rootX - b.rootX, a.rootY - b.rootY);
-      if (d >= 4.0 && d <= braceMaxSpanMm) nbrs.push({ j, b, d });
+      if (d >= 3.2 && d <= braceMaxSpanMm) nbrs.push({ j, b, d });
     }
     nbrs.sort((p, q) => p.d - q.d);
 
@@ -241,7 +248,8 @@ export function buildDiagonalBraces({
             id: braces.length,
             trunkA: tA,
             trunkB: tB,
-            kind: "diagonal",
+            bayId: a.bayId !== undefined && a.bayId === b.bayId ? a.bayId : -1,
+            kind: fullXBracing ? "x_brace" : "diagonal",
             angleDeg: Number(ang.toFixed(1)),
             x0: p0[0], y0: p0[1], z0: p0[2],
             x1: p1[0], y1: p1[1], z1: p1[2],
@@ -254,8 +262,8 @@ export function buildDiagonalBraces({
         const firstOk = (bayIdx % 2 === 0)
           ? tryDiag(pA0, pB1, a.id, b.id)
           : tryDiag(pB0, pA1, b.id, a.id);
-        // Add opposing X-diagonal on base bay or if first diagonal was blocked by part clearance
-        if (bayIdx === 0 || !firstOk) {
+        // Add opposing X-diagonal on full X-braced tall bays, base bay, or if first diagonal was blocked
+        if (fullXBracing || bayIdx === 0 || !firstOk) {
           if (bayIdx % 2 === 0) tryDiag(pB0, pA1, b.id, a.id);
           else tryDiag(pA0, pB1, a.id, b.id);
         }
@@ -300,6 +308,7 @@ export function analyzeSupportPrintability(supportResult, opts = {}) {
   let minBraceAngleDeg = 90.0;
   let horizontalBraceCount = 0;
   let orphanBraceCount = 0;
+  let crossBayBraceCount = 0;
   for (let i = 0; i < braces.length; i++) {
     const br = braces[i];
     const ang = segmentElevationDeg(br.x0, br.y0, br.z0, br.x1, br.y1, br.z1, false);
@@ -307,6 +316,13 @@ export function analyzeSupportPrintability(supportResult, opts = {}) {
     if (ang < minAngleDeg - tol) horizontalBraceCount++;
     if (br.trunkA !== undefined && !trunkMap.has(br.trunkA)) orphanBraceCount++;
     else if (br.trunkB !== undefined && !trunkMap.has(br.trunkB)) orphanBraceCount++;
+    else if (br.trunkA !== undefined && br.trunkB !== undefined) {
+      const tA = trunkMap.get(br.trunkA);
+      const tB = trunkMap.get(br.trunkB);
+      if (tA && tB && tA.bayId !== undefined && tB.bayId !== undefined && tA.bayId >= 0 && tB.bayId >= 0 && tA.bayId !== tB.bayId) {
+        crossBayBraceCount++;
+      }
+    }
   }
 
   // 2. Branches
@@ -443,6 +459,7 @@ export function analyzeSupportPrintability(supportResult, opts = {}) {
   return {
     minBraceAngleDeg: Number(minBraceAngleDeg.toFixed(1)),
     horizontalBraceCount,
+    crossBayBraceCount,
     minBranchAngleDeg: Number(Math.min(minBranchAngleDeg, minTrunkAngleDeg).toFixed(1)),
     shallowBranchCount: totalShallowBranchAndTrunk,
     minTrunkAngleDeg: Number(minTrunkAngleDeg.toFixed(1)),

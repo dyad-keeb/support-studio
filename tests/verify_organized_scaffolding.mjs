@@ -255,5 +255,81 @@ check(
     " d45RedundantBays=" + d45Res.bayAudit.redundantBayCount + "/" + d45Res.bayAudit.activeBayCount
 );
 
+// ================================================================= Step 10: Height-based intra-bay X-bracing with break-away gaps
+check(
+  "step10_zero_cross_bay_braces",
+  [fbRes, ovRes, d45Res, catRes].every((r) => {
+    const tMap = new Map(r.trunks.map((t) => [t.id, t]));
+    const bad = r.braces.filter((br) => tMap.get(br.trunkA)?.bayId !== tMap.get(br.trunkB)?.bayId);
+    return bad.length === 0 && (r.printability.crossBayBraceCount || 0) === 0;
+  }),
+  "braces(fb/ov/d45/cat)=" + [fbRes, ovRes, d45Res, catRes].map((r) => r.braces.length).join("/") +
+    " crossBay=" + [fbRes, ovRes, d45Res, catRes].map((r) => r.printability.crossBayBraceCount || 0).join("/")
+);
+check(
+  "step10_tall_bays_get_height_x_braces",
+  d45Res.braces.length >= 20 &&
+    d45Res.braces.every((br) => br.kind === "x_brace") &&
+    catRes.braces.length >= 20 &&
+    catRes.braces.every((br) => br.kind === "x_brace"),
+  "d45Braces=" + d45Res.braces.length + " catBraces=" + catRes.braces.length
+);
+check(
+  "step10_all_braces_printable_ge_45",
+  [fbRes, ovRes, d45Res, catRes].every((r) => r.printability.minBraceAngleDeg >= 45.0 && r.printability.horizontalBraceCount === 0),
+  "minBraceDeg(fb/ov/d45/cat)=" + [fbRes, ovRes, d45Res, catRes].map((r) => r.printability.minBraceAngleDeg).join("/")
+);
+check(
+  "step10_breakaway_gap_between_tip_bays",
+  (() => {
+    const active = d45Res.bays.filter((b) => b.trunkIds.length > 0);
+    const tMap = new Map(d45Res.trunks.map((t) => [t.id, t]));
+    let minGap = Infinity;
+    for (let i = 0; i < active.length; i++) {
+      for (let j = i + 1; j < active.length; j++) {
+        for (const tidA of active[i].trunkIds) {
+          const a = tMap.get(tidA);
+          for (const tidB of active[j].trunkIds) {
+            const b = tMap.get(tidB);
+            const d = Math.hypot(a.rootX - b.rootX, a.rootY - b.rootY);
+            if (d < minGap) minGap = d;
+          }
+        }
+      }
+    }
+    return active.length >= 2 && minGap >= 1.9;
+  })(),
+  (() => {
+    const active = d45Res.bays.filter((b) => b.trunkIds.length > 0);
+    const tMap = new Map(d45Res.trunks.map((t) => [t.id, t]));
+    let minGap = Infinity;
+    for (let i = 0; i < active.length; i++) {
+      for (let j = i + 1; j < active.length; j++) {
+        for (const tidA of active[i].trunkIds) {
+          const a = tMap.get(tidA);
+          for (const tidB of active[j].trunkIds) {
+            const b = tMap.get(tidB);
+            const d = Math.hypot(a.rootX - b.rootX, a.rootY - b.rootY);
+            if (d < minGap) minGap = d;
+          }
+        }
+      }
+    }
+    return "minCrossBayPillarGap=" + minGap.toFixed(2) + " mm";
+  })()
+);
+check(
+  "step10_watertight_d45_and_cat_supports",
+  (() => {
+    const gD45 = runClearanceGate({ positions: d45, tags: null }, d45Res, {});
+    const gCat = runClearanceGate({ positions: cat, tags: null }, catRes, {});
+    return gD45.metrics.watertight && gD45.metrics.openBoundaryEdges === 0 &&
+      gCat.metrics.watertight && gCat.metrics.openBoundaryEdges === 0 &&
+      gD45.checks.find((c) => c.id === "printability")?.status === "PASS" &&
+      gCat.checks.find((c) => c.id === "printability")?.status === "PASS";
+  })(),
+  "d45 & cat watertight + printability PASS"
+);
+
 console.log("\nSUMMARY: " + pass + " PASS, " + fail + " FAIL");
 process.exit(fail > 0 ? 1 : 0);
