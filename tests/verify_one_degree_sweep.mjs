@@ -130,6 +130,57 @@ const d45 = parseSTL(readFileSync(path.join(webRoot, "samples/ripple_case_right_
     "recommendations: " + bfmt);
 }
 
+// ---------------------------------------------------------------- 1d. Step 2: flat rounded-rectangle plate corner start
+{
+  // 70 x 46 x 2.4 mm rounded-rectangle plate (representative thin bottom cover).
+  const w = 70, d = 46, h = 2.4, r = 6, segs = 6;
+  const pts = [];
+  const corners = [
+    [w / 2 - r, d / 2 - r, 0],
+    [-w / 2 + r, d / 2 - r, Math.PI / 2],
+    [-w / 2 + r, -d / 2 + r, Math.PI],
+    [w / 2 - r, -d / 2 + r, 3 * Math.PI / 2],
+  ];
+  for (const [cx, cy, a0] of corners) {
+    for (let i = 0; i <= segs; i++) {
+      const a = a0 + (i / segs) * (Math.PI / 2);
+      pts.push([cx + Math.cos(a) * r, cy + Math.sin(a) * r]);
+    }
+  }
+  const tris = [];
+  const pushTri = (a, b, c) => tris.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+  for (let i = 0; i < pts.length; i++) {
+    const p0 = pts[i], p1 = pts[(i + 1) % pts.length];
+    pushTri([0, 0, 0], [p1[0], p1[1], 0], [p0[0], p0[1], 0]);
+    pushTri([0, 0, h], [p0[0], p0[1], h], [p1[0], p1[1], h]);
+    pushTri([p0[0], p0[1], 0], [p1[0], p1[1], 0], [p1[0], p1[1], h]);
+    pushTri([p0[0], p0[1], 0], [p1[0], p1[1], h], [p0[0], p0[1], h]);
+  }
+  const plate = new Float32Array(tris);
+  const rp = searchAutoPose({ positions: plate }, {});
+  const pb = rp.baseline;
+  const bfl = pb && pb.firstLayerStart;
+  check("autopose_plate_reports_first_layer_start_fields",
+    Boolean(bfl && typeof bfl.type === "string" && Number.isFinite(bfl.spanMm) && Number.isFinite(bfl.areaMm2) && Number.isFinite(bfl.earlyAreaRamp)),
+    "baseline firstLayerStart=" + JSON.stringify(bfl));
+  check("autopose_plate_baseline_detected_as_face_start",
+    Boolean(bfl && bfl.type === "face" && bfl.areaMm2 > 2000 && bfl.spanMm > 40),
+    "baseline firstLayerStart=" + JSON.stringify(bfl));
+  const precs = rp.recommendations || [];
+  const cornerTwoAxis = precs.filter((c) => {
+    const rx = Math.abs(c.rotationDeg.rx), ry = Math.abs(c.rotationDeg.ry);
+    return rx >= 8 && ry >= 8 && c.firstLayerStart && c.firstLayerStart.type === "corner" && c.firstLayerStart.spanMm <= 16;
+  });
+  const pfmt = precs.map((c) => c.rotationDeg.rx + "/" + c.rotationDeg.ry + "/" + c.rotationDeg.rz +
+    " " + (c.firstLayerStart ? c.firstLayerStart.type + " span=" + c.firstLayerStart.spanMm : "none")).join(", ");
+  check("autopose_plate_finds_two_axis_corner_start",
+    cornerTwoAxis.length >= 1 && precs[0] && Math.abs(precs[0].rotationDeg.rx) >= 8 && Math.abs(precs[0].rotationDeg.ry) >= 8,
+    "recommendations: " + pfmt);
+  check("autopose_plate_corner_start_beats_flat_baseline",
+    Boolean(precs[0] && precs[0].score > pb.score && precs[0].firstLayerStart && precs[0].firstLayerStart.areaMm2 < pb.firstLayerStart.areaMm2 * 0.1),
+    "top=" + (precs[0] && precs[0].score) + " base=" + (pb && pb.score));
+}
+
 // ---------------------------------------------------------------- 2. Confidence optimizer +/-1 deg refinement
 {
   const src = readFileSync(path.join(webRoot, "engine/confidence_optimizer.js"), "utf8");

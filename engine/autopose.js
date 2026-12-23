@@ -405,8 +405,34 @@ function buildMinimaCloud(positions, origBounds) {
   };
 }
 
-function countUnsupportedMinima(cloud, R) {
-  if (!cloud || cloud.count < 1) return 0;
+const FIRST_LAYER_BAND_MM = 0.45;
+const EARLY_RAMP_TOP_MM = 3.0;
+
+/**
+ * Classify a first-layer footprint using 2D principal-axis spans and area.
+ * Handles rotated straight edges cleanly without confusing diagonal bbox for a face.
+ */
+function classifyFirstLayerFootprint(areaMm2, majorMm, minorMm) {
+  if (areaMm2 <= 75.0 && majorMm <= 16.0) return "corner";
+  if (minorMm <= 7.0 || (majorMm / Math.max(minorMm, 0.5) >= 3.0 && minorMm <= 14.0)) return "edge";
+  return "face";
+}
+
+function firstLayerStartPenaltyFast(fl, heightMm = 0) {
+  if (!fl) return 0;
+  // Penalize long abrupt flat-edge or face starts while keeping penalty bounded below 1 unsupported minimum (600).
+  // A tall part resting on a flat base (height >= 0.9 * base span) is self-supporting, so temper its face penalty.
+  const isSelfSupportingBase = fl.type === "face" && fl.spanMm > 1.0 && heightMm >= fl.spanMm * 0.9;
+  const spanPen = Math.max(0, fl.spanMm - 10.0) * (isSelfSupportingBase ? 1.4 : 3.2);
+  const areaPen = Math.min(isSelfSupportingBase ? 90.0 : 220.0, Math.max(0, fl.areaMm2 - 40.0) * (isSelfSupportingBase ? 0.06 : 0.14));
+  const typePen = fl.type === "face" ? (isSelfSupportingBase ? 35.0 : 85.0) : (fl.type === "edge" ? 55.0 : 0.0);
+  const rampPen = Math.min(60.0, Math.max(0, fl.earlyAreaRamp - 45.0) * 0.35);
+  return Math.min(isSelfSupportingBase ? 165.0 : 390.0, spanPen + areaPen + typePen + rampPen);
+}
+
+function analyzeBottomEnvelope(cloud, R) {
+  const emptyFl = { type: "corner", spanMm: 0, minorMm: 0, areaMm2: 0, earlyAreaRamp: 0 };
+  if (!cloud || cloud.count < 1) return { unsupportedMinima: 0, firstLayerStart: emptyFl };
   const { count, x, y, z, gridN, lo, flag, label, queue } = cloud;
   const W = gridN;
   const r00 = R[0], r01 = R[1], r02 = R[2], r10 = R[3], r11 = R[4], r12 = R[5], r20 = R[6], r21 = R[7], r22 = R[8];
@@ -439,7 +465,7 @@ function countUnsupportedMinima(cloud, R) {
     if (pz < lo[k]) lo[k] = pz;
   }
   cloud.pI0 = i0; cloud.pI1 = i1; cloud.pJ0 = j0; cloud.pJ1 = j1;
-  if (i1 < i0) return 0;
+  if (i1 < i0) return { unsupportedMinima: 0, firstLayerStart: emptyFl };
   const rad = Math.max(1, Math.round(MINIMA_RADIUS_MM / cell));
   const plateZ = minZ + MINIMA_PLATE_BAND_MM;
   for (let j = j0; j <= j1; j++) {
@@ -491,7 +517,67 @@ function countUnsupportedMinima(cloud, R) {
       }
     }
   }
-  return clusters;
+  // Measure first-layer footprint and early 0-3 mm area ramp from the same lower-envelope grid.
+  const flCut = minZ + FIRST_LAYER_BAND_MM;
+  const rampCut = minZ + EARLY_RAMP_TOP_MM;
+  const cellArea = cell * cell;
+  let flCount = 0, rampCount = 0;
+  let sumX = 0, sumY = 0, sumXX = 0, sumYY = 0, sumXY = 0;
+  let flMinX = Infinity, flMaxX = -Infinity, flMinY = Infinity, flMaxY = -Infinity;
+  for (let j = j0; j <= j1; j++) {
+    const base = j * W;
+    const cy = (j + 0.5) * cell - off;
+    for (let i = i0; i <= i1; i++) {
+      const zz = lo[base + i];
+      if (zz <= rampCut) {
+        rampCount++;
+        if (zz <= flCut) {
+          const cx = (i + 0.5) * cell - off;
+          flCount++;
+          sumX += cx;
+          sumY += cy;
+          sumXX += cx * cx;
+          sumYY += cy * cy;
+          sumXY += cx * cy;
+          if (cx < flMinX) flMinX = cx; if (cx > flMaxX) flMaxX = cx;
+          if (cy < flMinY) flMinY = cy; if (cy > flMaxY) flMaxY = cy;
+        }
+      }
+    }
+  }
+  let flArea = flCount * cellArea;
+  let flSpan = cell;
+  let flMinor = cell;
+  if (flCount > 1) {
+    const inv = 1 / flCount;
+    const mx = sumX * inv, my = sumY * inv;
+    const vxx = Math.max(0, sumXX * inv - mx * mx);
+    const vyy = Math.max(0, sumYY * inv - my * my);
+    const vxy = sumXY * inv - mx * my;
+    const tr = vxx + vyy;
+    const disc = Math.sqrt(Math.max(0, (vxx - vyy) * (vxx - vyy) + 4 * vxy * vxy));
+    const lMax = 0.5 * (tr + disc);
+    const lMin = Math.max(0, 0.5 * (tr - disc));
+    // For a uniform strip/rectangle of side L, variance is L^2 / 12 => L = sqrt(12 * var).
+    flSpan = Math.max(cell, Math.sqrt(12 * lMax));
+    flMinor = Math.max(cell, Math.sqrt(12 * lMin));
+    // Cap PCA span slightly by actual bbox diagonal to avoid overshoot on curved shapes.
+    const diag = Math.hypot((flMaxX - flMinX) + cell, (flMaxY - flMinY) + cell);
+    if (flSpan > diag) flSpan = diag;
+  }
+  const rampArea = rampCount * cellArea;
+  const earlyAreaRamp = Math.max(0, (rampArea - flArea) / EARLY_RAMP_TOP_MM);
+  const flType = classifyFirstLayerFootprint(flArea, flSpan, flMinor);
+  return {
+    unsupportedMinima: clusters,
+    firstLayerStart: {
+      type: flType,
+      spanMm: flSpan,
+      minorMm: flMinor,
+      areaMm2: flArea,
+      earlyAreaRamp,
+    },
+  };
 }
 
 /**
@@ -560,13 +646,17 @@ function scoreOrientationFast(sample, rx, ry, rz, cosOverhang, maxX, maxY, maxZ)
   // Normalize peak bin to approximate mm^2 cross-section
   const estPeakAreaMm2 = peakBin * 0.45;
 
-  // Unsupported local minima / island starts (appendage tips, dangling features)
+  // Unsupported local minima / island starts + first-layer start footprint and early area ramp
   let unsupportedMinima = 0;
+  let firstLayerStart = null;
   if (sample.minimaCloud) {
     const Rm = sample.minimaCloud.rot;
     Rm[0] = r00; Rm[1] = r01; Rm[2] = r02; Rm[3] = r10; Rm[4] = r11; Rm[5] = r12; Rm[6] = r20; Rm[7] = r21; Rm[8] = r22;
-    unsupportedMinima = countUnsupportedMinima(sample.minimaCloud, Rm);
+    const env = analyzeBottomEnvelope(sample.minimaCloud, Rm);
+    unsupportedMinima = env.unsupportedMinima;
+    firstLayerStart = env.firstLayerStart;
   }
+  const flPenalty = firstLayerStartPenaltyFast(firstLayerStart, heightMm);
 
   // Lower penalty = better
   const penalty =
@@ -576,7 +666,8 @@ function scoreOrientationFast(sample, rx, ry, rz, cosOverhang, maxX, maxY, maxZ)
     estPeakAreaMm2 * 2.4 +
     heightMm * 2.2 +
     (sizeX * sizeY) * 0.06 +
-    unsupportedMinima * MINIMA_PENALTY_PER_COUNT;
+    unsupportedMinima * MINIMA_PENALTY_PER_COUNT +
+    flPenalty;
 
   return {
     rx, ry, rz,
@@ -587,6 +678,7 @@ function scoreOrientationFast(sample, rx, ry, rz, cosOverhang, maxX, maxY, maxZ)
     projectedXYAreaMm2,
     estPeakAreaMm2,
     unsupportedMinima,
+    firstLayerStart,
     stage1Penalty: penalty,
   };
 }
@@ -667,6 +759,78 @@ function extractFastContacts(mesh, faceTags, cosOverhang, zMinPlate) {
 }
 
 /**
+ * Measure exact first-layer footprint (type, span, area) and early 0-3 mm area ramp on a posed mesh.
+ */
+function measureFirstLayerStartMesh(mesh, pixelMm = 0.85) {
+  const zMin = mesh.bounds.zMin;
+  const zMax = mesh.bounds.zMax;
+  const partH = Math.max(0.1, zMax - zMin);
+  const z0 = zMin + Math.min(0.08, partH * 0.25);
+  const s0 = sliceMeshAtZ(mesh, z0, pixelMm);
+
+  let area0 = s0.empty ? 0 : s0.areaMm2;
+  let majorMm = 0;
+  let minorMm = 0;
+  if (!s0.empty && s0.mask) {
+    const nL = s0.nLong, nS = s0.nShort, mask = s0.mask;
+    let cnt = 0, sumX = 0, sumY = 0, sumXX = 0, sumYY = 0, sumXY = 0;
+    let minI = nL, maxI = -1, minJ = nS, maxJ = -1;
+    for (let j = 0; j < nS; j++) {
+      const row = j * nL;
+      for (let i = 0; i < nL; i++) {
+        if (!mask[row + i]) continue;
+        cnt++;
+        sumX += i;
+        sumY += j;
+        sumXX += i * i;
+        sumYY += j * j;
+        sumXY += i * j;
+        if (i < minI) minI = i; if (i > maxI) maxI = i;
+        if (j < minJ) minJ = j; if (j > maxJ) maxJ = j;
+      }
+    }
+    if (cnt > 0) {
+      const inv = 1 / cnt;
+      const mx = sumX * inv, my = sumY * inv;
+      const vxx = Math.max(0, sumXX * inv - mx * mx);
+      const vyy = Math.max(0, sumYY * inv - my * my);
+      const vxy = sumXY * inv - mx * my;
+      const tr = vxx + vyy;
+      const disc = Math.sqrt(Math.max(0, (vxx - vyy) * (vxx - vyy) + 4 * vxy * vxy));
+      const lMax = 0.5 * (tr + disc);
+      const lMin = Math.max(0, 0.5 * (tr - disc));
+      majorMm = Math.max(pixelMm, Math.sqrt(12 * lMax) * pixelMm);
+      minorMm = Math.max(pixelMm, Math.sqrt(12 * lMin) * pixelMm);
+      const diag = Math.hypot((maxI - minI + 1) * pixelMm, (maxJ - minJ + 1) * pixelMm);
+      if (majorMm > diag) majorMm = diag;
+    }
+  }
+
+  // Sample slices over the first ~3 mm above zMin for the early area ramp (mm^2 / mm).
+  const probeOffsets = [1.0, 2.0, 3.0];
+  let maxEarlyArea = area0;
+  let lastZ = z0;
+  for (let p = 0; p < probeOffsets.length; p++) {
+    const zp = zMin + probeOffsets[p];
+    if (zp >= zMax - 0.05) continue;
+    const sp = sliceMeshAtZ(mesh, zp, Math.max(1.0, pixelMm));
+    if (!sp.empty && sp.areaMm2 > maxEarlyArea) maxEarlyArea = sp.areaMm2;
+    lastZ = zp;
+  }
+  const dz = Math.max(0.5, lastZ - z0);
+  const earlyAreaRamp = Math.max(0, (maxEarlyArea - area0) / dz);
+  const type = classifyFirstLayerFootprint(area0, majorMm, minorMm);
+
+  return {
+    type,
+    spanMm: Number(majorMm.toFixed(2)),
+    areaMm2: Number(area0.toFixed(1)),
+    earlyAreaRamp: Number(earlyAreaRamp.toFixed(2)),
+    minorMm: Number(minorMm.toFixed(2)),
+  };
+}
+
+/**
  * Evaluate one full candidate with real Phase 2 runPeelSim (Stage 3).
  */
 function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParams, opts) {
@@ -724,11 +888,39 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
 
   const heightMm = mesh.bounds.zMax - mesh.bounds.zMin;
   const peelMargin = peel.minMargin;
+  const firstLayerStart = measureFirstLayerStartMesh(mesh, Math.min(opts.stage3PixelMm, 1.0));
+
+  // First-layer start penalty: penalizes long abrupt edge/face starts relative to clean corner starts.
+  // Tall parts resting on a flat base (self-supporting) take a lighter face penalty than thin flat plates.
+  const isSelfSupportingBase =
+    firstLayerStart.type === "face" &&
+    firstLayerStart.spanMm > 1.0 &&
+    heightMm >= firstLayerStart.spanMm * 0.9;
+  const flPenalty =
+    firstLayerStart.type === "corner"
+      ? Math.min(4.0, firstLayerStart.earlyAreaRamp * 0.03)
+      : isSelfSupportingBase
+        ? Math.min(
+            14.0,
+            4.0 +
+            Math.max(0, firstLayerStart.spanMm - 14.0) * 0.14 +
+            Math.min(6.0, firstLayerStart.areaMm2 * 0.005)
+          )
+        : Math.min(
+            36.0,
+            (firstLayerStart.type === "face" ? 10.0 : 7.0) +
+            Math.max(0, firstLayerStart.spanMm - 10.0) * 0.26 +
+            Math.min(14.0, firstLayerStart.areaMm2 * 0.012) +
+            Math.min(7.0, Math.max(0, firstLayerStart.earlyAreaRamp - 40.0) * 0.04)
+          );
+  const minimaPenalty = Number.isFinite(cand.unsupportedMinima) && cand.unsupportedMinima > 0
+    ? cand.unsupportedMinima * 7.0
+    : 0.0;
 
   // Composite score (higher is better):
   // - Strongly rewards peel margin (especially crossing STOP 1.0x and WARN 3.0x)
   // - Strongly penalizes No-Touch overhangs
-  // - Moderately penalizes Aesthetic overhangs, peak cross-section area, and excessive height
+  // - Moderately penalizes Aesthetic overhangs, peak cross-section area, height, and abrupt first-layer starts
   const marginScore =
     Math.min(peelMargin, 6.0) * 42.0 +
     (peelMargin >= simParams.resin.peelMarginStop ? 28.0 : -35.0 * (simParams.resin.peelMarginStop - peelMargin)) +
@@ -738,7 +930,9 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
     cand.noTouchOverhangMm2 * 0.14 +
     cand.aestheticOverhangMm2 * 0.025 +
     peakAreaMm2 * 0.012 +
-    heightMm * 0.18;
+    heightMm * 0.18 +
+    flPenalty +
+    minimaPenalty;
 
   const score = Number((marginScore - penalty).toFixed(2));
 
@@ -759,6 +953,9 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
   if (Number.isFinite(cand.unsupportedMinima)) {
     rationaleParts.push(cand.unsupportedMinima + " unsupported local minima");
   }
+  rationaleParts.push(
+    "first-layer " + firstLayerStart.type + " start (span " + firstLayerStart.spanMm.toFixed(1) + " mm, area " + firstLayerStart.areaMm2.toFixed(0) + " mm2, ramp " + firstLayerStart.earlyAreaRamp.toFixed(1) + " mm2/mm)"
+  );
   if (cand.noTouchOverhangMm2 < 1.0) {
     rationaleParts.push("zero No-Touch overhang");
   } else {
@@ -787,6 +984,12 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
     noTouchOverhangMm2: Number(cand.noTouchOverhangMm2.toFixed(1)),
     aestheticOverhangMm2: Number(cand.aestheticOverhangMm2.toFixed(1)),
     unsupportedMinima: cand.unsupportedMinima ?? null,
+    firstLayerStart: {
+      type: firstLayerStart.type,
+      spanMm: firstLayerStart.spanMm,
+      areaMm2: firstLayerStart.areaMm2,
+      earlyAreaRamp: firstLayerStart.earlyAreaRamp,
+    },
     score,
     rationale: rationaleParts.join("; "),
     _mcData: { layers, contacts },
