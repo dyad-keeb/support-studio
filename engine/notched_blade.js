@@ -18,6 +18,7 @@ import {
   segmentElevationDeg,
   findSteepAttachmentOnTrunk,
 } from "./support_printability.js";
+import { pointInBay, segmentsCross2D } from "./pillar_bays.js";
 
 const DEG = Math.PI / 180;
 const BLADE_SEAM_OVERLAP_MM = 0.03; // overlap so crack-stop tooth cap and web do not share coplanar seam edges
@@ -1739,6 +1740,7 @@ export function connectBladesWithTreeFeeds({
   trunks,
   roots,
   branches,
+  bays = [],
   grid,
   opts,
   raftZTop,
@@ -1748,7 +1750,17 @@ export function connectBladesWithTreeFeeds({
   segmentClearanceCheck,
   clusterIdBase = 1000,
 }) {
-  if (!blades || !blades.length) return { linkedAnchors: 0, spawnedTrunks: 0 };
+  if (!blades || !blades.length) {
+    return {
+      linkedAnchors: 0,
+      spawnedTrunks: 0,
+      backboneLinkedAnchors: 0,
+      dedicatedLinkedAnchors: 0,
+      backboneFeedBranches: 0,
+      dedicatedFeedBranches: 0,
+      extendedPillars: 0,
+    };
+  }
 
   const branchR = Math.max(0.45, Number(opts.branchDiameterMm || 1.30) * 0.5);
   const trunkD = Math.max(1.5, Number(opts.trunkDiameterMm || opts.initTrunkDiameterMm || 2.1));
@@ -1757,6 +1769,18 @@ export function connectBladesWithTreeFeeds({
   const noTouchClear = Number(opts.noTouchClearanceMm ?? 1.40);
   const pb = opts.plateBounds || { minX: 0, maxX: 233, minY: 0, maxY: 142 };
   const margin = Number(opts.raftMarginMm ?? 3.0) + 1.0;
+  const minFeedTan = Math.tan(BLADE_FEED_MIN_DEG * DEG);
+  // Allow low blade anchors to attach closer to raft top while staying strictly above it.
+  const effMinAttachZ = Math.min(minAttachZ, Math.max(raftZTop + 0.35, rootZ0 + 0.35));
+
+  // Precompute bay lookup helper so blade feeds strongly prefer planned backbone pillars in the same bay.
+  const findBayIdForPoint = (x, y) => {
+    for (let i = 0; i < bays.length; i++) {
+      if (pointInBay(x, y, bays[i], 0.05)) return bays[i].id;
+    }
+    return -1;
+  };
+  const isPlannedBackbone = (tr) => Boolean(tr && tr.bladeId === undefined && tr.bayId !== undefined && tr.bayId >= 0);
 
   // Track branch fan-out per trunk id
   const trunkTipSet = new Map();
@@ -1773,168 +1797,332 @@ export function connectBladesWithTreeFeeds({
     s.add(refId);
   };
 
+  // Count XY crossings between a candidate blade feed branch and existing tip branches in other bays.
+  const countCrossBayTipCrossings = (x0, y0, x1, y1, feedBayId) => {
+    const cand = { x0, y0, x1, y1 };
+    let hits = 0;
+    for (let i = 0; i < branches.length; i++) {
+      const eb = branches[i];
+      if (eb.kind === "blade_feed" || eb.bladeId !== undefined) continue;
+      if (feedBayId >= 0 && eb.bayId === feedBayId) continue;
+      if (segmentsCross2D(cand, eb)) hits++;
+    }
+    return hits;
+  };
+
+  // Check whether a candidate blade feed crosses an existing tip branch in the same bay (soft tie-breaker).
+  const countSameBayBranchCrossings = (x0, y0, x1, y1, feedBayId, trunkId) => {
+    if (feedBayId < 0) return 0;
+    const cand = { x0, y0, x1, y1 };
+    let hits = 0;
+    for (let i = 0; i < branches.length; i++) {
+      const eb = branches[i];
+      if (eb.bayId !== feedBayId || eb.trunkId === trunkId) continue;
+      if (segmentsCross2D(cand, eb)) hits++;
+    }
+    return hits;
+  };
+
+  // Try extending a trimmed vertical planned backbone pillar upward so it can feed a blade anchor steeply.
+  const tryVerticalExtension = (tr, anc) => {
+    if (!isPlannedBackbone(tr) || !tr.isVertical) return null;
+    const rx = tr.rootX, ry = tr.rootY;
+    const lat = Math.hypot(rx - anc.x, ry - anc.y);
+    if (lat < 1.0) return null;
+    const dzMin = lat * minFeedTan;
+    const maxExtZ = anc.z - 0.65;
+    if (maxExtZ <= tr.hubZ + 0.15) return null;
+    const needZ = anc.z - Math.max(0.8, lat * Math.tan(BLADE_FEED_TARGET_DEG * DEG));
+    const extZ = Math.max(tr.hubZ + 0.2, Math.min(maxExtZ, Math.max(needZ, anc.z - dzMin - 0.2)));
+    const deg = segmentElevationDeg(rx, ry, extZ, anc.x, anc.y, anc.z, true);
+    if (!(deg >= BLADE_FEED_MIN_DEG && deg <= BLADE_FEED_MAX_DEG)) return null;
+    const extChk = segmentClearanceCheck(grid, rx, ry, tr.hubZ, rx, ry, extZ, minClear, noTouchClear, trunkR, 0, 0);
+    if (!extChk.ok) return null;
+    const brChk = segmentClearanceCheck(grid, rx, ry, extZ, anc.x, anc.y, anc.z, minClear, noTouchClear, branchR, 0, 1.0);
+    if (!brChk.ok) return null;
+    return { x: rx, y: ry, z: extZ, deg, extended: true };
+  };
+
+  const tryCommitBackboneOrExisting = (tr, bl, anc, refId, allowCrossBay) => {
+    const useBackbone = isPlannedBackbone(tr);
+    const feedBayId = useBackbone ? tr.bayId : (bays.length + bl.id);
+    const maxReachLat = Math.max(1.0, (anc.z - effMinAttachZ) / minFeedTan);
+    const dxy = Math.hypot((tr.rootX ?? tr.x) - anc.x, (tr.rootY ?? tr.y) - anc.y);
+    if (dxy < 1.0 || dxy > maxReachLat + 0.05) return null;
+
+    let att = findSteepAttachmentOnTrunk(tr, anc.x, anc.y, anc.z, effMinAttachZ, Math.max(minFeedTan, TARGET_GEN_TAN));
+    let extended = false;
+    if (att) {
+      const deg = segmentElevationDeg(att.x, att.y, att.z, anc.x, anc.y, anc.z, true);
+      if (!(deg >= BLADE_FEED_MIN_DEG && deg <= BLADE_FEED_MAX_DEG)) att = null;
+      else if (Math.hypot(att.x - anc.x, att.y - anc.y) < 1.0) att = null;
+      else {
+        const chk = segmentClearanceCheck(grid, att.x, att.y, att.z, anc.x, anc.y, anc.z, minClear, noTouchClear, branchR, 0, 1.0);
+        if (!chk.ok) att = null;
+        else att = { x: att.x, y: att.y, z: att.z, deg, extended: false };
+      }
+    }
+    if (!att && useBackbone) {
+      const ext = tryVerticalExtension(tr, anc);
+      if (ext) { att = ext; extended = true; }
+    }
+    if (!att) return null;
+
+    const crossBayHits = countCrossBayTipCrossings(att.x, att.y, anc.x, anc.y, feedBayId);
+    if (!allowCrossBay && crossBayHits > 0) return null;
+
+    const sameBayHits = countSameBayBranchCrossings(att.x, att.y, anc.x, anc.y, feedBayId, tr.id);
+    return { tr, att, extended, useBackbone, feedBayId, crossBayHits, sameBayHits, dxy };
+  };
+
   let linkedAnchors = 0;
   let spawnedTrunks = 0;
+  let backboneLinkedAnchors = 0;
+  let dedicatedLinkedAnchors = 0;
+  let backboneFeedBranches = 0;
+  let dedicatedFeedBranches = 0;
+  let extendedPillars = 0;
 
   for (let bi = 0; bi < blades.length; bi++) {
     const bl = blades[bi];
     if (bl.feedMode !== "tree" || !bl.feedAnchors || !bl.feedAnchors.length) continue;
 
     const bladeTrunkSet = new Set();
+    const bladeBayId = bays.length + bl.id;
+
+    // Deterministic blade-aligned orthonormal frame (zero index-based angle jitter).
+    const btx = bl.x1 - bl.x0, bty = bl.y1 - bl.y0;
+    const btl = Math.hypot(btx, bty) || 1;
+    const ux = btx / btl, uy = bty / btl;
+    const nx = -uy, ny = ux;
+    const axisDirs = [
+      [nx, ny], [-nx, -ny],
+      [ux, uy], [-ux, -uy],
+      [0.7071 * (nx + ux), 0.7071 * (ny + uy)],
+      [0.7071 * (nx - ux), 0.7071 * (ny - uy)],
+      [0.7071 * (-nx + ux), 0.7071 * (-ny + uy)],
+      [0.7071 * (-nx - ux), 0.7071 * (-ny - uy)],
+      [1, 0], [-1, 0], [0, 1], [0, -1],
+    ];
 
     for (let ai = 0; ai < bl.feedAnchors.length; ai++) {
       const anc = bl.feedAnchors[ai];
       const refId = 100000 + bi * 100 + ai;
       const wantPerAnchor = bl.feedAnchors.length >= 2 ? 1 : 2;
       const connected = new Set();
+      const ancBayId = findBayIdForPoint(anc.x, anc.y);
+      let ancUsedBackbone = false;
 
-      // 1) Try reusing nearby existing trunks with steep >= 47 deg clearance and fan-out < 4
-      const nearTrunks = [];
-      for (let ti = 0; ti < trunks.length; ti++) {
-        const tr = trunks[ti];
-        if (getFanout(tr.id) >= MAX_BRANCH_FANOUT) continue;
-        const d = Math.hypot((tr.rootX ?? tr.x) - anc.x, (tr.rootY ?? tr.y) - anc.y);
-        if (d <= Math.max(10.0, (anc.z - minAttachZ) / TARGET_GEN_TAN)) {
-          nearTrunks.push({ tr, d });
+      // Helper: try reusing existing pillars (backbone first, same bay first, zero cross-bay XY when strict)
+      const tryReusePass = (allowCrossBay) => {
+        const candidates = [];
+        for (let ti = 0; ti < trunks.length; ti++) {
+          const tr = trunks[ti];
+          if (connected.has(tr.id)) continue;
+          if (getFanout(tr.id) >= MAX_BRANCH_FANOUT) continue;
+          const d = Math.hypot((tr.rootX ?? tr.x) - anc.x, (tr.rootY ?? tr.y) - anc.y);
+          const maxD = Math.max(10.0, (anc.z - effMinAttachZ) / minFeedTan);
+          if (d < 1.0 || d > maxD) continue;
+          const isBackbone = isPlannedBackbone(tr);
+          const sameAncBay = isBackbone && ancBayId >= 0 && tr.bayId === ancBayId;
+          const sameBladeBay = tr.bladeId === bl.id;
+          candidates.push({ tr, d, isBackbone, sameAncBay, sameBladeBay });
         }
-      }
-      nearTrunks.sort((a, b) => a.d - b.d);
+        candidates.sort((a, b) =>
+          (a.isBackbone === b.isBackbone ? 0 : (a.isBackbone ? -1 : 1)) ||
+          (a.sameAncBay === b.sameAncBay ? 0 : (a.sameAncBay ? -1 : 1)) ||
+          (a.sameBladeBay === b.sameBladeBay ? 0 : (a.sameBladeBay ? -1 : 1)) ||
+          (a.d - b.d)
+        );
 
-      for (let k = 0; k < nearTrunks.length && connected.size < wantPerAnchor; k++) {
-        const tr = nearTrunks[k].tr;
-        const att = findSteepAttachmentOnTrunk(tr, anc.x, anc.y, anc.z, minAttachZ, TARGET_GEN_TAN);
-        if (!att) continue;
-        const reuseDeg = segmentElevationDeg(att.x, att.y, att.z, anc.x, anc.y, anc.z, true);
-        if (!(reuseDeg >= BLADE_FEED_MIN_DEG && reuseDeg <= BLADE_FEED_MAX_DEG)) continue;
-        if (Math.hypot(att.x - anc.x, att.y - anc.y) < 1.0) continue;
-        const chk = segmentClearanceCheck(grid, att.x, att.y, att.z, anc.x, anc.y, anc.z, minClear, noTouchClear, branchR, 0, 1.0);
-        if (!chk.ok) continue;
-        branches.push({
-          id: branches.length,
-          trunkId: tr.id,
-          tipId: refId,
-          bladeId: bl.id,
-          kind: "blade_feed",
-          x0: att.x, y0: att.y, z0: att.z,
-          x1: anc.x, y1: anc.y, z1: anc.z,
-          r0: Math.max(0.55, branchR * 1.05),
-          r1: Math.max(0.45, branchR * 0.85),
-          diameterMm: branchR * 2,
-          angleDeg: Number(segmentElevationDeg(att.x, att.y, att.z, anc.x, anc.y, anc.z, true).toFixed(1)),
-        });
-        connected.add(tr.id);
-        bladeTrunkSet.add(tr.id);
-        markFanout(tr.id, refId);
-      }
+        const viable = [];
+        for (let k = 0; k < candidates.length && viable.length < 8; k++) {
+          const res = tryCommitBackboneOrExisting(candidates[k].tr, bl, anc, refId, allowCrossBay);
+          if (res) viable.push(res);
+        }
+        viable.sort((a, b) =>
+          (a.useBackbone === b.useBackbone ? 0 : (a.useBackbone ? -1 : 1)) ||
+          (a.crossBayHits - b.crossBayHits) ||
+          (a.sameBayHits - b.sameBayHits) ||
+          (a.dxy - b.dxy)
+        );
 
-      // 2) Spawn separated trunks LATERALLY offset from the blade anchor so the feed branch
-      //    climbs to the spine at a genuine 47-80 deg elevation. Never drop a vertical post
-      //    straight under the anchor: if no clear angled spot exists, leave the anchor unlinked
-      //    (the audit then reports it) rather than falling back to a 90 deg column.
-      const feedTan = Math.tan(BLADE_FEED_TARGET_DEG * DEG);
-      const availH = Math.max(0.6, anc.z - minAttachZ - 0.3);
-      const rMax = Math.max(1.2, Math.min(9.0, availH / Math.tan(BLADE_FEED_MIN_DEG * DEG)));
-      const rMin = 1.3;
-      const ringList = [];
-      for (let rr = rMin; rr <= rMax + 1e-6; rr += 0.7) ringList.push(rr);
-      if (!ringList.length || ringList[ringList.length - 1] < rMax - 0.2) ringList.push(rMax);
-      // Candidate directions: perpendicular to the blade (outboard / inboard) first, then diagonals, then along the tangent.
-      const btx = bl.x1 - bl.x0, bty = bl.y1 - bl.y0;
-      const btl = Math.hypot(btx, bty) || 1;
-      const baseAng = Math.atan2(bty / btl, btx / btl) + Math.PI / 2 + bi * 0.17;
-      const dirOffsets = [0, Math.PI, 0.5 * Math.PI, -0.5 * Math.PI, 0.25 * Math.PI, -0.25 * Math.PI, 0.75 * Math.PI, -0.75 * Math.PI,
-        0.125 * Math.PI, -0.125 * Math.PI, 0.375 * Math.PI, -0.375 * Math.PI, 0.625 * Math.PI, -0.625 * Math.PI, 0.875 * Math.PI, -0.875 * Math.PI];
-      for (let ri = 0; ri < ringList.length && connected.size < wantPerAnchor; ri++) {
-        const r = ringList[ri];
-        for (let di = 0; di < dirOffsets.length && connected.size < wantPerAnchor; di++) {
-          const ang = baseAng + dirOffsets[di] + ai * 0.35;
-          const cx0 = anc.x + r * Math.cos(ang), cy0 = anc.y + r * Math.sin(ang);
-          const [rx, ry] = clampToPlate(cx0, cy0, pb, margin);
-          const lat = Math.hypot(rx - anc.x, ry - anc.y);
-          if (lat < rMin - 0.05) continue;
-
-          // 2a) Reuse an existing (already spawned) blade trunk sitting at this spot via an angled branch
-          let reused = false;
-          for (let ti = 0; ti < trunks.length; ti++) {
-            const ex = trunks[ti];
-            if (ex.bladeId === undefined || connected.has(ex.id)) continue;
-            if (getFanout(ex.id) >= MAX_BRANCH_FANOUT) continue;
-            if (Math.hypot((ex.rootX ?? ex.x) - rx, (ex.rootY ?? ex.y) - ry) > 0.9) continue;
-            const hubZ = Number(ex.hubZ);
-            const aDeg = segmentElevationDeg(ex.hubX, ex.hubY, hubZ, anc.x, anc.y, anc.z, true);
-            if (!(aDeg >= BLADE_FEED_MIN_DEG && aDeg <= BLADE_FEED_MAX_DEG)) continue;
-            const brChk0 = segmentClearanceCheck(grid, ex.hubX, ex.hubY, hubZ, anc.x, anc.y, anc.z, minClear, noTouchClear, branchR, 0, 1.0);
-            if (!brChk0.ok) continue;
-            branches.push({
-              id: branches.length, trunkId: ex.id, tipId: refId, bladeId: bl.id, kind: "blade_feed",
-              x0: ex.hubX, y0: ex.hubY, z0: hubZ, x1: anc.x, y1: anc.y, z1: anc.z,
-              r0: Math.max(0.55, branchR * 1.05), r1: Math.max(0.45, branchR * 0.85), diameterMm: branchR * 2,
-              angleDeg: Number(aDeg.toFixed(1)),
+        for (let v = 0; v < viable.length && connected.size < wantPerAnchor; v++) {
+          const pick = viable[v];
+          const tr = pick.tr;
+          if (connected.has(tr.id) || getFanout(tr.id) >= MAX_BRANCH_FANOUT) continue;
+          if (pick.extended) {
+            const lastSeg = tr.segments[tr.segments.length - 1];
+            tr.segments.push({
+              x0: lastSeg.x1, y0: lastSeg.y1, z0: lastSeg.z1,
+              x1: pick.att.x, y1: pick.att.y, z1: pick.att.z,
+              lengthMm: Math.max(0.05, pick.att.z - lastSeg.z1),
+              r0: trunkR * 0.9, r1: trunkR * 0.9,
             });
-            connected.add(ex.id);
-            bladeTrunkSet.add(ex.id);
-            markFanout(ex.id, refId);
-            reused = true;
-            break;
+            tr.hubX = pick.att.x;
+            tr.hubY = pick.att.y;
+            tr.hubZ = pick.att.z;
+            extendedPillars++;
           }
-          if (reused) continue;
-
-          let tooClose = false;
-          for (let ti = 0; ti < trunks.length; ti++) {
-            const ex = trunks[ti];
-            if (Math.hypot((ex.rootX ?? ex.x) - rx, (ex.rootY ?? ex.y) - ry) < 2.2) { tooClose = true; break; }
-          }
-          if (tooClose) continue;
-          let zTop = Math.max(minAttachZ + 0.3, anc.z - Math.max(1.0, lat * feedTan));
-          if (zTop >= anc.z - 0.4) zTop = anc.z - 0.4;
-          const angDeg = segmentElevationDeg(rx, ry, zTop, anc.x, anc.y, anc.z, true);
-          if (!(angDeg >= BLADE_FEED_MIN_DEG && angDeg <= BLADE_FEED_MAX_DEG)) continue;
-          const trunkChk = segmentClearanceCheck(grid, rx, ry, rootZ0, rx, ry, zTop, minClear, noTouchClear, trunkR, 0, 0);
-          if (!trunkChk.ok) continue;
-          const brChk = segmentClearanceCheck(grid, rx, ry, zTop, anc.x, anc.y, anc.z, minClear, noTouchClear, branchR, 0, 1.0);
-          if (!brChk.ok) continue;
-
-          const newRootId = roots.length;
-          const newTrunkId = trunks.length;
-          roots.push({ id: newRootId, x: rx, y: ry, z: 0, clusterId: clusterIdBase + bi });
-          trunks.push({
-            id: newTrunkId,
-            rootId: newRootId,
-            clusterId: clusterIdBase + bi,
-            rootX: rx, rootY: ry,
-            hubX: rx, hubY: ry, hubZ: zTop,
-            diameterMm: trunkD,
-            segments: [{ x0: rx, y0: ry, z0: rootZ0, x1: rx, y1: ry, z1: zTop, lengthMm: Math.max(0.05, zTop - rootZ0), r0: trunkR, r1: trunkR * 0.9 }],
-            tipIds: [],
-            bladeId: bl.id,
-            removability: 0.75,
-          });
           branches.push({
             id: branches.length,
-            trunkId: newTrunkId,
+            trunkId: tr.id,
             tipId: refId,
             bladeId: bl.id,
+            bayId: pick.feedBayId,
             kind: "blade_feed",
-            x0: rx, y0: ry, z0: zTop,
+            reusedBackbonePillar: pick.useBackbone,
+            x0: pick.att.x, y0: pick.att.y, z0: pick.att.z,
             x1: anc.x, y1: anc.y, z1: anc.z,
             r0: Math.max(0.55, branchR * 1.05),
             r1: Math.max(0.45, branchR * 0.85),
             diameterMm: branchR * 2,
-            angleDeg: Number(angDeg.toFixed(1)),
+            angleDeg: Number(pick.att.deg.toFixed(1)),
           });
-          connected.add(newTrunkId);
-          bladeTrunkSet.add(newTrunkId);
-          markFanout(newTrunkId, refId);
-          spawnedTrunks++;
+          connected.add(tr.id);
+          bladeTrunkSet.add(tr.id);
+          markFanout(tr.id, refId);
+          if (pick.useBackbone) {
+            ancUsedBackbone = true;
+            backboneFeedBranches++;
+          } else {
+            dedicatedFeedBranches++;
+          }
         }
-      }
+      };
+
+      // Helper: spawn/reuse straight vertical pillars aligned orthogonally in this blade's local pillar bay
+      const feedTan = Math.tan(BLADE_FEED_TARGET_DEG * DEG);
+      const availH = Math.max(0.6, anc.z - effMinAttachZ);
+      const rMax = Math.max(1.2, Math.min(9.0, availH / minFeedTan));
+      const rMin = 1.15;
+      const ringList = [];
+      for (let rr = rMin; rr <= rMax + 1e-6; rr += 0.65) ringList.push(rr);
+      if (!ringList.length || ringList[ringList.length - 1] < rMax - 0.15) ringList.push(rMax);
+
+      const tryDedicatedPass = (allowCrossBay) => {
+        for (let ri = 0; ri < ringList.length && connected.size < wantPerAnchor; ri++) {
+          const r = ringList[ri];
+          for (let di = 0; di < axisDirs.length && connected.size < wantPerAnchor; di++) {
+            const [dx, dy] = axisDirs[di];
+            const [rx, ry] = clampToPlate(anc.x + r * dx, anc.y + r * dy, pb, margin);
+            const lat = Math.hypot(rx - anc.x, ry - anc.y);
+            if (lat < 1.0) continue;
+
+            // Reuse an already-spawned pillar in this blade's local bay via a steep angled feed
+            let reused = false;
+            for (let ti = 0; ti < trunks.length; ti++) {
+              const ex = trunks[ti];
+              if (ex.bladeId !== bl.id || connected.has(ex.id)) continue;
+              if (getFanout(ex.id) >= MAX_BRANCH_FANOUT) continue;
+              if (Math.hypot((ex.rootX ?? ex.x) - rx, (ex.rootY ?? ex.y) - ry) > 1.2) continue;
+              const hubZ = Number(ex.hubZ);
+              const aDeg = segmentElevationDeg(ex.hubX, ex.hubY, hubZ, anc.x, anc.y, anc.z, true);
+              if (!(aDeg >= BLADE_FEED_MIN_DEG && aDeg <= BLADE_FEED_MAX_DEG)) continue;
+              if (!allowCrossBay && countCrossBayTipCrossings(ex.hubX, ex.hubY, anc.x, anc.y, bladeBayId) > 0) continue;
+              const brChk0 = segmentClearanceCheck(grid, ex.hubX, ex.hubY, hubZ, anc.x, anc.y, anc.z, minClear, noTouchClear, branchR, 0, 1.0);
+              if (!brChk0.ok) continue;
+              branches.push({
+                id: branches.length, trunkId: ex.id, tipId: refId, bladeId: bl.id, bayId: bladeBayId,
+                kind: "blade_feed", reusedBackbonePillar: false,
+                x0: ex.hubX, y0: ex.hubY, z0: hubZ, x1: anc.x, y1: anc.y, z1: anc.z,
+                r0: Math.max(0.55, branchR * 1.05), r1: Math.max(0.45, branchR * 0.85), diameterMm: branchR * 2,
+                angleDeg: Number(aDeg.toFixed(1)),
+              });
+              connected.add(ex.id);
+              bladeTrunkSet.add(ex.id);
+              markFanout(ex.id, refId);
+              dedicatedFeedBranches++;
+              reused = true;
+              break;
+            }
+            if (reused) continue;
+
+            // Keep clean break-away separation from existing pillars (allow tighter only on fallback pass)
+            const minPillarSep = allowCrossBay ? 1.7 : 2.2;
+            let tooClose = false;
+            for (let ti = 0; ti < trunks.length; ti++) {
+              const ex = trunks[ti];
+              if (Math.hypot((ex.rootX ?? ex.x) - rx, (ex.rootY ?? ex.y) - ry) < minPillarSep) {
+                tooClose = true; break;
+              }
+            }
+            if (tooClose) continue;
+
+            let zTop = Math.max(effMinAttachZ, anc.z - Math.max(0.95, lat * feedTan));
+            if (zTop >= anc.z - 0.4) zTop = anc.z - 0.4;
+            if (zTop < rootZ0 + 0.35) zTop = Math.min(anc.z - 0.4, rootZ0 + 0.35);
+            const angDeg = segmentElevationDeg(rx, ry, zTop, anc.x, anc.y, anc.z, true);
+            if (!(angDeg >= BLADE_FEED_MIN_DEG && angDeg <= BLADE_FEED_MAX_DEG)) continue;
+            if (!allowCrossBay && countCrossBayTipCrossings(rx, ry, anc.x, anc.y, bladeBayId) > 0) continue;
+
+            const trunkChk = segmentClearanceCheck(grid, rx, ry, rootZ0, rx, ry, zTop, minClear, noTouchClear, trunkR, 0, 0);
+            if (!trunkChk.ok) continue;
+            const brChk = segmentClearanceCheck(grid, rx, ry, zTop, anc.x, anc.y, anc.z, minClear, noTouchClear, branchR, 0, 1.0);
+            if (!brChk.ok) continue;
+
+            const newRootId = roots.length;
+            const newTrunkId = trunks.length;
+            roots.push({ id: newRootId, x: rx, y: ry, z: 0, clusterId: clusterIdBase + bi, bayId: bladeBayId });
+            trunks.push({
+              id: newTrunkId,
+              rootId: newRootId,
+              clusterId: clusterIdBase + bi,
+              bayId: bladeBayId,
+              isVertical: true,
+              rootX: rx, rootY: ry,
+              hubX: rx, hubY: ry, hubZ: zTop,
+              diameterMm: trunkD,
+              pillarRow: di % 2,
+              pillarCol: ai,
+              segments: [{ x0: rx, y0: ry, z0: rootZ0, x1: rx, y1: ry, z1: zTop, lengthMm: Math.max(0.05, zTop - rootZ0), r0: trunkR, r1: trunkR * 0.9 }],
+              tipIds: [],
+              bladeId: bl.id,
+              removability: 0.75,
+            });
+            branches.push({
+              id: branches.length,
+              trunkId: newTrunkId,
+              tipId: refId,
+              bladeId: bl.id,
+              bayId: bladeBayId,
+              kind: "blade_feed",
+              reusedBackbonePillar: false,
+              x0: rx, y0: ry, z0: zTop,
+              x1: anc.x, y1: anc.y, z1: anc.z,
+              r0: Math.max(0.55, branchR * 1.05),
+              r1: Math.max(0.45, branchR * 0.85),
+              diameterMm: branchR * 2,
+              angleDeg: Number(angDeg.toFixed(1)),
+            });
+            connected.add(newTrunkId);
+            bladeTrunkSet.add(newTrunkId);
+            markFanout(newTrunkId, refId);
+            dedicatedFeedBranches++;
+            spawnedTrunks++;
+          }
+        }
+      };
+
+      // Tier 1: reuse planned backbone pillars with zero cross-bay XY crossings
+      tryReusePass(false);
+      // Tier 2: spawn/reuse organized local blade-bay pillar with zero cross-bay XY crossings
+      if (connected.size < wantPerAnchor) tryDedicatedPass(false);
+      // Tier 3: fallback allowing cross-bay XY only if zero-crossing options could not link the anchor
+      if (connected.size < wantPerAnchor) tryReusePass(true);
+      if (connected.size < wantPerAnchor) tryDedicatedPass(true);
 
       anc.trunkIds = Array.from(connected);
-      if (connected.size > 0) linkedAnchors++;
+      anc.backboneReused = ancUsedBackbone;
+      anc.feedTrunkKind = connected.size === 0 ? "unlinked" : (ancUsedBackbone ? "backbone" : "blade_bay");
+      if (connected.size > 0) {
+        linkedAnchors++;
+        if (ancUsedBackbone) backboneLinkedAnchors++;
+        else dedicatedLinkedAnchors++;
+      }
     }
 
     bl.trunkIds = Array.from(bladeTrunkSet);
-    // Blade feed audit: every feed branch into this blade's spine, its elevation, and vertical posts.
     const feedBranches = branches.filter((br) => br.bladeId === bl.id && (br.kind === "blade_feed" || br.bladeId !== undefined));
     const feedAngles = feedBranches.map((br) => segmentElevationDeg(br.x0, br.y0, br.z0, br.x1, br.y1, br.z1, true));
     let vertCols = 0;
@@ -1943,7 +2131,6 @@ export function connectBladesWithTreeFeeds({
       const lat = Math.hypot(br.x1 - br.x0, br.y1 - br.y0);
       if (feedAngles[fi] >= BLADE_FEED_VERTICAL_DEG || lat < 0.6) vertCols++;
     }
-    // Vertical trunk whose top lands directly on a spine anchor (post straight under the blade).
     for (let ti = 0; ti < trunks.length; ti++) {
       const tr = trunks[ti];
       if (!tr || tr.bladeId !== bl.id) continue;
@@ -1952,6 +2139,8 @@ export function connectBladesWithTreeFeeds({
       if (landsOnAnchor && !hasFeed) vertCols++;
     }
     bl.feedBranchCount = feedBranches.length;
+    bl.backboneFeedCount = feedBranches.filter((br) => br.reusedBackbonePillar).length;
+    bl.dedicatedFeedCount = feedBranches.length - bl.backboneFeedCount;
     bl.feedAnglesDeg = feedAngles.map((x) => Number(x.toFixed(1)));
     bl.minFeedAngleDeg = feedAngles.length ? Number(Math.min(...feedAngles).toFixed(1)) : null;
     bl.maxFeedAngleDeg = feedAngles.length ? Number(Math.max(...feedAngles).toFixed(1)) : null;
@@ -1962,7 +2151,15 @@ export function connectBladesWithTreeFeeds({
     bl.verticalColumnCount = vertCols;
   }
 
-  return { linkedAnchors, spawnedTrunks };
+  return {
+    linkedAnchors,
+    spawnedTrunks,
+    backboneLinkedAnchors,
+    dedicatedLinkedAnchors,
+    backboneFeedBranches,
+    dedicatedFeedBranches,
+    extendedPillars,
+  };
 }
 
 

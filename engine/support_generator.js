@@ -1369,12 +1369,13 @@ export function generateSupports(partMesh, userOptions = {}) {
     }
   }
 
-  // 4c. Connect elevated notched blade spines via redundant >= 45 deg tree trunks/branches (no vertical fence)
-  connectBladesWithTreeFeeds({
+  // 4c. Tie elevated notched blade spines into planned organized backbone pillars (or local blade pillar bays)
+  const bladeFeedStats = connectBladesWithTreeFeeds({
     blades: bladeEdges,
     trunks,
     roots,
     branches,
+    bays,
     grid,
     opts,
     raftZTop,
@@ -1598,6 +1599,25 @@ export function generateSupports(partMesh, userOptions = {}) {
   const dimpleAudit = auditSubflushDimples(activeDimples, connectedTips, tags);
 
   const bayAudit = auditBayRouting({ tips: connectedTips, trunks, branches, bays });
+  const bladeFeedBranchesFinal = branches.filter((br) => br.kind === "blade_feed" || br.bladeId !== undefined);
+  const bladeBackboneFeedCount = bladeFeedBranchesFinal.filter((br) => br.reusedBackbonePillar).length;
+  const bladeDedicatedFeedCount = bladeFeedBranchesFinal.length - bladeBackboneFeedCount;
+  const bladeAnchorsTotal = bladeEdges.reduce((s, bl) => s + (bl.feedAnchors ? bl.feedAnchors.length : 0), 0);
+  const bladeBackboneAnchorCount = bladeEdges.reduce((s, bl) => s + (bl.feedAnchors ? bl.feedAnchors.filter((a) => a.backboneReused).length : 0), 0);
+  const bladeUnlinkedAnchors = bladeEdges.reduce((s, bl) => s + (Number(bl.unlinkedAnchorCount) || 0), 0);
+  const bladeBayIds = new Set(trunks.filter((tr) => tr.bladeId !== undefined).map((tr) => tr.bayId));
+  const bladeLinkage = {
+    bladeCount: bladeEdges.length,
+    anchorsTotal: bladeAnchorsTotal,
+    linkedAnchors: bladeAnchorsTotal - bladeUnlinkedAnchors,
+    unlinkedAnchors: bladeUnlinkedAnchors,
+    backboneReusedAnchors: bladeBackboneAnchorCount,
+    dedicatedOnlyAnchors: Math.max(0, (bladeAnchorsTotal - bladeUnlinkedAnchors) - bladeBackboneAnchorCount),
+    backboneFeedBranches: bladeBackboneFeedCount,
+    dedicatedFeedBranches: bladeDedicatedFeedCount,
+    extendedPillars: bladeFeedStats.extendedPillars || 0,
+    bladeBayCount: bladeBayIds.size,
+  };
 
   const printability = analyzeSupportPrintability({
     trunks,
@@ -1619,6 +1639,7 @@ export function generateSupports(partMesh, userOptions = {}) {
     sliceTips: sliceMeta,
     bays,
     bayAudit,
+    bladeLinkage,
     triCount: mb.triCount,
     roots,
     trunks,
@@ -1660,6 +1681,14 @@ export function generateSupports(partMesh, userOptions = {}) {
       maxTipBranchLenMm: bayAudit.maxBranchLenMm,
       bladeCount: bladeEdges.length,
       bladeToothCount: bladeAudit.totalTeeth,
+      bladeAnchorsTotal: bladeLinkage.anchorsTotal,
+      bladeUnlinkedAnchors: bladeLinkage.unlinkedAnchors,
+      bladeBackboneReusedAnchors: bladeLinkage.backboneReusedAnchors,
+      bladeDedicatedOnlyAnchors: bladeLinkage.dedicatedOnlyAnchors,
+      bladeBackboneFeedBranches: bladeLinkage.backboneFeedBranches,
+      bladeDedicatedFeedBranches: bladeLinkage.dedicatedFeedBranches,
+      bladeExtendedPillars: bladeLinkage.extendedPillars,
+      bladeBayCount: bladeLinkage.bladeBayCount,
       windowTieCount: windowTies.length,
       braceCount: braces.length,
       crossBayBraceCount: printability.crossBayBraceCount || 0,
