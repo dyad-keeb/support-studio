@@ -82,6 +82,10 @@ const d45 = parseSTL(readFileSync(path.join(webRoot, "samples/ripple_case_right_
   const d45Best = (a.recommendations && a.recommendations[0]) || a.baseline;
   check("autopose_reports_unsupported_minima", Number.isFinite(d45Best.unsupportedMinima),
     "D45 best unsupportedMinima=" + d45Best.unsupportedMinima);
+  const hasSup = (se) => Boolean(se && Number.isFinite(se.tipCount) && Number.isFinite(se.volumeMm3) && Number.isFinite(se.maxHeightMm) && Number.isFinite(se.appendageTips));
+  check("autopose_d45_reports_support_estimate",
+    hasSup(a.baseline && a.baseline.supportEstimate) && hasSup(d45Best.supportEstimate) && d45Best.supportEstimate.appendageTips < a.baseline.supportEstimate.appendageTips,
+    "base=" + JSON.stringify(a.baseline && a.baseline.supportEstimate) + " best=" + JSON.stringify(d45Best.supportEstimate));
 
   // Optional: cat sculpture (outside the repo). Upright cat rests on its flat base with the tail
   // and arm pointing up; the old fast score let the head-down 153/-15/-161 pose reach the top three.
@@ -102,6 +106,12 @@ const d45 = parseSTL(readFileSync(path.join(webRoot, "samples/ripple_case_right_
     check("autopose_cat_head_down_pose_not_in_top3", !recs.some(headDown), "recommendations: " + fmt);
     check("autopose_cat_top_poses_have_no_unsupported_minima", recs.length > 0 && recs.every((c) => c.unsupportedMinima === 0),
       "recommendations: " + fmt);
+    const catHeadDown = searchAutoPose({ positions: transformPartPositions(cat, { rotationDeg: { rx: 153, ry: -15, rz: -161 }, offsetMm: { x: 0, y: 0, z: 6 } }) }, { mcTrials: 0, globalAngleStepDeg: 45, legacyAnchorKeepCount: 0, stage1KeepCount: 1, stage3MaxCandidates: 1, allowOffCenter: false });
+    const cUpSup = recs[0] && recs[0].supportEstimate;
+    const cHdSup = catHeadDown.baseline && catHeadDown.baseline.supportEstimate;
+    check("autopose_cat_upright_lower_appendage_cost_than_head_down",
+      Boolean(cUpSup && cHdSup && cUpSup.appendageTips < cHdSup.appendageTips),
+      "upright=" + JSON.stringify(cUpSup) + " headDown=" + JSON.stringify(cHdSup));
     check("autopose_cat_finishes_quickly", ms < 60000, "elapsedMs=" + ms);
   }
 }

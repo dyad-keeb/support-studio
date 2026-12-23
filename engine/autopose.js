@@ -759,6 +759,89 @@ function extractFastContacts(mesh, faceTags, cosOverhang, zMinPlate) {
 }
 
 /**
+ * Fast, physically grounded support estimate from Stage 3 overhang contacts.
+ * Approximates tip count, shared multi-trunk support volume (mm^3), tallest support
+ * height (mm), and elevated island/appendage tip count.
+ */
+function estimateSupportCost(contacts, zMinPlate, unsupportedMinima = 0) {
+  const n = contacts ? contacts.length : 0;
+  if (n === 0) {
+    return {
+      tipCount: 0,
+      volumeMm3: 0,
+      maxHeightMm: 0,
+      appendageTips: Math.max(0, Number.isFinite(unsupportedMinima) ? unsupportedMinima : 0),
+    };
+  }
+
+  // Bin contacts on the same 4 mm grid to identify isolated elevated downward local minima.
+  const cellSize = 4.0;
+  const grid = new Map();
+  let maxHeightMm = 0;
+  let volumeMm3 = 0;
+
+  for (let i = 0; i < n; i++) {
+    const c = contacts[i];
+    const h = Math.max(0.5, Number(c.zMm ?? 0));
+    if (h > maxHeightMm) maxHeightMm = h;
+
+    const dTip = Number(c.tipDiameterMm ?? 0.45);
+    const dNeck = Number(c.neckDiameterMm ?? 1.05);
+    const dTrunk = Number(c.trunkDiameterMm ?? 2.20);
+    const trunkCount = Math.max(1, Math.round(Number(c.trunkCount ?? 2)));
+    const lTip = Math.min(2.0, 0.25 * h);
+    const lNeck = Math.min(4.0, 0.35 * h);
+    const lTrunk = Math.max(0.0, h - lTip - lNeck);
+
+    const aTip = 0.25 * Math.PI * dTip * dTip;
+    const aNeck = 0.25 * Math.PI * dNeck * dNeck;
+    const aTrunk = 0.25 * Math.PI * dTrunk * dTrunk;
+    // Assume partial trunk sharing across nearby tips (0.55x) plus modest bracing & raft allowance.
+    const rawVol =
+      0.5 * (aTip + aNeck) * lTip +
+      aNeck * lNeck +
+      0.55 * aTrunk * lTrunk * (1.0 + 0.35 * (trunkCount - 1)) +
+      0.10 * h +
+      2.4;
+    volumeMm3 += rawVol;
+
+    const gx = Math.floor(c.longMm / cellSize);
+    const gy = Math.floor(c.shortMm / cellSize);
+    grid.set(gx * 4096 + gy, { gx, gy, z: c.zMm });
+  }
+
+  // Count elevated overhang contacts that sit at or below all neighboring contacts
+  // (isolated appendage/island starts above the plate band).
+  let localMinContacts = 0;
+  const elevatedCutoff = zMinPlate + 6.0;
+  for (const node of grid.values()) {
+    if (node.z <= elevatedCutoff) continue;
+    let isLocalMin = true;
+    for (let dy = -1; dy <= 1 && isLocalMin; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        const nb = grid.get((node.gx + dx) * 4096 + (node.gy + dy));
+        if (nb && nb.z < node.z - 0.6) {
+          isLocalMin = false;
+          break;
+        }
+      }
+    }
+    if (isLocalMin) localMinContacts++;
+  }
+
+  const minimaFloor = Math.max(0, Number.isFinite(unsupportedMinima) ? unsupportedMinima : 0);
+  const appendageTips = Math.max(localMinContacts, minimaFloor);
+
+  return {
+    tipCount: n,
+    volumeMm3: Number(volumeMm3.toFixed(1)),
+    maxHeightMm: Number(maxHeightMm.toFixed(2)),
+    appendageTips,
+  };
+}
+
+/**
  * Measure exact first-layer footprint (type, span, area) and early 0-3 mm area ramp on a posed mesh.
  */
 function measureFirstLayerStartMesh(mesh, pixelMm = 0.85) {
@@ -889,6 +972,7 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
   const heightMm = mesh.bounds.zMax - mesh.bounds.zMin;
   const peelMargin = peel.minMargin;
   const firstLayerStart = measureFirstLayerStartMesh(mesh, Math.min(opts.stage3PixelMm, 1.0));
+  const supportEstimate = estimateSupportCost(contacts, mesh.bounds.zMin, cand.unsupportedMinima ?? 0);
 
   // First-layer start penalty: penalizes long abrupt edge/face starts relative to clean corner starts.
   // Tall parts resting on a flat base (self-supporting) take a lighter face penalty than thin flat plates.
@@ -916,6 +1000,13 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
   const minimaPenalty = Number.isFinite(cand.unsupportedMinima) && cand.unsupportedMinima > 0
     ? cand.unsupportedMinima * 7.0
     : 0.0;
+  // Balanced support-cost term: rewards poses with fewer elevated appendage tips, shorter stems,
+  // and lower support resin volume without overwhelming peel margin on thin plates.
+  const supportCostPenalty =
+    Math.min(18.0, supportEstimate.tipCount * 0.06) +
+    Math.min(16.0, supportEstimate.volumeMm3 * 0.0018) +
+    Math.min(10.0, supportEstimate.maxHeightMm * 0.08) +
+    Math.min(20.0, supportEstimate.appendageTips * 1.1);
 
   // Composite score (higher is better):
   // - Strongly rewards peel margin (especially crossing STOP 1.0x and WARN 3.0x)
@@ -932,7 +1023,8 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
     peakAreaMm2 * 0.012 +
     heightMm * 0.18 +
     flPenalty +
-    minimaPenalty;
+    minimaPenalty +
+    supportCostPenalty;
 
   const score = Number((marginScore - penalty).toFixed(2));
 
@@ -955,6 +1047,10 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
   }
   rationaleParts.push(
     "first-layer " + firstLayerStart.type + " start (span " + firstLayerStart.spanMm.toFixed(1) + " mm, area " + firstLayerStart.areaMm2.toFixed(0) + " mm2, ramp " + firstLayerStart.earlyAreaRamp.toFixed(1) + " mm2/mm)"
+  );
+  rationaleParts.push(
+    "est. " + supportEstimate.tipCount + " tips (" + supportEstimate.appendageTips + " appendage), " +
+    supportEstimate.volumeMm3.toFixed(0) + " mm3, maxH " + supportEstimate.maxHeightMm.toFixed(1) + " mm"
   );
   if (cand.noTouchOverhangMm2 < 1.0) {
     rationaleParts.push("zero No-Touch overhang");
@@ -990,6 +1086,7 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
       areaMm2: firstLayerStart.areaMm2,
       earlyAreaRamp: firstLayerStart.earlyAreaRamp,
     },
+    supportEstimate,
     score,
     rationale: rationaleParts.join("; "),
     _mcData: { layers, contacts },
