@@ -253,6 +253,248 @@ function buildSampledFaces(positions, faceTags, origBounds, maxSampleTris) {
 }
 
 /**
+ * Step 1 pose scoring: fast unsupported local-minima / island-start count.
+ *
+ * Builds a lower-envelope height map (lowest surface Z per XY cell) of the rotated part on a
+ * coarse grid from surface samples. The sample cloud starts from the strided triangle centroids
+ * (about MINIMA_SAMPLE_TRIS of them). Triangles whose longest edge exceeds MINIMA_SUBDIV_EDGE_MM
+ * also get regular barycentric grid samples (spacing MINIMA_SUBDIV_SPACING_MM), so large planar
+ * CAD faces fill adjacent cells continuously; extra samples are kept only where no sample already
+ * sits in the same MINIMA_VOXEL_MM voxel, which keeps dense meshes near the original point count.
+ * A cell is a downward local minimum when no cell within MINIMA_RADIUS_MM is lower; adjacent
+ * minimum cells are clustered. A cluster whose lowest point is above the part's lowest point
+ * (plus a small plate band) is an unsupported minimum: the start of an island or a dangling
+ * appendage tip that needs its own support. Clusters at the bottom are plate contacts (flat
+ * base) and are not counted.
+ */
+const MINIMA_SAMPLE_TRIS = 3000;
+const MINIMA_CELL_MM = 1.5;
+const MINIMA_RADIUS_MM = 4.5;
+const MINIMA_PLATE_BAND_MM = 0.6;
+const MINIMA_PENALTY_PER_COUNT = 600.0;
+const MINIMA_SUBDIV_EDGE_MM = 1.5;
+const MINIMA_SUBDIV_SPACING_MM = 1.0;
+const MINIMA_VOXEL_MM = 1.25;
+const MINIMA_GAP_FILL_MM = 3.0;
+const MINIMA_SUBDIV_MAX_CANDIDATES = 4000000;
+
+function buildMinimaCloud(positions, origBounds) {
+  const triCount = Math.floor(positions.length / 9);
+  const stride = Math.max(1, Math.floor(triCount / MINIMA_SAMPLE_TRIS));
+  const cx = origBounds.cx, cy = origBounds.cy, cz = origBounds.cz;
+  const valid = (o) => {
+    for (let q = 0; q < 9; q++) if (!Number.isFinite(positions[o + q])) return false;
+    return true;
+  };
+  const maxEdge = (o) => {
+    const e1 = Math.hypot(positions[o + 3] - positions[o], positions[o + 4] - positions[o + 1], positions[o + 5] - positions[o + 2]);
+    const e2 = Math.hypot(positions[o + 6] - positions[o + 3], positions[o + 7] - positions[o + 4], positions[o + 8] - positions[o + 5]);
+    const e3 = Math.hypot(positions[o] - positions[o + 6], positions[o + 1] - positions[o + 7], positions[o + 2] - positions[o + 8]);
+    return Math.max(e1, e2, e3);
+  };
+  const xs = [], ys = [], zs = [];
+  // 1. Original strided centroid samples.
+  for (let t = 0; t < triCount; t += stride) {
+    const o = t * 9;
+    if (!valid(o)) continue;
+    xs.push((positions[o] + positions[o + 3] + positions[o + 6]) / 3 - cx);
+    ys.push((positions[o + 1] + positions[o + 4] + positions[o + 7]) / 3 - cy);
+    zs.push((positions[o + 2] + positions[o + 5] + positions[o + 8]) / 3 - cz);
+  }
+  // 2. Subdivision candidates on large triangles, only for coarsely triangulated CAD meshes
+  // (median longest edge above MINIMA_SUBDIV_EDGE_MM). Densely tessellated meshes already have
+  // centroids in nearly every cell, so their original cloud is kept unchanged.
+  const edges = new Float64Array(triCount);
+  let edgeCount = 0;
+  for (let t = 0; t < triCount; t++) {
+    const o = t * 9;
+    if (!valid(o)) continue;
+    edges[edgeCount++] = maxEdge(o);
+  }
+  const sortedEdges = edges.subarray(0, edgeCount);
+  sortedEdges.sort();
+  const medianEdge = edgeCount > 0 ? sortedEdges[edgeCount >> 1] : 0;
+  const coarseMesh = medianEdge > MINIMA_SUBDIV_EDGE_MM;
+  let spacing = MINIMA_SUBDIV_SPACING_MM;
+  for (let iter = 0; coarseMesh && iter < 20; iter++) {
+    let est = 0;
+    for (let t = 0; t < triCount; t++) {
+      const o = t * 9;
+      if (!valid(o)) continue;
+      const e = maxEdge(o);
+      if (e > MINIMA_SUBDIV_EDGE_MM) {
+        const n = Math.max(1, Math.ceil(e / spacing));
+        est += ((n + 1) * (n + 2)) / 2;
+      }
+    }
+    if (est <= MINIMA_SUBDIV_MAX_CANDIDATES) break;
+    spacing *= Math.sqrt(est / MINIMA_SUBDIV_MAX_CANDIDATES) * 1.05;
+  }
+  const voxel = MINIMA_VOXEL_MM;
+  const occupied = new Set();
+  const key = (px, py, pz) => Math.floor(px / voxel) + "," + Math.floor(py / voxel) + "," + Math.floor(pz / voxel);
+  for (let i = 0; i < xs.length; i++) occupied.add(key(xs[i], ys[i], zs[i]));
+  // Gap fill only: an extra sample is added only where no original centroid sample lies within
+  // MINIMA_GAP_FILL_MM, so densely sampled meshes keep their original cloud.
+  const gap = MINIMA_GAP_FILL_MM;
+  const gap2 = gap * gap;
+  const baseHash = new Map();
+  const hkey = (a, b, c) => a + "," + b + "," + c;
+  const baseCount = xs.length;
+  for (let i = 0; i < baseCount; i++) {
+    const hk = hkey(Math.floor(xs[i] / gap), Math.floor(ys[i] / gap), Math.floor(zs[i] / gap));
+    let arr = baseHash.get(hk);
+    if (!arr) { arr = []; baseHash.set(hk, arr); }
+    arr.push(i);
+  }
+  const nearBase = (px, py, pz) => {
+    const ci = Math.floor(px / gap), cj = Math.floor(py / gap), ck = Math.floor(pz / gap);
+    for (let a = -1; a <= 1; a++) {
+      for (let b = -1; b <= 1; b++) {
+        for (let c = -1; c <= 1; c++) {
+          const arr = baseHash.get(hkey(ci + a, cj + b, ck + c));
+          if (!arr) continue;
+          for (let q = 0; q < arr.length; q++) {
+            const i = arr[q];
+            const dx = xs[i] - px, dy = ys[i] - py, dz = zs[i] - pz;
+            if (dx * dx + dy * dy + dz * dz <= gap2) return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+  for (let t = 0; t < triCount; t++) {
+    const o = t * 9;
+    if (!valid(o)) continue;
+    const e = maxEdge(o);
+    if (!coarseMesh || !(e > MINIMA_SUBDIV_EDGE_MM)) continue;
+    const n = Math.max(1, Math.ceil(e / spacing));
+    const ax = positions[o], ay = positions[o + 1], az = positions[o + 2];
+    const bx = positions[o + 3], by = positions[o + 4], bz = positions[o + 5];
+    const qx = positions[o + 6], qy = positions[o + 7], qz = positions[o + 8];
+    for (let ia = 0; ia <= n; ia++) {
+      for (let ib = 0; ib <= n - ia; ib++) {
+        const wa = ia / n, wb = ib / n, wc = 1 - wa - wb;
+        const px = wc * ax + wa * bx + wb * qx - cx;
+        const py = wc * ay + wa * by + wb * qy - cy;
+        const pz = wc * az + wa * bz + wb * qz - cz;
+        const kk = key(px, py, pz);
+        if (occupied.has(kk)) continue;
+        if (nearBase(px, py, pz)) continue;
+        occupied.add(kk);
+        xs.push(px); ys.push(py); zs.push(pz);
+      }
+    }
+  }
+  const k = xs.length;
+  const x = Float32Array.from(xs), y = Float32Array.from(ys), z = Float32Array.from(zs);
+  const diag = Math.hypot(origBounds.sx, origBounds.sy, origBounds.sz);
+  const gridN = Math.ceil(diag / MINIMA_CELL_MM) + 6;
+  const lo = new Float32Array(gridN * gridN);
+  lo.fill(Infinity);
+  return {
+    count: k, x, y, z, gridN,
+    lo,
+    flag: new Uint8Array(gridN * gridN),
+    label: new Int32Array(gridN * gridN),
+    queue: new Int32Array(gridN * gridN),
+    rot: new Float64Array(9),
+    // Dirty bbox written by the previous call; reset before the next call.
+    pI0: 0, pI1: -1, pJ0: 0, pJ1: -1,
+  };
+}
+
+function countUnsupportedMinima(cloud, R) {
+  if (!cloud || cloud.count < 1) return 0;
+  const { count, x, y, z, gridN, lo, flag, label, queue } = cloud;
+  const W = gridN;
+  const r00 = R[0], r01 = R[1], r02 = R[2], r10 = R[3], r11 = R[4], r12 = R[5], r20 = R[6], r21 = R[7], r22 = R[8];
+  const cell = MINIMA_CELL_MM;
+  const off = 0.5 * W * cell;
+  // Reset only the rectangle touched by the previous call (lo starts as Infinity).
+  for (let j = cloud.pJ0; j <= cloud.pJ1; j++) {
+    const base = j * W;
+    for (let i = cloud.pI0; i <= cloud.pI1; i++) {
+      const k = base + i;
+      lo[k] = Infinity;
+      flag[k] = 0;
+      label[k] = 0;
+    }
+  }
+  let minZ = Infinity;
+  let i0 = W, i1 = -1, j0 = W, j1 = -1;
+  for (let i = 0; i < count; i++) {
+    const px = r00 * x[i] + r01 * y[i] + r02 * z[i];
+    const py = r10 * x[i] + r11 * y[i] + r12 * z[i];
+    const pz = r20 * x[i] + r21 * y[i] + r22 * z[i];
+    if (pz < minZ) minZ = pz;
+    let gi = Math.floor((px + off) / cell);
+    let gj = Math.floor((py + off) / cell);
+    if (gi < 1) gi = 1; else if (gi > W - 2) gi = W - 2;
+    if (gj < 1) gj = 1; else if (gj > W - 2) gj = W - 2;
+    if (gi < i0) i0 = gi; if (gi > i1) i1 = gi;
+    if (gj < j0) j0 = gj; if (gj > j1) j1 = gj;
+    const k = gj * W + gi;
+    if (pz < lo[k]) lo[k] = pz;
+  }
+  cloud.pI0 = i0; cloud.pI1 = i1; cloud.pJ0 = j0; cloud.pJ1 = j1;
+  if (i1 < i0) return 0;
+  const rad = Math.max(1, Math.round(MINIMA_RADIUS_MM / cell));
+  const plateZ = minZ + MINIMA_PLATE_BAND_MM;
+  for (let j = j0; j <= j1; j++) {
+    for (let i = i0; i <= i1; i++) {
+      const k = j * W + i;
+      const zz = lo[k];
+      let isMin = 0;
+      if (zz < Infinity && zz > plateZ) {
+        isMin = 1;
+        for (let dj = -rad; dj <= rad && isMin; dj++) {
+          const jj = j + dj;
+          if (jj < 0 || jj >= W) continue;
+          for (let di = -rad; di <= rad; di++) {
+            const ii = i + di;
+            if (ii < 0 || ii >= W) continue;
+            if (lo[jj * W + ii] < zz - 1e-4) { isMin = 0; break; }
+          }
+        }
+      }
+      flag[k] = isMin;
+    }
+  }
+  // Cluster minimum cells that lie within 2 cells of each other (stay inside this call's bbox).
+  let clusters = 0;
+  for (let j = j0; j <= j1; j++) {
+    for (let i = i0; i <= i1; i++) {
+      const k0 = j * W + i;
+      if (!flag[k0] || label[k0]) continue;
+      clusters++;
+      let head = 0, tail = 0;
+      queue[tail++] = k0;
+      label[k0] = clusters;
+      while (head < tail) {
+        const k = queue[head++];
+        const ci = k % W;
+        const cj = (k - ci) / W;
+        for (let dj = -2; dj <= 2; dj++) {
+          const jj = cj + dj;
+          if (jj < j0 || jj > j1) continue;
+          for (let di = -2; di <= 2; di++) {
+            const ii = ci + di;
+            if (ii < i0 || ii > i1) continue;
+            const q = jj * W + ii;
+            if (!flag[q] || label[q]) continue;
+            label[q] = clusters;
+            queue[tail++] = q;
+          }
+        }
+      }
+    }
+  }
+  return clusters;
+}
+
+/**
  * Evaluate one orientation on sampled faces (Stage 1).
  */
 function scoreOrientationFast(sample, rx, ry, rz, cosOverhang, maxX, maxY, maxZ) {
@@ -318,6 +560,14 @@ function scoreOrientationFast(sample, rx, ry, rz, cosOverhang, maxX, maxY, maxZ)
   // Normalize peak bin to approximate mm^2 cross-section
   const estPeakAreaMm2 = peakBin * 0.45;
 
+  // Unsupported local minima / island starts (appendage tips, dangling features)
+  let unsupportedMinima = 0;
+  if (sample.minimaCloud) {
+    const Rm = sample.minimaCloud.rot;
+    Rm[0] = r00; Rm[1] = r01; Rm[2] = r02; Rm[3] = r10; Rm[4] = r11; Rm[5] = r12; Rm[6] = r20; Rm[7] = r21; Rm[8] = r22;
+    unsupportedMinima = countUnsupportedMinima(sample.minimaCloud, Rm);
+  }
+
   // Lower penalty = better
   const penalty =
     noTouchOverhangMm2 * 18.0 +
@@ -325,7 +575,8 @@ function scoreOrientationFast(sample, rx, ry, rz, cosOverhang, maxX, maxY, maxZ)
     overhangAreaMm2 * 0.35 +
     estPeakAreaMm2 * 2.4 +
     heightMm * 2.2 +
-    (sizeX * sizeY) * 0.06;
+    (sizeX * sizeY) * 0.06 +
+    unsupportedMinima * MINIMA_PENALTY_PER_COUNT;
 
   return {
     rx, ry, rz,
@@ -335,6 +586,7 @@ function scoreOrientationFast(sample, rx, ry, rz, cosOverhang, maxX, maxY, maxZ)
     aestheticOverhangMm2,
     projectedXYAreaMm2,
     estPeakAreaMm2,
+    unsupportedMinima,
     stage1Penalty: penalty,
   };
 }
@@ -504,6 +756,9 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
   rationaleParts.push(
     "peel margin " + peelMargin.toFixed(2) + "x (" + peel.verdict + ", " + peel.dominantFailureMode + " at z=" + peel.worstLayerZMm.toFixed(1) + " mm)"
   );
+  if (Number.isFinite(cand.unsupportedMinima)) {
+    rationaleParts.push(cand.unsupportedMinima + " unsupported local minima");
+  }
   if (cand.noTouchOverhangMm2 < 1.0) {
     rationaleParts.push("zero No-Touch overhang");
   } else {
@@ -531,6 +786,7 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
     heightMm: Number(heightMm.toFixed(2)),
     noTouchOverhangMm2: Number(cand.noTouchOverhangMm2.toFixed(1)),
     aestheticOverhangMm2: Number(cand.aestheticOverhangMm2.toFixed(1)),
+    unsupportedMinima: cand.unsupportedMinima ?? null,
     score,
     rationale: rationaleParts.join("; "),
     _mcData: { layers, contacts },
@@ -581,6 +837,9 @@ export function searchAutoPose(partMesh, userOptions = {}) {
   const globalStep = Math.max(5, Math.round(Number(opts.globalAngleStepDeg ?? 6)));
   const mediumStep = 3;
   const sweepSample = buildSampledFaces(positions, faceTags, origBounds, Math.min(opts.maxSampleTris, 900));
+  const minimaCloud = buildMinimaCloud(positions, origBounds);
+  sample.minimaCloud = minimaCloud;
+  sweepSample.minimaCloud = minimaCloud;
   const wrap180 = (a) => {
     let v = Math.round(a);
     while (v > 180) v -= 360;

@@ -73,6 +73,63 @@ const d45 = parseSTL(readFileSync(path.join(webRoot, "samples/ripple_case_right_
   check("autopose_d45_returns_pose", Boolean(best && (best.rotationDeg || best.pose)), "recommendations=" + ((res.recommendations || []).length));
 }
 
+// ---------------------------------------------------------------- 1b. Pose scoring counts unsupported local minima / island starts
+{
+  const poseKey = (res) => JSON.stringify((res.recommendations || []).map((c) => [c.rotationDeg, c.offsetMm, c.score]));
+  const a = searchAutoPose({ positions: d45 }, {});
+  const b = searchAutoPose({ positions: d45 }, {});
+  check("autopose_d45_deterministic", poseKey(a) === poseKey(b) && poseKey(a) !== "[]", "two runs give identical recommendations");
+  const d45Best = (a.recommendations && a.recommendations[0]) || a.baseline;
+  check("autopose_reports_unsupported_minima", Number.isFinite(d45Best.unsupportedMinima),
+    "D45 best unsupportedMinima=" + d45Best.unsupportedMinima);
+
+  // Optional: cat sculpture (outside the repo). Upright cat rests on its flat base with the tail
+  // and arm pointing up; the old fast score let the head-down 153/-15/-161 pose reach the top three.
+  const catPath = process.env.CAT_STL || "/workspace/cat_sculpture/grooming_cat_v2_90mm_solid.stl";
+  let cat = null;
+  try { cat = parseSTL(readFileSync(catPath)); } catch { cat = null; }
+  if (!cat) {
+    console.log("SKIP autopose_cat_checks - cat STL not found at " + catPath);
+  } else {
+    const t0 = Date.now();
+    const rc = searchAutoPose({ positions: cat }, {});
+    const ms = Date.now() - t0;
+    const recs = rc.recommendations || [];
+    const up = (c) => Math.abs(c.rotationDeg.rx) <= 5 && Math.abs(c.rotationDeg.ry) <= 5;
+    const headDown = (c) => Math.abs(Math.abs(c.rotationDeg.rx) - 153) <= 10 && Math.abs(c.rotationDeg.ry + 15) <= 10;
+    const fmt = recs.map((c) => c.rotationDeg.rx + "/" + c.rotationDeg.ry + "/" + c.rotationDeg.rz + " minima=" + c.unsupportedMinima).join(", ");
+    check("autopose_cat_top_pose_upright", recs.length > 0 && up(recs[0]), "recommendations: " + fmt);
+    check("autopose_cat_head_down_pose_not_in_top3", !recs.some(headDown), "recommendations: " + fmt);
+    check("autopose_cat_top_poses_have_no_unsupported_minima", recs.length > 0 && recs.every((c) => c.unsupportedMinima === 0),
+      "recommendations: " + fmt);
+    check("autopose_cat_finishes_quickly", ms < 60000, "elapsedMs=" + ms);
+  }
+}
+
+// ---------------------------------------------------------------- 1c. Sparse CAD mesh: solid 40x30x20 mm 12-triangle box
+{
+  // Two triangles per face, so face centroids alone are far apart. Centroid-only sampling reported
+  // 8 false unsupported minima for the flat baseline; sampled faces must report none.
+  const vx = [[0, 0, 0], [40, 0, 0], [40, 30, 0], [0, 30, 0], [0, 0, 20], [40, 0, 20], [40, 30, 20], [0, 30, 20]];
+  const faces = [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4],
+    [2, 3, 7], [2, 7, 6], [1, 2, 6], [1, 6, 5], [3, 0, 4], [3, 4, 7]];
+  const box = new Float32Array(faces.length * 9);
+  faces.forEach((f, i) => f.forEach((vi, j) => {
+    for (let k = 0; k < 3; k++) box[i * 9 + j * 3 + k] = vx[vi][k];
+  }));
+  const rb = searchAutoPose({ positions: box }, {});
+  const bb = rb.baseline;
+  check("autopose_flat_box_baseline_is_0_0_0", Boolean(bb && bb.rotationDeg && bb.rotationDeg.rx === 0 && bb.rotationDeg.ry === 0 && bb.rotationDeg.rz === 0),
+    "baseline rotation=" + JSON.stringify(bb && bb.rotationDeg));
+  check("autopose_flat_box_baseline_no_false_minima", Boolean(bb) && bb.unsupportedMinima === 0,
+    "baseline unsupportedMinima=" + (bb && bb.unsupportedMinima));
+  const brecs = rb.recommendations || [];
+  const bfmt = brecs.map((c) => c.rotationDeg.rx + "/" + c.rotationDeg.ry + "/" + c.rotationDeg.rz + " minima=" + c.unsupportedMinima).join(", ");
+  check("autopose_flat_box_recommendations_have_no_false_minima",
+    brecs.length > 0 && brecs.every((c) => Number.isFinite(c.unsupportedMinima) && c.unsupportedMinima === 0),
+    "recommendations: " + bfmt);
+}
+
 // ---------------------------------------------------------------- 2. Confidence optimizer +/-1 deg refinement
 {
   const src = readFileSync(path.join(webRoot, "engine/confidence_optimizer.js"), "utf8");
