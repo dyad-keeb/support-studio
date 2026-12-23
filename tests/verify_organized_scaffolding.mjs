@@ -8,7 +8,7 @@ import path from "node:path";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const webRoot = path.resolve(here, "..");
 
-const { generateSupports } = await import(path.join(webRoot, "engine/support_generator.js"));
+const { generateSupports, DEFAULT_SUPPORT_OPTIONS } = await import(path.join(webRoot, "engine/support_generator.js"));
 const { runClearanceGate } = await import(path.join(webRoot, "engine/clearance_gate.js"));
 const { baysAreNonOverlapping, pointInBay, isTrunkVertical } = await import(path.join(webRoot, "engine/pillar_bays.js"));
 
@@ -370,6 +370,35 @@ check(
     return maxLen <= 10.05 && r.stats.maxTipBranchLenMm <= 10.05;
   }),
   "maxTipBranch(fb/ov/d45/cat)=" + [fbRes, ovRes, d45Res, catRes].map((r) => r.stats.maxTipBranchLenMm).join("/") + " mm"
+);
+
+// ================================================================= Regular global XY lattice & 0.55 mm clearance
+check(
+  "lattice_regularity_100pct_on_grid",
+  [fbRes, ovRes, d45Res, catRes].every((r) =>
+    r.latticeAudit &&
+    r.latticeAudit.offGridCount === 0 &&
+    r.latticeAudit.onLatticePct === 100 &&
+    r.latticeAudit.maxDeviationMm <= 0.02 &&
+    r.latticeAudit.latticePitchMm === 5.0
+  ) && d45Res.latticeAudit.fullPitchPct >= 90.0,
+  "fullPitch%(fb/ov/d45/cat)=" +
+    [fbRes, ovRes, d45Res, catRes].map((r) => r.latticeAudit.fullPitchPct + "%").join("/") +
+    " offGrid=" + [fbRes, ovRes, d45Res, catRes].map((r) => r.latticeAudit.offGridCount).join("/") +
+    " maxDev=" + [fbRes, ovRes, d45Res, catRes].map((r) => r.latticeAudit.maxDeviationMm).join("/") + " mm"
+);
+check(
+  "clearance_0p55_passes_gate_zero_issues",
+  (() => {
+    const gFb = runClearanceGate({ positions: flatBox, tags: null }, fbRes, {});
+    const gD45 = runClearanceGate({ positions: d45, tags: null }, d45Res, {});
+    const gCat = runClearanceGate({ positions: cat, tags: null }, catRes, {});
+    return DEFAULT_SUPPORT_OPTIONS.minClearanceMm === 0.55 &&
+      gFb.metrics.clearanceCollisions === 0 && gFb.metrics.clearanceNearMisses === 0 &&
+      gD45.metrics.clearanceCollisions === 0 && gD45.metrics.clearanceNearMisses === 0 &&
+      gCat.metrics.clearanceCollisions === 0 && gCat.metrics.clearanceNearMisses === 0;
+  })(),
+  "defaultMinClearance=" + DEFAULT_SUPPORT_OPTIONS.minClearanceMm + " mm, gate=0.50 mm, 0 collisions & 0 near-misses"
 );
 
 console.log("\nSUMMARY: " + pass + " PASS, " + fail + " FAIL");

@@ -18,7 +18,7 @@ import {
   segmentElevationDeg,
   findSteepAttachmentOnTrunk,
 } from "./support_printability.js";
-import { pointInBay, segmentsCross2D, computePillarDiameterMm } from "./pillar_bays.js";
+import { pointInBay, segmentsCross2D, computePillarDiameterMm, createGlobalLattice } from "./pillar_bays.js";
 
 const DEG = Math.PI / 180;
 const BLADE_SEAM_OVERLAP_MM = 0.03; // overlap so crack-stop tooth cap and web do not share coplanar seam edges
@@ -1741,6 +1741,7 @@ export function connectBladesWithTreeFeeds({
   roots,
   branches,
   bays = [],
+  lattice = null,
   grid,
   opts,
   raftZTop,
@@ -1768,7 +1769,9 @@ export function connectBladesWithTreeFeeds({
   const trunkDForHeight = (h) => autoGrade ? computePillarDiameterMm(h, opts, { loadCount: 1, hasHeavy: true }) : Math.max(0.90, fixedTrunkD);
   const trunkR = (autoGrade ? Number(opts.shortPillarDiameterMm ?? 1.20) : Math.max(0.90, fixedTrunkD)) * 0.5;
   const maxFeedSpanMm = Math.max(4.0, Number(opts.maxBranchSpanMm ?? 10.0));
-  const minClear = Number(opts.minClearanceMm ?? 0.65);
+  const minClear = Number(opts.minClearanceMm ?? 0.55);
+  const globalLattice = lattice || createGlobalLattice(grid.bounds, opts);
+  const allowHalfPitch = opts.allowHalfPitchFallback !== false;
   const noTouchClear = Number(opts.noTouchClearanceMm ?? 1.40);
   const pb = opts.plateBounds || { minX: 0, maxX: 233, minY: 0, maxY: 142 };
   const margin = Number(opts.raftMarginMm ?? 3.0) + 1.0;
@@ -1844,7 +1847,9 @@ export function connectBladesWithTreeFeeds({
     if (len3 > maxFeedSpanMm) return null;
     const deg = segmentElevationDeg(rx, ry, extZ, anc.x, anc.y, anc.z, true);
     if (!(deg >= BLADE_FEED_MIN_DEG && deg <= BLADE_FEED_MAX_DEG)) return null;
-    const extR = Math.max(0.45, Number(tr.diameterMm || trunkDForHeight(extZ - rootZ0)) * 0.5);
+    const extR = autoGrade
+      ? computePillarDiameterMm(Math.max(0.1, extZ - rootZ0), opts, { loadCount: MAX_BRANCH_FANOUT, hasHeavy: true }) * 0.5
+      : Math.max(0.45, Number(tr.diameterMm || trunkDForHeight(extZ - rootZ0)) * 0.5);
     const extChk = segmentClearanceCheck(grid, rx, ry, tr.hubZ, rx, ry, extZ, minClear, noTouchClear, extR, 0, 0);
     if (!extChk.ok) return null;
     const brChk = segmentClearanceCheck(grid, rx, ry, extZ, anc.x, anc.y, anc.z, minClear, noTouchClear, branchR, 0, 1.0);
@@ -2002,31 +2007,60 @@ export function connectBladesWithTreeFeeds({
         }
       };
 
-      // Helper: spawn/reuse straight vertical pillars aligned orthogonally in this blade's local pillar bay
+      // Helper: spawn/reuse straight vertical pillars snapped strictly to the global XY lattice
+      // (full-pitch nodes first; half-pitch sub-nodes only when zero full-pitch nodes work).
       const feedTan = Math.tan(BLADE_FEED_TARGET_DEG * DEG);
       const availH = Math.max(0.6, anc.z - effMinAttachZ);
       const rMax = Math.max(1.15, Math.min(maxFeedLat, availH / minFeedTan));
-      const rMin = 1.15;
-      const ringList = [];
-      for (let rr = rMin; rr <= rMax + 1e-6; rr += 0.65) ringList.push(rr);
-      if (!ringList.length || ringList[ringList.length - 1] < rMax - 0.15) ringList.push(rMax);
+      const collectLatticeCandidates = (halfMode) => {
+        const step = halfMode ? globalLattice.halfPitch : globalLattice.pitch;
+        const ix0 = Math.floor((anc.x - rMax - globalLattice.originX) / step);
+        const ix1 = Math.ceil((anc.x + rMax - globalLattice.originX) / step);
+        const iy0 = Math.floor((anc.y - rMax - globalLattice.originY) / step);
+        const iy1 = Math.ceil((anc.y + rMax - globalLattice.originY) / step);
+        const list = [];
+        for (let iy = iy0; iy <= iy1; iy++) {
+          const ry = Number((globalLattice.originY + iy * step).toFixed(6));
+          if (ry < pb.minY + margin || ry > pb.maxY - margin) continue;
+          for (let ix = ix0; ix <= ix1; ix++) {
+            if (halfMode && Math.abs(ix) % 2 === 0 && Math.abs(iy) % 2 === 0) continue;
+            const rx = Number((globalLattice.originX + ix * step).toFixed(6));
+            if (rx < pb.minX + margin || rx > pb.maxX - margin) continue;
+            const lat = Math.hypot(rx - anc.x, ry - anc.y);
+            if (lat < 1.0 || lat > rMax + 0.05) continue;
+            list.push({
+              rx,
+              ry,
+              lat,
+              gx: halfMode ? ix * 0.5 : ix,
+              gy: halfMode ? iy * 0.5 : iy,
+              isHalfPitch: halfMode && (Math.abs(ix) % 2 === 1 || Math.abs(iy) % 2 === 1),
+            });
+          }
+        }
+        list.sort((a, b) => (a.lat - b.lat) || (a.ry - b.ry) || (a.rx - b.rx));
+        return list;
+      };
+      const fullNodes = collectLatticeCandidates(false);
+      const halfNodes = allowHalfPitch ? collectLatticeCandidates(true) : [];
 
       const tryDedicatedPass = (allowCrossBay) => {
-        for (let ri = 0; ri < ringList.length && connected.size < wantPerAnchor; ri++) {
-          const r = ringList[ri];
-          for (let di = 0; di < axisDirs.length && connected.size < wantPerAnchor; di++) {
-            const [dx, dy] = axisDirs[di];
-            const [rx, ry] = clampToPlate(anc.x + r * dx, anc.y + r * dy, pb, margin);
-            const lat = Math.hypot(rx - anc.x, ry - anc.y);
-            if (lat < 1.0) continue;
+        const tiers = allowHalfPitch ? [fullNodes, halfNodes] : [fullNodes];
+        for (let tierIdx = 0; tierIdx < tiers.length && connected.size < wantPerAnchor; tierIdx++) {
+          const nodes = tiers[tierIdx];
+          for (let ni = 0; ni < nodes.length && connected.size < wantPerAnchor; ni++) {
+            const node = nodes[ni];
+            const rx = node.rx;
+            const ry = node.ry;
+            const lat = node.lat;
 
-            // Reuse an already-spawned pillar in this blade's local bay via a steep angled feed
+            // Reuse an already-spawned pillar in this blade's local bay on the same lattice node
             let reused = false;
             for (let ti = 0; ti < trunks.length; ti++) {
               const ex = trunks[ti];
               if (ex.bladeId !== bl.id || connected.has(ex.id)) continue;
               if (getFanout(ex.id) >= MAX_BRANCH_FANOUT) continue;
-              if (Math.hypot((ex.rootX ?? ex.x) - rx, (ex.rootY ?? ex.y) - ry) > 1.2) continue;
+              if (Math.hypot((ex.rootX ?? ex.x) - rx, (ex.rootY ?? ex.y) - ry) > 0.6) continue;
               const hubZ = Number(ex.hubZ);
               const aLen = Math.hypot(anc.x - ex.hubX, anc.y - ex.hubY, anc.z - hubZ);
               if (aLen > maxFeedSpanMm) continue;
@@ -2052,8 +2086,8 @@ export function connectBladesWithTreeFeeds({
             }
             if (reused) continue;
 
-            // Keep clean break-away separation from existing pillars (allow tighter only on fallback pass)
-            const minPillarSep = allowCrossBay ? 1.7 : 2.2;
+            // Keep clean break-away separation from existing pillars (allow half-pitch spacing 3.0 mm cleanly)
+            const minPillarSep = node.isHalfPitch ? 1.9 : 2.2;
             let tooClose = false;
             for (let ti = 0; ti < trunks.length; ti++) {
               const ex = trunks[ti];
@@ -2077,25 +2111,41 @@ export function connectBladesWithTreeFeeds({
 
             const newTrunkD = trunkDForHeight(Math.max(0.1, zTop - rootZ0));
             const newTrunkR = newTrunkD * 0.5;
-            const trunkChk = segmentClearanceCheck(grid, rx, ry, rootZ0, rx, ry, zTop, minClear, noTouchClear, newTrunkR, 0, 0);
+            const newTrunkCheckR = autoGrade
+              ? computePillarDiameterMm(Math.max(0.1, zTop - rootZ0), opts, { loadCount: MAX_BRANCH_FANOUT, hasHeavy: true }) * 0.5
+              : newTrunkR;
+            const trunkChk = segmentClearanceCheck(grid, rx, ry, rootZ0, rx, ry, zTop, minClear, noTouchClear, newTrunkCheckR, 0, 0);
             if (!trunkChk.ok) continue;
             const brChk = segmentClearanceCheck(grid, rx, ry, zTop, anc.x, anc.y, anc.z, minClear, noTouchClear, branchR, 0, 1.0);
             if (!brChk.ok) continue;
 
             const newRootId = roots.length;
             const newTrunkId = trunks.length;
-            roots.push({ id: newRootId, x: rx, y: ry, z: 0, clusterId: clusterIdBase + bi, bayId: bladeBayId });
+            roots.push({
+              id: newRootId,
+              x: rx,
+              y: ry,
+              z: 0,
+              clusterId: clusterIdBase + bi,
+              bayId: bladeBayId,
+              isHalfPitch: node.isHalfPitch,
+              gx: node.gx,
+              gy: node.gy,
+            });
             trunks.push({
               id: newTrunkId,
               rootId: newRootId,
               clusterId: clusterIdBase + bi,
               bayId: bladeBayId,
               isVertical: true,
+              isHalfPitch: node.isHalfPitch,
+              gx: node.gx,
+              gy: node.gy,
               rootX: rx, rootY: ry,
               hubX: rx, hubY: ry, hubZ: zTop,
               diameterMm: newTrunkD,
-              pillarRow: di % 2,
-              pillarCol: ai,
+              pillarRow: node.gy,
+              pillarCol: node.gx,
               segments: [{ x0: rx, y0: ry, z0: rootZ0, x1: rx, y1: ry, z1: zTop, lengthMm: Math.max(0.05, zTop - rootZ0), r0: newTrunkR, r1: newTrunkR * 0.9 }],
               tipIds: [],
               bladeId: bl.id,

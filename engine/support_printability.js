@@ -160,7 +160,7 @@ export function buildDiagonalBraces({
   trunks,
   grid,
   raftZTop = 0.8,
-  minClearanceMm = 0.6,
+  minClearanceMm = 0.55,
   noTouchClearanceMm = 0.6,
   braceDiameterMm = 0.70,
   braceSpacingZMm = 10.0,

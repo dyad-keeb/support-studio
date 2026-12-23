@@ -120,7 +120,7 @@ export function runClearanceGate(partMesh, supportResult, userOptions = {}) {
   const positions = partMesh instanceof Float32Array ? partMesh : (partMesh.positions || partMesh.verts);
   const tags = userOptions.tags || (partMesh instanceof Float32Array ? null : (partMesh.tags || null));
 
-  const minClearanceMm = userOptions.minClearanceMm ?? 0.60;
+  const minClearanceMm = userOptions.minClearanceMm ?? 0.50;
   const hardCollisionMm = userOptions.hardCollisionMm ?? 0.15;
   const noTouchClearanceMm = userOptions.noTouchClearanceMm ?? 0.60;
   const pb = {

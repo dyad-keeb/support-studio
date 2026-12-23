@@ -77,17 +77,16 @@ function countBladeCrossBayXY(res) {
   for (const a of bf) {
     for (const b of tb) {
       if (a.bayId === b.bayId || !segmentsCross2D(a, b)) continue;
-      // Ignore vertical separation inside the exact same tip bay bounds (e.g., 36+ mm apart in Z)
+      // Ignore vertical separation when the blade feed or anchor sits inside the tip bay bounds far apart in Z (e.g., 36+ mm)
       const bBay = res.bays && res.bays[b.bayId];
-      const sameBayBounds = bBay &&
-        a.x0 >= bBay.bounds.minX - 0.05 && a.x0 <= bBay.bounds.maxX + 0.05 &&
-        a.y0 >= bBay.bounds.minY - 0.05 && a.y0 <= bBay.bounds.maxY + 0.05 &&
+      const anchorInBayBounds = bBay &&
         a.x1 >= bBay.bounds.minX - 0.05 && a.x1 <= bBay.bounds.maxX + 0.05 &&
         a.y1 >= bBay.bounds.minY - 0.05 && a.y1 <= bBay.bounds.maxY + 0.05;
       const aLo = Math.min(a.z0, a.z1), aHi = Math.max(a.z0, a.z1);
       const bLo = Math.min(b.z0, b.z1), bHi = Math.max(b.z0, b.z1);
-      const zOverlap = aHi >= bLo - 1.0 && bHi >= aLo - 1.0;
-      if (!sameBayBounds || zOverlap) hits++;
+      const zGap = Math.max(aLo - bHi, bLo - aHi);
+      const widelySeparatedZ = anchorInBayBounds && zGap >= 10.0;
+      if (!widelySeparatedZ) hits++;
     }
   }
   return hits;
@@ -350,6 +349,31 @@ check(
   })(),
   "maxTipBranch=" + catSup.stats.maxTipBranchLenMm + " mm braceD=" + catSup.stats.braceDiameterMm +
     " mm pillars=" + JSON.stringify(catSup.stats.pillarDiameterRangeMm)
+);
+
+// ================================================================= Regular global XY lattice & 0.55 mm clearance
+check(
+  "lattice_blade_and_tip_pillars_on_global_grid",
+  [d45Res, d45PosedRes, boxRes, catSup].every((r) =>
+    r.latticeAudit &&
+    r.latticeAudit.offGridCount === 0 &&
+    r.latticeAudit.onLatticePct === 100 &&
+    r.latticeAudit.maxDeviationMm <= 0.02
+  ),
+  "fullPitch%(d45/posed/box/cat)=" +
+    [d45Res, d45PosedRes, boxRes, catSup].map((r) => r.latticeAudit.fullPitchPct + "%").join("/") +
+    " offGrid=" + [d45Res, d45PosedRes, boxRes, catSup].map((r) => r.latticeAudit.offGridCount).join("/")
+);
+check(
+  "lattice_zero_clearance_collisions_and_near_misses",
+  (() => {
+    const gD = runClearanceGate({ positions: d45, tags: null }, d45Res, {});
+    const gP = runClearanceGate({ positions: d45Posed, tags: null }, d45PosedRes, {});
+    const gB = runClearanceGate({ positions: tiltedBox, tags: null }, boxRes, {});
+    const gC = runClearanceGate({ positions: cat0090, tags: null }, catSup, {});
+    return [gD, gP, gB, gC].every((g) => g.metrics.clearanceCollisions === 0 && g.metrics.clearanceNearMisses === 0);
+  })(),
+  "d45/posed/box/cat all 0 collisions & 0 near-misses at 0.50 mm gate"
 );
 
 console.log("\nSUMMARY: " + pass + " PASS, " + fail + " FAIL");

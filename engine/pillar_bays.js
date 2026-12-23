@@ -31,15 +31,18 @@ export function computePillarDiameterMm(heightMm, opts = {}, loadInfo = {}) {
 
 export const DEFAULT_BAY_OPTIONS = Object.freeze({
   enableOrganizedBays: true,
-  baySizeMm: 22.0,
-  bayGapMm: 2.0,
+  latticePitchMm: 5.0,
+  bayNodesPerSide: 3,
+  allowHalfPitchFallback: true,
+  baySizeMm: 15.0,
+  bayGapMm: 5.0,
   heavyTipDiameterMm: 0.58,
   mediumTipDiameterMm: 0.45,
   lightTipDiameterMm: 0.30,
   heavyZBandMm: 12.0,
   lightZFraction: 0.65,
   minPillarsPerBay: 2,
-  pillarSpacingMm: 7.0,
+  pillarSpacingMm: 5.0,
   autoGradePillarDiameters: true,
   shortPillarDiameterMm: 1.20,
   midPillarDiameterMm: 1.40,
@@ -47,6 +50,112 @@ export const DEFAULT_BAY_OPTIONS = Object.freeze({
   maxPillarDiameterMm: 2.00,
   maxBranchSpanMm: 10.0,
 });
+
+/**
+ * Build one deterministic global XY lattice aligned to the part XY bounding box.
+ * Full-pitch nodes sit at (originX + gx * pitch, originY + gy * pitch).
+ * Optional half-pitch fallback sub-nodes sit at half-step intervals (pitch * 0.5).
+ */
+export function createGlobalLattice(bounds = {}, opts = {}) {
+  const pitch = Math.max(4.0, Number(opts.latticePitchMm ?? DEFAULT_BAY_OPTIONS.latticePitchMm));
+  const halfPitch = pitch * 0.5;
+  const bayNodes = Math.max(
+    2,
+    Math.min(
+      5,
+      Math.round(
+        Number(
+          opts.bayNodesPerSide ??
+            (opts.baySizeMm !== undefined ? opts.baySizeMm / pitch : DEFAULT_BAY_OPTIONS.bayNodesPerSide)
+        )
+      )
+    )
+  );
+  const originX = Math.floor((bounds.minX ?? 0) / 1.0) * 1.0;
+  const originY = Math.floor((bounds.minY ?? 0) / 1.0) * 1.0;
+  return {
+    originX,
+    originY,
+    pitch,
+    halfPitch,
+    bayNodes,
+    baySpanMm: bayNodes * pitch,
+  };
+}
+
+/**
+ * Snap (x, y) to the nearest global lattice node (or half-pitch sub-node if allowHalf=true).
+ */
+export function snapToGlobalLattice(x, y, lattice, allowHalf = false) {
+  const step = allowHalf ? lattice.halfPitch : lattice.pitch;
+  const ix = Math.round((x - lattice.originX) / step);
+  const iy = Math.round((y - lattice.originY) / step);
+  const sx = lattice.originX + ix * step;
+  const sy = lattice.originY + iy * step;
+  const isHalfPitch = allowHalf && (Math.abs(ix) % 2 === 1 || Math.abs(iy) % 2 === 1);
+  return {
+    x: Number(sx.toFixed(6)),
+    y: Number(sy.toFixed(6)),
+    gx: allowHalf ? ix * 0.5 : ix,
+    gy: allowHalf ? iy * 0.5 : iy,
+    isHalfPitch,
+  };
+}
+
+/**
+ * Test whether (x, y) lies on the global XY lattice (within tolMm).
+ */
+export function isPointOnLattice(x, y, lattice, { allowHalf = true, tolMm = 0.02 } = {}) {
+  const fullDx = Math.abs((x - lattice.originX) - Math.round((x - lattice.originX) / lattice.pitch) * lattice.pitch);
+  const fullDy = Math.abs((y - lattice.originY) - Math.round((y - lattice.originY) / lattice.pitch) * lattice.pitch);
+  const fullErr = Math.hypot(fullDx, fullDy);
+  if (fullErr <= tolMm) return { ok: true, isHalfPitch: false, errorMm: fullErr };
+  if (allowHalf) {
+    const halfDx = Math.abs((x - lattice.originX) - Math.round((x - lattice.originX) / lattice.halfPitch) * lattice.halfPitch);
+    const halfDy = Math.abs((y - lattice.originY) - Math.round((y - lattice.originY) / lattice.halfPitch) * lattice.halfPitch);
+    const halfErr = Math.hypot(halfDx, halfDy);
+    if (halfErr <= tolMm) return { ok: true, isHalfPitch: true, errorMm: halfErr };
+    return { ok: false, isHalfPitch: false, errorMm: halfErr };
+  }
+  return { ok: false, isHalfPitch: false, errorMm: fullErr };
+}
+
+/**
+ * Audit how cleanly all vertical trunks snap to the global XY lattice.
+ */
+export function auditLatticeRegularity(trunks = [], lattice, tolMm = 0.02) {
+  let fullPitchCount = 0;
+  let halfPitchCount = 0;
+  let offGridCount = 0;
+  let maxDeviationMm = 0;
+
+  for (let i = 0; i < trunks.length; i++) {
+    const tr = trunks[i];
+    const chk = isPointOnLattice(tr.rootX, tr.rootY, lattice, { allowHalf: true, tolMm });
+    if (chk.errorMm > maxDeviationMm) maxDeviationMm = chk.errorMm;
+    if (chk.ok) {
+      if (chk.isHalfPitch) halfPitchCount++;
+      else fullPitchCount++;
+    } else {
+      offGridCount++;
+    }
+  }
+  const total = trunks.length;
+  return {
+    totalTrunks: total,
+    fullPitchCount,
+    halfPitchCount,
+    offGridCount,
+    fullPitchPct: total ? Number(((100 * fullPitchCount) / total).toFixed(1)) : 100,
+    onLatticePct: total ? Number(((100 * (fullPitchCount + halfPitchCount)) / total).toFixed(1)) : 100,
+    maxDeviationMm: Number(maxDeviationMm.toFixed(4)),
+    latticePitchMm: lattice.pitch,
+    halfPitchMm: lattice.halfPitch,
+    bayNodesPerSide: lattice.bayNodes,
+    originX: lattice.originX,
+    originY: lattice.originY,
+  };
+}
 
 /**
  * Assign graded tip classes ("heavy" | "medium" | "light") and row/col coordinates
@@ -116,35 +225,50 @@ export function gradeAndAlignTips(tips, bounds, opts = {}) {
  * Each active bay carries explicit outer bounds and inset innerBounds (break-away gap).
  */
 export function partitionTipsIntoBays(tips, bounds, opts = {}) {
-  const baySize = Math.max(10.0, Number(opts.baySizeMm ?? DEFAULT_BAY_OPTIONS.baySizeMm));
-  const bayGap = Math.max(1.0, Math.min(baySize * 0.35, Number(opts.bayGapMm ?? DEFAULT_BAY_OPTIONS.bayGapMm)));
-  const halfGap = bayGap * 0.5;
-  const originX = Math.floor((bounds.minX ?? 0) / 1.0) * 1.0;
-  const originY = Math.floor((bounds.minY ?? 0) / 1.0) * 1.0;
+  const lattice = opts.lattice || createGlobalLattice(bounds, opts);
+  const { originX, originY, pitch, halfPitch, bayNodes } = lattice;
+  const bayGap = pitch; // Center-to-center break-away gap between outer columns of adjacent bays
+
+  const bayForPoint = (x, y) => {
+    const nx = Math.max(0, Math.round((x - originX) / pitch));
+    const ny = Math.max(0, Math.round((y - originY) / pitch));
+    return { bx: Math.floor(nx / bayNodes), by: Math.floor(ny / bayNodes) };
+  };
 
   const bayMap = new Map();
   for (let i = 0; i < tips.length; i++) {
     const tp = tips[i];
-    const gx = Math.max(0, Math.floor((tp.x - originX) / baySize));
-    const gy = Math.max(0, Math.floor((tp.y - originY) / baySize));
-    const key = gx + ":" + gy;
+    const { bx, by } = bayForPoint(tp.x, tp.y);
+    const key = bx + ":" + by;
     let bay = bayMap.get(key);
     if (!bay) {
-      const minX = originX + gx * baySize;
-      const maxX = minX + baySize;
-      const minY = originY + gy * baySize;
-      const maxY = minY + baySize;
+      const gx0 = bx * bayNodes;
+      const gy0 = by * bayNodes;
+      const innerMinX = originX + gx0 * pitch;
+      const innerMaxX = originX + (gx0 + bayNodes - 1) * pitch;
+      const innerMinY = originY + gy0 * pitch;
+      const innerMaxY = originY + (gy0 + bayNodes - 1) * pitch;
       bay = {
         key,
-        gx,
-        gy,
+        gx: bx,
+        gy: by,
+        nodeOriginGX: gx0,
+        nodeOriginGY: gy0,
+        bayNodes,
+        pitchMm: pitch,
+        lattice,
         id: -1,
-        bounds: { minX, maxX, minY, maxY },
+        bounds: {
+          minX: innerMinX - halfPitch,
+          maxX: innerMaxX + halfPitch,
+          minY: innerMinY - halfPitch,
+          maxY: innerMaxY + halfPitch,
+        },
         innerBounds: {
-          minX: minX + halfGap,
-          maxX: maxX - halfGap,
-          minY: minY + halfGap,
-          maxY: maxY - halfGap,
+          minX: innerMinX,
+          maxX: innerMaxX,
+          minY: innerMinY,
+          maxY: innerMaxY,
         },
         gapMm: bayGap,
         tipIds: [],
@@ -181,9 +305,8 @@ export function partitionTipsIntoBays(tips, bounds, opts = {}) {
 
   for (let i = 0; i < tips.length; i++) {
     const tp = tips[i];
-    const gx = Math.max(0, Math.floor((tp.x - originX) / baySize));
-    const gy = Math.max(0, Math.floor((tp.y - originY) / baySize));
-    tp.bayId = keyToId.get(gx + ":" + gy);
+    const { bx, by } = bayForPoint(tp.x, tp.y);
+    tp.bayId = keyToId.get(bx + ":" + by);
   }
 
   return bays;
@@ -230,6 +353,22 @@ export function clampToBayInner(x, y, bay) {
  * Zero index-based angle jitter or pseudo-random offsets.
  */
 export function buildBayPillarGrid(bay, spacingMm = 6.0) {
+  if (bay && bay.lattice) {
+    const { originX, originY, pitch, bayNodes } = bay.lattice;
+    const gx0 = bay.nodeOriginGX ?? (bay.gx * bayNodes);
+    const gy0 = bay.nodeOriginGY ?? (bay.gy * bayNodes);
+    const coords = [];
+    for (let ry = 0; ry < bayNodes; ry++) {
+      const gy = gy0 + ry;
+      const y = Number((originY + gy * pitch).toFixed(6));
+      for (let cx = 0; cx < bayNodes; cx++) {
+        const gx = gx0 + cx;
+        const x = Number((originX + gx * pitch).toFixed(6));
+        coords.push({ x, y, row: ry, col: cx, gx, gy, isHalfPitch: false });
+      }
+    }
+    return coords;
+  }
   const ib = bay.innerBounds;
   const w = Math.max(0.5, ib.maxX - ib.minX);
   const h = Math.max(0.5, ib.maxY - ib.minY);
@@ -242,7 +381,37 @@ export function buildBayPillarGrid(bay, spacingMm = 6.0) {
     const y = ib.minY + ry * stepY;
     for (let cx = 0; cx < nx; cx++) {
       const x = ib.minX + cx * stepX;
-      coords.push({ x, y, row: ry, col: cx });
+      coords.push({ x, y, row: ry, col: cx, isHalfPitch: false });
+    }
+  }
+  return coords;
+}
+
+/**
+ * Generate exact half-pitch (pitch * 0.5) sub-lattice nodes strictly inside bay.innerBounds,
+ * excluding full-pitch nodes. Preserves the >= pitch center-to-center break-away gap between bays.
+ */
+export function buildBayHalfPitchSubGrid(bay) {
+  if (!bay || !bay.lattice) return [];
+  const { originX, originY, pitch, halfPitch, bayNodes } = bay.lattice;
+  const gx0 = bay.nodeOriginGX ?? (bay.gx * bayNodes);
+  const gy0 = bay.nodeOriginGY ?? (bay.gy * bayNodes);
+  const maxStep = (bayNodes - 1) * 2;
+  const coords = [];
+  for (let hy = 0; hy <= maxStep; hy++) {
+    const y = Number((originY + gy0 * pitch + hy * halfPitch).toFixed(6));
+    for (let hx = 0; hx <= maxStep; hx++) {
+      if (hx % 2 === 0 && hy % 2 === 0) continue;
+      const x = Number((originX + gx0 * pitch + hx * halfPitch).toFixed(6));
+      coords.push({
+        x,
+        y,
+        row: hy * 0.5,
+        col: hx * 0.5,
+        gx: gx0 + hx * 0.5,
+        gy: gy0 + hy * 0.5,
+        isHalfPitch: true,
+      });
     }
   }
   return coords;
