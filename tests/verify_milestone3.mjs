@@ -11,7 +11,10 @@ const webRoot = path.resolve(here, "..");
 const { generateSupports } = await import(path.join(webRoot, "engine/support_generator.js"));
 const { runClearanceGate } = await import(path.join(webRoot, "engine/clearance_gate.js"));
 const { segmentsCross2D, isTrunkVertical } = await import(path.join(webRoot, "engine/pillar_bays.js"));
-const { transformPartPositions } = await import(path.join(webRoot, "engine/autopose.js"));
+const { transformPartPositions, searchAutoPose } = await import(path.join(webRoot, "engine/autopose.js"));
+const { optimizeToTargetConfidence } = await import(path.join(webRoot, "engine/confidence_optimizer.js"));
+const { CALIBRATION_PRESETS } = await import(path.join(webRoot, "engine/calibration_profile.js"));
+const { runMonteCarloSim } = await import(path.join(webRoot, "engine/monte_carlo.js"));
 const { emitNotchedBladeMesh } = await import(path.join(webRoot, "engine/notched_blade.js"));
 
 let pass = 0;
@@ -198,6 +201,124 @@ for (const [label, part, res] of cases) {
       " bladesNonManifold=" + bladeNonManifold
   );
 }
+
+
+// ================================================================= Step 12: Closed-loop confidence optimizer + end-to-end verification
+const nomOptCal = { ...CALIBRATION_PRESETS.nominal, tipTearStrengthMPa: 24, partRimStrengthMPa: 24, adhesionStressMPa: 0.22 };
+const optD45 = optimizeToTargetConfidence({
+  basePositions: d45,
+  calibration: nomOptCal,
+  targetConfidence: 0.90,
+  maxIterations: 4,
+  screenTrials: 36,
+  finalTrials: 120,
+  seed: 20261221,
+});
+
+check(
+  "step12_conf_opt_uses_organized_bays_and_blades",
+  optD45.winningSupports.mode === "organized" &&
+    optD45.winningSupports.printability.printable === true &&
+    (optD45.winningSupports.printability.crossBayBraceCount || 0) === 0 &&
+    optD45.winningSupports.bayAudit &&
+    optD45.winningSupports.bayAudit.crossBayBranchLinks === 0 &&
+    optD45.winningSupports.bladeLinkage &&
+    optD45.winningSupports.bladeLinkage.unlinkedAnchors === 0 &&
+    optD45.winningSupports.bladeLinkage.backboneReusedAnchors > 0,
+  "mode=" + optD45.winningSupports.mode +
+    " printable=" + optD45.winningSupports.printability.printable +
+    " crossBayBraces=" + (optD45.winningSupports.printability.crossBayBraceCount || 0) +
+    " backboneReused=" + (optD45.winningSupports.bladeLinkage?.backboneReusedAnchors || 0) +
+    "/" + (optD45.winningSupports.bladeLinkage?.anchorsTotal || 0)
+);
+check(
+  "step12_d45_nominal_confidence_ge_58_and_positive_margin",
+  optD45.summary.overallPct >= 58 &&
+    optD45.monteCarlo.marginDistribution.p50 > 0.5 &&
+    optD45.targetAchieved === true,
+  "overall=" + optD45.summary.overallPct + "% minZ=" + optD45.summary.minZPct +
+    "% p50=" + optD45.monteCarlo.marginDistribution.p50 + "x pose=" + optD45.winningPose.label
+);
+
+// End-to-end: autopose -> organized bays -> blades -> clearance gate -> MC on D45
+const apD45 = searchAutoPose({ positions: d45 }, { calibration: CALIBRATION_PRESETS.nominal, topK: 1, mcTrials: 0 });
+const d45Best = apD45.recommendations[0];
+const d45AutoPos = transformPartPositions(d45, {
+  rotationDeg: d45Best.rotationDeg,
+  offsetMm: d45Best.offsetMm,
+  absoluteZ: true,
+});
+const d45AutoSup = generateSupports({ positions: d45AutoPos }, { bladeMode: "auto" });
+const d45AutoGate = runClearanceGate({ positions: d45AutoPos, tags: null }, d45AutoSup, {});
+const d45AutoMc = runMonteCarloSim({
+  partPositions: d45AutoPos,
+  supportPositions: d45AutoSup.positions,
+  contacts: d45AutoSup.peelContacts,
+  printability: d45AutoSup.printability,
+  supportGate: d45AutoGate,
+  calibration: CALIBRATION_PRESETS.nominal,
+  trialCount: 60,
+  seed: 20261221,
+});
+check(
+  "step12_e2e_d45_autopose_to_mc",
+  d45AutoSup.printability.printable === true &&
+    d45AutoGate.metrics.watertight === true &&
+    (d45AutoSup.printability.crossBayBraceCount || 0) === 0 &&
+    d45AutoSup.bladeLinkage.unlinkedAnchors === 0 &&
+    d45AutoMc.marginDistribution.p50 > 0,
+  "pose=" + d45Best.label + " printable=" + d45AutoSup.printability.printable +
+    " blades=" + d45AutoSup.bladeLinkage.bladeCount +
+    " unlinked=" + d45AutoSup.bladeLinkage.unlinkedAnchors +
+    " p50=" + d45AutoMc.marginDistribution.p50 + "x mc=" + d45AutoMc.successPct + "%"
+);
+
+// End-to-end: centered upright grooming cat (0/0/90) -> organized bays -> gate -> MC
+const catPath = process.env.CAT_STL || "/workspace/cat_sculpture/grooming_cat_v2_90mm_solid.stl";
+const catRaw = parseSTL(readFileSync(catPath));
+const catRot = transformPartPositions(catRaw, { rotationDeg: { rx: 0, ry: 0, rz: 90 }, offsetMm: { x: 0, y: 0, z: 0 }, absoluteZ: false });
+let cMinX = Infinity, cMaxX = -Infinity, cMinY = Infinity, cMaxY = -Infinity, cMinZ = Infinity;
+for (let i = 0; i < catRot.length; i += 3) {
+  if (catRot[i] < cMinX) cMinX = catRot[i];
+  if (catRot[i] > cMaxX) cMaxX = catRot[i];
+  if (catRot[i + 1] < cMinY) cMinY = catRot[i + 1];
+  if (catRot[i + 1] > cMaxY) cMaxY = catRot[i + 1];
+  if (catRot[i + 2] < cMinZ) cMinZ = catRot[i + 2];
+}
+const cat0090 = catRot.slice();
+for (let i = 0; i < cat0090.length; i += 3) {
+  cat0090[i] += 116.5 - 0.5 * (cMinX + cMaxX);
+  cat0090[i + 1] += 71 - 0.5 * (cMinY + cMaxY);
+  cat0090[i + 2] -= cMinZ;
+}
+const catSup = generateSupports({ positions: cat0090 }, { bladeMode: "auto" });
+const catGate = runClearanceGate({ positions: cat0090, tags: null }, catSup, {});
+const catMc = runMonteCarloSim({
+  partPositions: cat0090,
+  supportPositions: catSup.positions,
+  contacts: catSup.peelContacts,
+  printability: catSup.printability,
+  supportGate: catGate,
+  calibration: CALIBRATION_PRESETS.nominal,
+  trialCount: 60,
+  seed: 20261221,
+});
+check(
+  "step12_e2e_cat_0_0_90_to_mc",
+  catSup.printability.printable === true &&
+    catGate.metrics.watertight === true &&
+    catGate.metrics.openBoundaryEdges === 0 &&
+    (catSup.printability.crossBayBraceCount || 0) === 0 &&
+    catSup.bayAudit.crossBayBranchLinks === 0 &&
+    catSup.bayAudit.redundantTipPct >= 80 &&
+    Number.isFinite(catMc.marginDistribution.p50) &&
+    Array.isArray(catMc.confidenceByZ) &&
+    catMc.confidenceByZ.length >= 4,
+  "tips=" + catSup.tips.length + " redundant=" + catSup.bayAudit.redundantTipPct +
+    "% braces=" + catSup.braces.length + " crossBay=" + (catSup.printability.crossBayBraceCount || 0) +
+    " p50=" + catMc.marginDistribution.p50 + "x mc=" + catMc.successPct +
+    "% zLayers=" + catMc.confidenceByZ.length
+);
 
 console.log("\nSUMMARY: " + pass + " PASS, " + fail + " FAIL");
 process.exit(fail > 0 ? 1 : 0);

@@ -5,6 +5,8 @@
 
 import { searchAutoPose, transformPartPositions } from "./autopose.js";
 import { optimizeSupports, DEFAULT_TOPO_OPTIONS } from "./topo_optimizer.js";
+import { generateSupports, DEFAULT_SUPPORT_OPTIONS } from "./support_generator.js";
+import { runClearanceGate } from "./clearance_gate.js";
 import { sliceMesh } from "../slicer.js";
 import { runMonteCarloSim, failureModeLabel } from "./monte_carlo.js";
 import { mergeCalibration, toPeelSimParams } from "./calibration_profile.js";
@@ -204,6 +206,48 @@ function reinforceTopoOptions(prevOpts, dominantMode, level = 1) {
   return { topoOpts: next, action };
 }
 
+/**
+ * Apply failure-mode-targeted structural reinforcement to organized pillar-bay generator options.
+ */
+function reinforceOrganizedOptions(prevOpts, dominantMode, level = 1) {
+  const next = { ...prevOpts };
+  let action = "Reinforced organized bay supports";
+
+  if (dominantMode === "rim_peel_snap" || dominantMode === "tip_tear" || dominantMode === "unsupported_island") {
+    next.tipDiameterMm = Math.min(0.68, Number(((next.tipDiameterMm ?? 0.45) + 0.08).toFixed(3)));
+    next.mediumTipDiameterMm = Math.min(0.68, Number(((next.mediumTipDiameterMm ?? 0.45) + 0.08).toFixed(3)));
+    next.heavyTipDiameterMm = Math.min(0.75, Number(((next.heavyTipDiameterMm ?? 0.58) + 0.08).toFixed(3)));
+    next.criticalTipDiameterMm = Math.min(0.75, Number(((next.criticalTipDiameterMm ?? 0.48) + 0.08).toFixed(3)));
+    next.tipSpacingMm = Math.max(3.8, Number(((next.tipSpacingMm ?? 5.5) * 0.88).toFixed(2)));
+    next.trunkDiameterMm = Math.min(2.85, Number(((next.trunkDiameterMm ?? 2.10) + 0.20).toFixed(2)));
+    next.neckDiameterMm = Math.min(1.45, Number(((next.neckDiameterMm ?? 0.90) + 0.14).toFixed(2)));
+    action = "Reinforced graded bay tips & pillars for " + failureModeLabel(dominantMode) + " (tip " + next.tipDiameterMm.toFixed(2) + " mm, spacing " + next.tipSpacingMm.toFixed(1) + " mm)";
+  } else if (dominantMode === "neck_bending" || dominantMode === "neck_buckle" || dominantMode === "hinge_rocking" || dominantMode === "hinge_rock" || dominantMode === "tip_deflection") {
+    next.neckDiameterMm = Math.min(1.50, Number(((next.neckDiameterMm ?? 0.90) + 0.16).toFixed(2)));
+    next.trunkDiameterMm = Math.min(2.95, Number(((next.trunkDiameterMm ?? 2.10) + 0.25).toFixed(2)));
+    next.braceDiameterMm = Math.min(1.40, Number(((next.braceDiameterMm ?? 0.95) + 0.15).toFixed(2)));
+    next.tipDiameterMm = Math.min(0.68, Number(((next.tipDiameterMm ?? 0.45) + 0.07).toFixed(3)));
+    next.tipSpacingMm = Math.max(3.8, Number(((next.tipSpacingMm ?? 5.5) * 0.88).toFixed(2)));
+    next.enableDashedBlades = true;
+    next.bladeMaxHeightMm = Math.min(22.0, Number(((next.bladeMaxHeightMm ?? 14.0) + 3.0).toFixed(1)));
+    action = "Stiffened vertical pillars, necks & X-bracing for " + failureModeLabel(dominantMode) + " (neck " + next.neckDiameterMm.toFixed(2) + " mm, trunk " + next.trunkDiameterMm.toFixed(2) + " mm)";
+  } else if (dominantMode === "base_adhesion") {
+    next.enableDashedBlades = true;
+    next.bladeThicknessMm = Math.min(0.95, Number(((next.bladeThicknessMm ?? 0.55) + 0.14).toFixed(2)));
+    next.bladeMaxHeightMm = Math.min(24.0, Number(((next.bladeMaxHeightMm ?? 14.0) + 4.0).toFixed(1)));
+    next.raftThicknessMm = Math.min(2.0, Number(((next.raftThicknessMm ?? 0.8) + 0.30).toFixed(2)));
+    next.raftMarginMm = Math.min(5.5, Number(((next.raftMarginMm ?? 3.0) + 0.8).toFixed(1)));
+    next.tipDiameterMm = Math.min(0.68, Number(((next.tipDiameterMm ?? 0.45) + 0.06).toFixed(3)));
+    action = "Strengthened raft & base blades for Base adhesion (raft " + next.raftThicknessMm.toFixed(1) + " mm, blade " + next.bladeThicknessMm.toFixed(2) + " mm)";
+  } else {
+    next.tipDiameterMm = Math.min(0.68, Number(((next.tipDiameterMm ?? 0.45) + 0.06 * level).toFixed(3)));
+    next.trunkDiameterMm = Math.min(2.85, Number(((next.trunkDiameterMm ?? 2.10) + 0.18).toFixed(2)));
+    action = "Global organized bay reinforcement (trunk " + next.trunkDiameterMm.toFixed(2) + " mm)";
+  }
+
+  return { topoOpts: next, action };
+}
+
 function diagnoseBottleneck(best, targetConfidence, cal) {
   if (!best || best.summary.targetMet) return null;
   const targetPct = Math.round(targetConfidence * 100);
@@ -278,18 +322,36 @@ export function optimizeToTargetConfidence(input = {}) {
   const origBounds = boundsOf(basePositions);
   const report = (pct, detail) => { if (onProgress) onProgress({ pct, detail }); };
 
-  const baseTopoOpts = {
-    ...DEFAULT_TOPO_OPTIONS,
-    plateBounds: { minX: plateBounds.minX, maxX: plateBounds.maxX, minY: plateBounds.minY, maxY: plateBounds.maxY },
-    calibration: cal,
-    overhangAngleDeg: Number(input.overhangAngleDeg ?? 45),
-    cylinderSides: 6,
-    maxIterations: 4,
-    bladeMode: input.bladeMode ?? DEFAULT_TOPO_OPTIONS.bladeMode ?? "auto",
-    partType: input.partType ?? DEFAULT_TOPO_OPTIONS.partType ?? "rigid",
-    enableDashedBlades: input.enableDashedBlades ?? DEFAULT_TOPO_OPTIONS.enableDashedBlades,
-    enableDimples: input.enableDimples ?? DEFAULT_TOPO_OPTIONS.enableDimples,
-  };
+  const supportEngine = input.supportEngine === "topo" ? "topo" : "organized";
+  const pbCopy = { minX: plateBounds.minX, maxX: plateBounds.maxX, minY: plateBounds.minY, maxY: plateBounds.maxY };
+  const baseTopoOpts = supportEngine === "organized"
+    ? {
+        ...DEFAULT_SUPPORT_OPTIONS,
+        plateBounds: pbCopy,
+        calibration: cal,
+        overhangAngleDeg: Number(input.overhangAngleDeg ?? 45),
+        cylinderSides: 8,
+        enableSplitRafts: true,
+        enableCrossBracing: true,
+        enableWindowTies: true,
+        enableOrganizedBays: true,
+        bladeMode: input.bladeMode ?? DEFAULT_SUPPORT_OPTIONS.bladeMode ?? "auto",
+        partType: input.partType ?? DEFAULT_SUPPORT_OPTIONS.partType ?? "rigid",
+        enableDashedBlades: input.enableDashedBlades ?? DEFAULT_SUPPORT_OPTIONS.enableDashedBlades,
+        enableDimples: input.enableDimples ?? DEFAULT_SUPPORT_OPTIONS.enableDimples,
+      }
+    : {
+        ...DEFAULT_TOPO_OPTIONS,
+        plateBounds: pbCopy,
+        calibration: cal,
+        overhangAngleDeg: Number(input.overhangAngleDeg ?? 45),
+        cylinderSides: 6,
+        maxIterations: 4,
+        bladeMode: input.bladeMode ?? DEFAULT_TOPO_OPTIONS.bladeMode ?? "auto",
+        partType: input.partType ?? DEFAULT_TOPO_OPTIONS.partType ?? "rigid",
+        enableDashedBlades: input.enableDashedBlades ?? DEFAULT_TOPO_OPTIONS.enableDashedBlades,
+        enableDimples: input.enableDimples ?? DEFAULT_TOPO_OPTIONS.enableDimples,
+      };
 
   const evaluatePoseWithSupports = (pose, topoOpts, trials, trialSeed, fullQuality = false) => {
     const posedPositions = pose
@@ -300,12 +362,22 @@ export function optimizeToTargetConfidence(input = {}) {
         })
       : currentWorldPositions;
 
-    const runTopo = {
-      ...topoOpts,
-      cylinderSides: fullQuality ? 10 : 6,
-      maxIterations: fullQuality ? 6 : 4,
-    };
-    const sup = optimizeSupports({ positions: posedPositions, faceTags }, runTopo);
+    let sup;
+    if (supportEngine === "organized") {
+      const runOrg = {
+        ...topoOpts,
+        cylinderSides: fullQuality ? 10 : 8,
+      };
+      sup = generateSupports({ positions: posedPositions, tags: faceTags }, runOrg);
+      sup.gate = runClearanceGate({ positions: posedPositions, tags: faceTags }, sup, { plateBounds: pbCopy });
+    } else {
+      const runTopo = {
+        ...topoOpts,
+        cylinderSides: fullQuality ? 10 : 6,
+        maxIterations: fullQuality ? 6 : 4,
+      };
+      sup = optimizeSupports({ positions: posedPositions, faceTags }, runTopo);
+    }
     const mc = runMonteCarloSim({
       partPositions: posedPositions,
       supportPositions: sup.positions,
@@ -346,8 +418,25 @@ export function optimizeToTargetConfidence(input = {}) {
     );
 
     const pool = [];
-    // Include Auto-Pose top candidates first
-    for (const r of ap.recommendations || []) {
+    // Compare Auto-Pose top candidate directly against the unrotated low-peel front-left baseline,
+    // then fill remaining diverse basins from Auto-Pose and canonical orientation families.
+    const apRecs = ap.recommendations || [];
+    if (apRecs.length > 0) {
+      const r0 = apRecs[0];
+      pool.push({
+        label: r0.label,
+        posLabel: r0.posLabel || "off-center",
+        rotationDeg: { rx: r0.rotationDeg.rx, ry: r0.rotationDeg.ry, rz: r0.rotationDeg.rz },
+        offsetMm: { x: r0.offsetMm.x, y: r0.offsetMm.y, z: r0.offsetMm.z },
+      });
+    }
+    const baselineCorner = cornerPlacementForOrientation(basePositions, origBounds, { rx: 0, ry: 0, rz: 0 }, plateBounds, "front-left", 4.0);
+    if (baselineCorner) {
+      baselineCorner.label = "Baseline (front-left)";
+      pool.push(baselineCorner);
+    }
+    for (let ri = 1; ri < apRecs.length; ri++) {
+      const r = apRecs[ri];
       pool.push({
         label: r.label,
         posLabel: r.posLabel || "off-center",
@@ -517,7 +606,9 @@ export function optimizeToTargetConfidence(input = {}) {
     // Apply failure-mode-targeted structural reinforcement to active basin
     const prevMinZ = active.summary.minZProb;
     const prevOverall = active.summary.overallProb;
-    const { topoOpts: nextTopo, action } = reinforceTopoOptions(active.topoOpts, active.summary.worstMode, active.reinforceSteps + 1);
+    const { topoOpts: nextTopo, action } = supportEngine === "organized"
+      ? reinforceOrganizedOptions(active.topoOpts, active.summary.worstMode, active.reinforceSteps + 1)
+      : reinforceTopoOptions(active.topoOpts, active.summary.worstMode, active.reinforceSteps + 1);
     const nextEv = evaluatePoseWithSupports(
       active.pose,
       nextTopo,
@@ -652,10 +743,13 @@ export function optimizeToTargetConfidence(input = {}) {
       peelContacts: verified.sup.peelContacts,
       dimples: verified.sup.dimples,
       skippedDimples: verified.sup.skippedDimples || [],
+      bays: verified.sup.bays || [],
+      bayAudit: verified.sup.bayAudit || null,
+      bladeLinkage: verified.sup.bladeLinkage || null,
       blades: verified.sup.blades || [],
       bladeAudit: verified.sup.bladeAudit || null,
       dimpleAudit: verified.sup.dimpleAudit || null,
-      mode: "topo",
+      mode: supportEngine,
     },
     monteCarlo: {
       ...verified.mc,
