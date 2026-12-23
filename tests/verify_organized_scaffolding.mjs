@@ -10,6 +10,7 @@ const webRoot = path.resolve(here, "..");
 
 const { generateSupports } = await import(path.join(webRoot, "engine/support_generator.js"));
 const { runClearanceGate } = await import(path.join(webRoot, "engine/clearance_gate.js"));
+const { baysAreNonOverlapping, pointInBay } = await import(path.join(webRoot, "engine/pillar_bays.js"));
 
 let pass = 0;
 let fail = 0;
@@ -124,6 +125,53 @@ check(
   d45Res.printability.printable === true &&
     runClearanceGate({ positions: d45, tags: null }, d45Res, {}).checks.find((c) => c.id === "printability")?.status === "PASS",
   "printable=" + d45Res.printability.printable
+);
+
+// ================================================================= Step 7: Graded tips in even rows & local pillar bays
+check(
+  "step7_all_tips_assigned_valid_bay",
+  [fbRes, ovRes, d45Res, catRes].every((r) =>
+    Array.isArray(r.bays) &&
+    r.bays.length > 0 &&
+    r.tips.every((t) =>
+      Number.isInteger(t.bayId) &&
+      t.bayId >= 0 &&
+      t.bayId < r.bays.length &&
+      pointInBay(t.x, t.y, r.bays[t.bayId], 1e-3)
+    )
+  ),
+  "bays(fb/ov/d45/cat)=" + [fbRes, ovRes, d45Res, catRes].map((r) => r.bays.length).join("/")
+);
+check(
+  "step7_bays_non_overlapping",
+  [fbRes, ovRes, d45Res, catRes].every((r) => baysAreNonOverlapping(r.bays)),
+  "all non-overlapping"
+);
+check(
+  "step7_graded_tip_classes_present",
+  d45Res.tips.every((t) => t.tipGrade === "heavy" || t.tipGrade === "medium" || t.tipGrade === "light") &&
+    d45Res.stats.tipGrades.heavy > 0 &&
+    d45Res.stats.tipGrades.medium + d45Res.stats.tipGrades.light > 0 &&
+    fbRes.tips.every((t) => t.tipGrade === "heavy" && t.tipDiameterMm >= 0.55) &&
+    ovRes.tips.some((t) => t.tipGrade === "heavy") &&
+    ovRes.tips.some((t) => t.tipGrade === "medium" || t.tipGrade === "light"),
+  "d45Grades=" + JSON.stringify(d45Res.stats.tipGrades) + " ovGrades=" + JSON.stringify(ovRes.stats.tipGrades)
+);
+check(
+  "step7_even_row_indices_on_flat_box",
+  (() => {
+    const rows = new Set(fbRes.tips.map((t) => t.rowIndex));
+    const cols = new Set(fbRes.tips.map((t) => t.colIndex));
+    return rows.size >= 3 && cols.size >= 4;
+  })(),
+  "fbRows=" + new Set(fbRes.tips.map((t) => t.rowIndex)).size +
+    " fbCols=" + new Set(fbRes.tips.map((t) => t.colIndex)).size
+);
+check(
+  "step7_bay_ids_deterministic",
+  d45Res.bays.length === d45Res2.bays.length &&
+    d45Res.tips.every((t, i) => t.bayId === d45Res2.tips[i].bayId && t.tipGrade === d45Res2.tips[i].tipGrade),
+  "bays=" + d45Res.bays.length
 );
 
 console.log("\nSUMMARY: " + pass + " PASS, " + fail + " FAIL");

@@ -22,6 +22,11 @@ import {
   detectSliceTips,
 } from "./slice_tips.js";
 import {
+  DEFAULT_BAY_OPTIONS,
+  gradeAndAlignTips,
+  partitionTipsIntoBays,
+} from "./pillar_bays.js";
+import {
   DEFAULT_DIMPLE_OPTIONS,
   planSubflushDimples,
   reconcileDimpleCarving,
@@ -43,6 +48,7 @@ export const DEFAULT_SUPPORT_OPTIONS = Object.freeze({
   plateBounds: Object.freeze({ minX: 0, maxX: 233, minY: 0, maxY: 142 }),
   overhangAngleDeg: 45,
   enableSliceTips: true,
+  ...DEFAULT_BAY_OPTIONS,
   // Tip and strut diameters (mm)
   tipDiameterMm: 0.45,
   aestheticTipDiameterMm: 0.30,
@@ -717,7 +723,20 @@ function detectContactsAndLowestEdges(grid, opts) {
     }
   }
 
-  rawCands.sort((a, b) => b.score - a.score);
+  const rowPitch = Math.max(2.0, Number(opts.tipSpacingMm || 5.5));
+  rawCands.sort((a, b) => {
+    const pA = (a.isIsland ? 2 : 0) + (a.tag === CLASS_CRITICAL_EDGE ? 4 : 0) + (a.tag === CLASS_DIMPLE_ALLOWED ? 1 : 0);
+    const pB = (b.isIsland ? 2 : 0) + (b.tag === CLASS_CRITICAL_EDGE ? 4 : 0) + (b.tag === CLASS_DIMPLE_ALLOWED ? 1 : 0);
+    if (pA !== pB) return pB - pA;
+    // Favor row/column aligned candidates when scores are close
+    const dRowA = Math.abs(((a.my - minY) / rowPitch) - Math.round((a.my - minY) / rowPitch));
+    const dColA = Math.abs(((a.mx - minX) / rowPitch) - Math.round((a.mx - minX) / rowPitch));
+    const dRowB = Math.abs(((b.my - minY) / rowPitch) - Math.round((b.my - minY) / rowPitch));
+    const dColB = Math.abs(((b.mx - minX) / rowPitch) - Math.round((b.mx - minX) / rowPitch));
+    const alignBonusA = (1.0 - (dRowA + dColA)) * 1.6;
+    const alignBonusB = (1.0 - (dRowB + dColB)) * 1.6;
+    return (b.score + alignBonusB) - (a.score + alignBonusA);
+  });
 
   const tips = [];
   for (let i = 0; i < rawCands.length && tips.length < opts.maxTips; i++) {
@@ -872,6 +891,12 @@ export function generateSupports(partMesh, userOptions = {}) {
 
   // 1. Detect candidate contacts and lowest-edge dashed blades
   const { tips, bladeEdges, sliceMeta } = detectContactsAndLowestEdges(grid, opts);
+
+  // 1b. Grade tips (heavy/medium/light), align row/column order, and assign non-overlapping local bays
+  const tipGradeCounts = gradeAndAlignTips(tips, grid.bounds, opts);
+  tips.sort((a, b) => (a.rowIndex - b.rowIndex) || (a.colIndex - b.colIndex) || (a.z - b.z) || (a.x - b.x) || (a.y - b.y));
+  for (let i = 0; i < tips.length; i++) tips[i].id = i;
+  const bays = partitionTipsIntoBays(tips, grid.bounds, opts);
 
   // 2. Plan subflush recessed dimples STRICTLY on Mating / Dimple faces
   const dimplePlan = planSubflushDimples(grid, tips, opts);
@@ -1470,6 +1495,7 @@ export function generateSupports(partMesh, userOptions = {}) {
     bladeAudit,
     dimpleAudit,
     sliceTips: sliceMeta,
+    bays,
     triCount: mb.triCount,
     roots,
     trunks,
@@ -1490,6 +1516,13 @@ export function generateSupports(partMesh, userOptions = {}) {
       trunkCount: trunks.length,
       branchCount: branches.length,
       tipCount: connectedTips.length,
+      bayCount: bays.length,
+      tipGrades: {
+        heavy: connectedTips.filter((t) => t.tipGrade === "heavy").length,
+        medium: connectedTips.filter((t) => t.tipGrade === "medium").length,
+        light: connectedTips.filter((t) => t.tipGrade === "light").length,
+      },
+      candidateTipGrades: tipGradeCounts,
       sliceCount: sliceMeta ? sliceMeta.sliceCount : 0,
       sliceIslandCount: sliceMeta ? sliceMeta.islandComponentCount : 0,
       sliceOverhangTipCount: connectedTips.filter((t) => t.source === "slice_overhang").length,
