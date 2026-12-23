@@ -10,7 +10,7 @@ const webRoot = path.resolve(here, "..");
 
 const { generateSupports } = await import(path.join(webRoot, "engine/support_generator.js"));
 const { runClearanceGate } = await import(path.join(webRoot, "engine/clearance_gate.js"));
-const { baysAreNonOverlapping, pointInBay } = await import(path.join(webRoot, "engine/pillar_bays.js"));
+const { baysAreNonOverlapping, pointInBay, isTrunkVertical } = await import(path.join(webRoot, "engine/pillar_bays.js"));
 
 let pass = 0;
 let fail = 0;
@@ -68,7 +68,23 @@ const overhangMesh = concatMesh(
 );
 const d45 = parseSTL(readFileSync(path.join(webRoot, "samples/ripple_case_right_D45_part.stl")));
 const catPath = process.env.CAT_STL || "/workspace/cat_sculpture/grooming_cat_v2_90mm_solid.stl";
-const cat = parseSTL(readFileSync(catPath));
+function centerOnPlate(pos, px = 116.5, py = 71, liftZ = 0) {
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity;
+  for (let i = 0; i < pos.length; i += 3) {
+    if (pos[i] < minX) minX = pos[i];
+    if (pos[i] > maxX) maxX = pos[i];
+    if (pos[i + 1] < minY) minY = pos[i + 1];
+    if (pos[i + 1] > maxY) maxY = pos[i + 1];
+    if (pos[i + 2] < minZ) minZ = pos[i + 2];
+  }
+  const dx = px - 0.5 * (minX + maxX);
+  const dy = py - 0.5 * (minY + maxY);
+  const dz = liftZ - minZ;
+  const out = pos.slice();
+  for (let i = 0; i < out.length; i += 3) { out[i] += dx; out[i + 1] += dy; out[i + 2] += dz; }
+  return out;
+}
+const cat = centerOnPlate(parseSTL(readFileSync(catPath)), 116.5, 71, 0);
 
 // Run generation
 const fbRes = generateSupports({ positions: flatBox }, { bladeMode: "off" });
@@ -172,6 +188,44 @@ check(
   d45Res.bays.length === d45Res2.bays.length &&
     d45Res.tips.every((t, i) => t.bayId === d45Res2.tips[i].bayId && t.tipGrade === d45Res2.tips[i].tipGrade),
   "bays=" + d45Res.bays.length
+);
+
+// ================================================================= Step 8: Straight vertical backbone pillars in organized rows/bays
+check(
+  "step8_all_trunks_strictly_vertical",
+  [fbRes, ovRes, d45Res, catRes].every((r) => r.trunks.every((tr) => isTrunkVertical(tr, 1.0))),
+  "trunks(fb/ov/d45/cat)=" + [fbRes, ovRes, d45Res, catRes].map((r) => r.trunks.length).join("/")
+);
+check(
+  "step8_no_index_angle_jitter_in_generator",
+  !readFileSync(path.join(webRoot, "engine/support_generator.js"), "utf8").includes("c * 0.41") &&
+    !readFileSync(path.join(webRoot, "engine/support_generator.js"), "utf8").includes("tp.id * 0.53"),
+  "removed c*0.41 and tp.id*0.53"
+);
+check(
+  "step8_pillar_coordinates_deterministic",
+  d45Res.trunks.length === d45Res2.trunks.length &&
+    d45Res.trunks.every((tr, i) =>
+      Math.abs(tr.rootX - d45Res2.trunks[i].rootX) < 1e-4 &&
+      Math.abs(tr.rootY - d45Res2.trunks[i].rootY) < 1e-4 &&
+      tr.bayId === d45Res2.trunks[i].bayId
+    ),
+  "trunks=" + d45Res.trunks.length
+);
+check(
+  "step8_active_bays_have_ge_2_pillars",
+  (() => {
+    const active = fbRes.bays.filter((b) => b.trunkIds.length > 0);
+    const d45Active = d45Res.bays.filter((b) => b.trunkIds.length > 0);
+    const d45Multi = d45Active.filter((b) => b.trunkIds.length >= 2).length;
+    return active.length > 0 && active.every((b) => b.trunkIds.length >= 2) &&
+      d45Active.length > 0 && d45Multi === d45Active.length;
+  })(),
+  "fbActive=" + fbRes.bays.filter((b) => b.trunkIds.length > 0).length +
+    " d45Active=" + d45Res.bays.filter((b) => b.trunkIds.length > 0).length +
+    " d45WithGe2=" + d45Res.bays.filter((b) => b.trunkIds.length >= 2).length +
+    " catActive=" + catRes.bays.filter((b) => b.trunkIds.length > 0).length +
+    " catWithGe2=" + catRes.bays.filter((b) => b.trunkIds.length >= 2).length
 );
 
 console.log("\nSUMMARY: " + pass + " PASS, " + fail + " FAIL");

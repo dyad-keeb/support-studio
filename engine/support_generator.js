@@ -25,6 +25,8 @@ import {
   DEFAULT_BAY_OPTIONS,
   gradeAndAlignTips,
   partitionTipsIntoBays,
+  buildBayPillarGrid,
+  clampToBayInner,
 } from "./pillar_bays.js";
 import {
   DEFAULT_DIMPLE_OPTIONS,
@@ -956,63 +958,59 @@ export function generateSupports(partMesh, userOptions = {}) {
   const rootZ0 = opts.enableSplitRafts ? Math.max(0.55, opts.raftThicknessMm * 0.65) : 0.0;
   const minAttachZ = raftZTop + 1.0;
 
-  function tryCandidateTrunk(hubX, hubY, hubZ, rx, ry) {
-    const [cx, cy] = clampToPlate(rx, ry, pb, opts.raftMarginMm + 1.0);
-    const [hx, hy] = clampToPlate(hubX, hubY, pb, opts.raftMarginMm + 1.0);
+  function tryCandidateTrunk(hubX, hubY, hubZ, rx, ry, bay = null, row = -1, col = -1) {
+    let px = rx, py = ry;
+    if (bay) {
+      [px, py] = clampToBayInner(px, py, bay);
+    }
+    const [cx, cy] = clampToPlate(px, py, pb, opts.raftMarginMm + 1.0);
+    // Keep trunk strictly vertical: hub XY matches root XY exactly (90 deg elevation)
     const zTop = Math.max(minAttachZ + 0.5, hubZ);
-    // Direct trunk must be strictly >= 46.5 deg
-    if (segmentElevationDeg(cx, cy, rootZ0, hx, hy, zTop, true) >= 46.5) {
-      const chk = segmentClearanceCheck(
-        grid, cx, cy, rootZ0, hx, hy, zTop,
-        opts.minClearanceMm, opts.noTouchClearanceMm, trunkR, 0, 0
-      );
-      if (chk.ok) {
-        return { rx: cx, ry: cy, elbow: null, hubX: hx, hubY: hy, hubZ: zTop, minClear: chk.minDist };
-      }
-    }
-    // Steep two-segment elbow fallback (both segments strictly >= 46.5 deg)
-    const outX = cx - partCenterX, outY = cy - partCenterY;
-    const outL = Math.hypot(outX, outY) || 1;
-    const ez = rootZ0 + (zTop - rootZ0) * 0.52;
-    const maxLat1 = Math.max(0.5, (ez - rootZ0) / TARGET_GEN_TAN - 0.3);
-    const maxLat2 = Math.max(0.5, (zTop - ez) / TARGET_GEN_TAN - 0.3);
-    const stepLat = Math.min(5.5, maxLat1, maxLat2);
-    if (stepLat >= 1.5) {
-      const ex = cx + (outX / outL) * stepLat;
-      const ey = cy + (outY / outL) * stepLat;
-      const [ecx, ecy] = clampToPlate(ex, ey, pb, opts.raftMarginMm + 1.0);
-      if (
-        segmentElevationDeg(cx, cy, rootZ0, ecx, ecy, ez, true) >= 46.5 &&
-        segmentElevationDeg(ecx, ecy, ez, hx, hy, zTop, true) >= 46.5
-      ) {
-        const chk1 = segmentClearanceCheck(grid, cx, cy, rootZ0, ecx, ecy, ez, opts.minClearanceMm, opts.noTouchClearanceMm, trunkR, 0, 0);
-        if (chk1.ok) {
-          const chk2 = segmentClearanceCheck(grid, ecx, ecy, ez, hx, hy, zTop, opts.minClearanceMm, opts.noTouchClearanceMm, trunkR, 0, 0);
-          if (chk2.ok) {
-            return { rx: cx, ry: cy, elbow: [ecx, ecy, ez], hubX: hx, hubY: hy, hubZ: zTop, minClear: Math.min(chk1.minDist, chk2.minDist) };
-          }
-        }
-      }
-    }
-    return null;
+    const chk = segmentClearanceCheck(
+      grid, cx, cy, rootZ0, cx, cy, zTop,
+      opts.minClearanceMm, opts.noTouchClearanceMm, trunkR, 0, 0
+    );
+    if (!chk.ok) return null;
+    return {
+      rx: cx,
+      ry: cy,
+      elbow: null,
+      hubX: cx,
+      hubY: cy,
+      hubZ: zTop,
+      minClear: chk.minDist,
+      bayId: bay ? bay.id : -1,
+      pillarRow: row,
+      pillarCol: col,
+      isVertical: true,
+    };
   }
 
-  function addTrunkFromCandidate(ch, clusterId) {
+    function addTrunkFromCandidate(ch, clusterId) {
     const rootId = roots.length;
-    roots.push({ id: rootId, x: ch.rx, y: ch.ry, z: 0, clusterId });
+    const bayId = ch.bayId !== undefined ? ch.bayId : -1;
+    roots.push({
+      id: rootId,
+      x: ch.rx,
+      y: ch.ry,
+      z: 0,
+      clusterId,
+      bayId,
+      pillarRow: ch.pillarRow !== undefined ? ch.pillarRow : -1,
+      pillarCol: ch.pillarCol !== undefined ? ch.pillarCol : -1,
+    });
     const trunkId = trunks.length;
-    const segments = ch.elbow
-      ? [
-          { x0: ch.rx, y0: ch.ry, z0: rootZ0, x1: ch.elbow[0], y1: ch.elbow[1], z1: ch.elbow[2] },
-          { x0: ch.elbow[0], y0: ch.elbow[1], z0: ch.elbow[2], x1: ch.hubX, y1: ch.hubY, z1: ch.hubZ },
-        ]
-      : [
-          { x0: ch.rx, y0: ch.ry, z0: rootZ0, x1: ch.hubX, y1: ch.hubY, z1: ch.hubZ },
-        ];
+    const segments = [
+      { x0: ch.rx, y0: ch.ry, z0: rootZ0, x1: ch.hubX, y1: ch.hubY, z1: ch.hubZ },
+    ];
     const tr = {
       id: trunkId,
       rootId,
       clusterId,
+      bayId,
+      pillarRow: ch.pillarRow !== undefined ? ch.pillarRow : -1,
+      pillarCol: ch.pillarCol !== undefined ? ch.pillarCol : -1,
+      isVertical: true,
       rootX: ch.rx, rootY: ch.ry,
       hubX: ch.hubX, hubY: ch.hubY, hubZ: ch.hubZ,
       diameterMm: opts.trunkDiameterMm,
@@ -1097,114 +1095,140 @@ export function generateSupports(partMesh, userOptions = {}) {
     return false;
   }
 
-  for (let c = 0; c < clusters.length; c++) {
-    const cl = clusters[c];
-    const baseHubZ = Math.max(minAttachZ + 1.2, cl.maxNeckZ - 1.5);
-    const maxReachXY = Math.max(4.0, (cl.maxNeckZ - minAttachZ) / TARGET_GEN_TAN);
+  // Organize vertical backbone pillars in deterministic orthogonal rows strictly inside each bay.
+  // Zero index-based angle offsets or jitter; every active bay gets >= 2 separated vertical pillars.
+  const minBayPillars = Math.max(2, Number(opts.minPillarsPerBay || 2), wantTrunks);
+  const baySpacing = Math.max(4.5, Number(opts.pillarSpacingMm || 7.0));
+  const baySepMin = Math.max(3.5, Math.min(opts.rootSeparationMm * 0.5, 5.5));
 
-    const candidates = [];
-    const rings = [
-      { r: 0, n: 1 },
-      { r: Math.min(5.0, maxReachXY * 0.55), n: 8 },
-      { r: Math.min(9.5, maxReachXY * 0.85), n: 10 },
-      { r: Math.min(14.5, maxReachXY), n: 12 },
-    ];
-    for (let ri = 0; ri < rings.length; ri++) {
-      const { r, n } = rings[ri];
-      if (ri > 0 && r < 2.0) continue;
-      for (let ai = 0; ai < n; ai++) {
-        const ang = (ai * 2 * Math.PI) / n + (c * 0.41);
-        const rx = cl.cx + r * Math.cos(ang);
-        const ry = cl.cy + r * Math.sin(ang);
-        // Keep trunk vertical so trunk elevation is 90 deg and branches stay short & steep
-        const res = tryCandidateTrunk(rx, ry, baseHubZ, rx, ry);
-        if (res) candidates.push(res);
+  for (let bi = 0; bi < bays.length; bi++) {
+    const bay = bays[bi];
+    const bayTips = bay.tipIds.map((id) => tips[id]).filter(Boolean);
+    if (!bayTips.length) continue;
+
+    // Sort bay tips cleanly in row/column order (deterministic)
+    bayTips.sort((a, b) => (a.rowIndex - b.rowIndex) || (a.colIndex - b.colIndex) || (a.z - b.z) || (a.x - b.x) || (a.y - b.y));
+    const maxHubZ = Math.max(minAttachZ + 1.2, ...bayTips.map((t) => t.neckZ - 1.2));
+
+    // Step A: Build orthogonal lattice of vertical pillar candidates inside bay.innerBounds
+    const lattice = buildBayPillarGrid(bay, baySpacing);
+    const validGrid = [];
+    for (let li = 0; li < lattice.length; li++) {
+      const pt = lattice[li];
+      // Verify pillar position can reach at least one tip steeply (or stands as bay backbone)
+      let reachCount = 0;
+      let distSum = 0;
+      for (let ti = 0; ti < bayTips.length; ti++) {
+        const tp = bayTips[ti];
+        const d = Math.hypot(pt.x - tp.neckX, pt.y - tp.neckY);
+        distSum += d;
+        const maxR = Math.max(0.5, (tp.neckZ - minAttachZ) / TARGET_GEN_TAN);
+        if (d <= maxR) reachCount++;
       }
-      if (candidates.length >= 8 && r >= 9.0) break;
+      const cand = tryCandidateTrunk(pt.x, pt.y, maxHubZ, pt.x, pt.y, bay, pt.row, pt.col);
+      if (cand) validGrid.push({ cand, reachCount, distAvg: distSum / bayTips.length });
     }
 
-    const chosen = [];
-    for (let i = 0; i < candidates.length && chosen.length < wantTrunks; i++) {
-      const cand = candidates[i];
+    // Prioritize lattice spots covering the most tips, then closest average distance, then row/col order
+    validGrid.sort((a, b) =>
+      (b.reachCount - a.reachCount) ||
+      (a.distAvg - b.distAvg) ||
+      (a.cand.pillarRow - b.cand.pillarRow) ||
+      (a.cand.pillarCol - b.cand.pillarCol)
+    );
+
+    // Choose initial separated vertical pillars on the bay lattice (need enough for <=4 fan-out per pillar)
+    const needPillars = Math.max(minBayPillars, Math.ceil((bayTips.length * wantTrunks) / MAX_BRANCH_FANOUT));
+    const bayTrunks = [];
+    for (let i = 0; i < validGrid.length && bayTrunks.length < needPillars; i++) {
+      const c = validGrid[i].cand;
       let farEnough = true;
-      for (let j = 0; j < chosen.length; j++) {
-        if (Math.hypot(cand.rx - chosen[j].rx, cand.ry - chosen[j].ry) < Math.min(opts.rootSeparationMm, maxReachXY * 0.9)) {
+      for (let j = 0; j < bayTrunks.length; j++) {
+        if (Math.hypot(c.rx - bayTrunks[j].rootX, c.ry - bayTrunks[j].rootY) < baySepMin) {
           farEnough = false; break;
         }
       }
-      if (farEnough) chosen.push(cand);
-    }
-    if (chosen.length < wantTrunks) {
-      for (let i = 0; i < candidates.length && chosen.length < wantTrunks; i++) {
-        const cand = candidates[i];
-        let farEnough = true;
-        for (let j = 0; j < chosen.length; j++) {
-          if (Math.hypot(cand.rx - chosen[j].rx, cand.ry - chosen[j].ry) < 4.5) {
-            farEnough = false; break;
-          }
-        }
-        if (farEnough) chosen.push(cand);
+      if (farEnough) {
+        const tr = addTrunkFromCandidate(c, bay.id);
+        bayTrunks.push(tr);
       }
     }
 
-    for (let i = 0; i < chosen.length; i++) {
-      const tr = addTrunkFromCandidate(chosen[i], cl.id);
-      cl.trunkIds.push(tr.id);
-    }
-
-    // Connect every tip in this cluster to up to wantTrunks distinct trunks (all >= 45 deg, fan-out <= 4)
-    for (let ti = 0; ti < cl.tips.length; ti++) {
-      const tp = cl.tips[ti];
-      const pool = cl.trunkIds.slice();
-      // Also consider nearby existing trunks with available fan-out capacity
-      const ext = trunks
-        .filter(tr => !pool.includes(tr.id) && getFanout(tr.id) < MAX_BRANCH_FANOUT)
-        .map(tr => ({ id: tr.id, d: Math.hypot(tr.rootX - tp.neckX, tr.rootY - tp.neckY) }))
-        .sort((a, b) => a.d - b.d);
-      for (let e = 0; e < ext.length && pool.length < wantTrunks + 4; e++) {
-        if (ext[e].d <= Math.max(12.0, (tp.neckZ - minAttachZ) / TARGET_GEN_TAN)) pool.push(ext[e].id);
+    // Step B: Connect every tip strictly to vertical pillars inside its OWN bay (zero cross-bay links)
+    for (let ti = 0; ti < bayTips.length; ti++) {
+      const tp = bayTips[ti];
+      // Nearest bay pillars first (keeps Y-branches short and avoids crossings)
+      const ordered = bayTrunks
+        .slice()
+        .sort((a, b) =>
+          Math.hypot(a.rootX - tp.neckX, a.rootY - tp.neckY) -
+          Math.hypot(b.rootX - tp.neckX, b.rootY - tp.neckY)
+        );
+      for (let pi = 0; pi < ordered.length && tp.trunkIds.length < wantTrunks; pi++) {
+        tryConnectTipToTrunk(tp, ordered[pi]);
       }
 
-      for (let pi = 0; pi < pool.length && tp.trunkIds.length < wantTrunks; pi++) {
-        tryConnectTipToTrunk(tp, trunks[pool[pi]]);
-      }
-
-      // If tip still needs steep trunk(s), spawn local vertical trunk(s) within legal >= 47 deg cone
+      // If tip still needs vertical pillar(s) inside this bay, place on deterministic axis-aligned
+      // orthogonal grid offsets (cardinal +X/-X/+Y/-Y then diagonals, snapped to 1 mm grid inside innerBounds)
       if (tp.trunkIds.length < wantTrunks) {
         const coneR = Math.max(0.5, (tp.neckZ - minAttachZ - 0.5) / TARGET_GEN_TAN);
-        const localRings = [0, Math.min(4.0, coneR * 0.45), Math.min(8.0, coneR * 0.8), Math.min(12.0, coneR * 0.95)];
-        for (let ri = 0; ri < localRings.length && tp.trunkIds.length < wantTrunks; ri++) {
-          const r = localRings[ri];
-          const nAng = r < 0.5 ? 1 : 8;
-          for (let ai = 0; ai < nAng && tp.trunkIds.length < wantTrunks; ai++) {
-            const ang = (ai * 2 * Math.PI) / nAng + (tp.id * 0.53);
-            const rx = tp.neckX + r * Math.cos(ang);
-            const ry = tp.neckY + r * Math.sin(ang);
-            // Keep separated from trunks already serving this tip
-            let sepOk = true;
-            for (let k = 0; k < tp.trunkIds.length; k++) {
-              const ex = trunks[tp.trunkIds[k]];
-              if (Math.hypot(rx - ex.rootX, ry - ex.rootY) < Math.min(opts.rootSeparationMm * 0.55, Math.max(3.5, coneR * 0.7))) {
-                sepOk = false; break;
-              }
+        const stepOffsets = [
+          [0, 0],
+          [3, 0], [-3, 0], [0, 3], [0, -3],
+          [5, 0], [-5, 0], [0, 5], [0, -5],
+          [3, 3], [-3, 3], [3, -3], [-3, -3],
+          [7, 0], [-7, 0], [0, 7], [0, -7],
+          [5, 5], [-5, 5], [5, -5], [-5, -5],
+        ];
+        // Snap anchor to 1 mm grid inside the bay for clean aligned rows
+        const baseX = Math.round(tp.neckX);
+        const baseY = Math.round(tp.neckY);
+
+        for (let oi = 0; oi < stepOffsets.length && tp.trunkIds.length < wantTrunks; oi++) {
+          const [ox, oy] = stepOffsets[oi];
+          if (Math.hypot(ox, oy) > coneR + 1.0 && oi > 0) continue;
+          const [rx, ry] = clampToBayInner(baseX + ox, baseY + oy, bay);
+
+          // Try reusing an already-placed pillar in this bay within capacity
+          let reused = false;
+          for (let j = 0; j < bayTrunks.length; j++) {
+            const ex = bayTrunks[j];
+            if (Math.hypot(rx - ex.rootX, ry - ex.rootY) < 2.2) {
+              if (tryConnectTipToTrunk(tp, ex)) reused = true;
+              else reused = true; // spot occupied
+              break;
             }
-            if (!sepOk) continue;
-            const localHubZ = Math.max(minAttachZ + 0.5, tp.neckZ - Math.max(1.2, r * TARGET_GEN_TAN));
-            const cand = tryCandidateTrunk(rx, ry, localHubZ, rx, ry);
-            if (!cand) continue;
-            const tr = addTrunkFromCandidate(cand, cl.id);
-            if (!tryConnectTipToTrunk(tp, tr)) {
-              // Rollback immediately if branch clearance failed
-              trunks.pop();
-              roots.pop();
+          }
+          if (reused) continue;
+
+          // Keep separation from trunks already feeding this same tip
+          let sepOk = true;
+          for (let k = 0; k < tp.trunkIds.length; k++) {
+            const ex = trunks[tp.trunkIds[k]];
+            if (Math.hypot(rx - ex.rootX, ry - ex.rootY) < Math.min(3.5, Math.max(2.2, coneR * 0.6))) {
+              sepOk = false; break;
             }
+          }
+          if (!sepOk) continue;
+
+          const localHubZ = Math.max(minAttachZ + 0.5, tp.neckZ - Math.max(1.0, Math.hypot(rx - tp.neckX, ry - tp.neckY) * TARGET_GEN_TAN));
+          const colIdx = Math.max(0, Math.round((rx - bay.innerBounds.minX) / 2.0));
+          const rowIdx = Math.max(0, Math.round((ry - bay.innerBounds.minY) / 2.0));
+          const cand = tryCandidateTrunk(rx, ry, localHubZ, rx, ry, bay, rowIdx, colIdx);
+          if (!cand) continue;
+          const tr = addTrunkFromCandidate(cand, bay.id);
+          if (!tryConnectTipToTrunk(tp, tr)) {
+            trunks.pop();
+            roots.pop();
+          } else {
+            bayTrunks.push(tr);
           }
         }
       }
     }
   }
 
-  // 4b. Mandatory Graph Reachability, Trunk-Top Trimming & Dead-End Pruning Pass
+    // 4b. Mandatory Graph Reachability, Trunk-Top Trimming & Dead-End Pruning Pass
   const activeTipIdSet = new Set();
   for (let i = 0; i < tips.length; i++) {
     if (tips[i].trunkIds.length > 0) activeTipIdSet.add(tips[i].id);
@@ -1248,7 +1272,7 @@ export function generateSupports(partMesh, userOptions = {}) {
     }
     const newId = prunedTrunks.length;
     oldToNewTrunk.set(tr.id, newId);
-    const newRoot = { id: newId, x: tr.rootX, y: tr.rootY, z: 0, clusterId: tr.clusterId };
+    const newRoot = { id: newId, x: tr.rootX, y: tr.rootY, z: 0, clusterId: tr.clusterId, bayId: tr.bayId, pillarRow: tr.pillarRow, pillarCol: tr.pillarCol };
     prunedRoots.push(newRoot);
     prunedTrunks.push({ ...tr, id: newId, rootId: newId });
   }
@@ -1273,6 +1297,19 @@ export function generateSupports(partMesh, userOptions = {}) {
     tips[i].trunkIds = s ? Array.from(s) : [];
   }
 
+  // Record active pillar assignments back onto each bay
+  for (let i = 0; i < bays.length; i++) {
+    bays[i].trunkIds = [];
+    bays[i].pillarCoords = [];
+  }
+  for (let i = 0; i < trunks.length; i++) {
+    const tr = trunks[i];
+    if (tr.bayId >= 0 && tr.bayId < bays.length) {
+      bays[tr.bayId].trunkIds.push(tr.id);
+      bays[tr.bayId].pillarCoords.push({ id: tr.id, x: tr.rootX, y: tr.rootY, row: tr.pillarRow, col: tr.pillarCol });
+    }
+  }
+
   // 4c. Connect elevated notched blade spines via redundant >= 45 deg tree trunks/branches (no vertical fence)
   connectBladesWithTreeFeeds({
     blades: bladeEdges,
@@ -1289,6 +1326,21 @@ export function generateSupports(partMesh, userOptions = {}) {
     clusterIdBase: clusters.length + 100,
   });
   dropUnlinkedGeometricBlades({ blades: bladeEdges, trunks, roots, branches });
+
+  // Tag any blade-spawned trunks/roots with a deterministic blade bayId (separate from tip bays)
+  for (let i = 0; i < trunks.length; i++) {
+    const tr = trunks[i];
+    if (tr.bayId === undefined || tr.bayId < 0) {
+      tr.bayId = bays.length + (tr.bladeId !== undefined ? tr.bladeId : 0);
+      tr.isVertical = true;
+      if (roots[tr.rootId]) roots[tr.rootId].bayId = tr.bayId;
+    }
+  }
+  for (let i = 0; i < branches.length; i++) {
+    const br = branches[i];
+    const tr = trunks[br.trunkId];
+    br.bayId = tr ? tr.bayId : -1;
+  }
 
     // 5. Inter-trunk diagonal X-bracing (strictly >= 45 deg, ZERO horizontal braces)
   const braceR = opts.braceDiameterMm * 0.5;
@@ -1516,7 +1568,9 @@ export function generateSupports(partMesh, userOptions = {}) {
       trunkCount: trunks.length,
       branchCount: branches.length,
       tipCount: connectedTips.length,
-      bayCount: bays.length,
+      bayCount: bays.filter((b) => b.trunkIds.length > 0).length,
+      totalBayGridCells: bays.length,
+      verticalTrunkCount: trunks.filter((t) => t.isVertical).length,
       tipGrades: {
         heavy: connectedTips.filter((t) => t.tipGrade === "heavy").length,
         medium: connectedTips.filter((t) => t.tipGrade === "medium").length,

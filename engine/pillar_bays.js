@@ -194,3 +194,52 @@ export function clampToBayInner(x, y, bay) {
     Math.max(ib.minY, Math.min(ib.maxY, y)),
   ];
 }
+
+/**
+ * Generate deterministic, axis-aligned, strictly vertical candidate pillar coordinates
+ * strictly inside bay.innerBounds (preserving the break-away gap between bays).
+ * Zero index-based angle jitter or pseudo-random offsets.
+ */
+export function buildBayPillarGrid(bay, spacingMm = 6.0) {
+  const ib = bay.innerBounds;
+  const w = Math.max(0.5, ib.maxX - ib.minX);
+  const h = Math.max(0.5, ib.maxY - ib.minY);
+  const nx = Math.max(2, Math.min(5, Math.floor(w / Math.max(3.5, spacingMm)) + 1));
+  const ny = Math.max(2, Math.min(5, Math.floor(h / Math.max(3.5, spacingMm)) + 1));
+  const stepX = nx > 1 ? w / (nx - 1) : 0;
+  const stepY = ny > 1 ? h / (ny - 1) : 0;
+  const coords = [];
+  for (let ry = 0; ry < ny; ry++) {
+    const y = ib.minY + ry * stepY;
+    for (let cx = 0; cx < nx; cx++) {
+      const x = ib.minX + cx * stepX;
+      coords.push({ x, y, row: ry, col: cx });
+    }
+  }
+  return coords;
+}
+
+/**
+ * Check if a trunk is strictly vertical (within maxTiltDeg from Z axis).
+ */
+export function isTrunkVertical(tr, maxTiltDeg = 1.0) {
+  const segs = tr && tr.segments;
+  if (!segs || !segs.length) return false;
+  for (let i = 0; i < segs.length; i++) {
+    const sg = segs[i];
+    const dxy = Math.hypot(sg.x1 - sg.x0, sg.y1 - sg.y0);
+    const dz = sg.z1 - sg.z0;
+    if (dz <= 0) return false;
+    const tiltDeg = Math.atan2(dxy, dz) * (180 / Math.PI);
+    if (tiltDeg > maxTiltDeg) return false;
+  }
+  return true;
+}
+
+/**
+ * Check if a trunk root lies inside bay bounds (with small tolerance).
+ */
+export function trunkInBay(tr, bay, tol = 1e-3) {
+  if (!tr || !bay) return false;
+  return pointInBay(tr.rootX, tr.rootY, bay, tol);
+}
