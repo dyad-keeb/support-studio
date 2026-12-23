@@ -18,6 +18,11 @@ import {
   toPeelSimParams,
 } from "./calibration_profile.js";
 import { runMonteCarloSim } from "./monte_carlo.js";
+import {
+  detectGeometricEdgeRuns,
+  planNotchedBladeRun,
+  bladePeelContacts,
+} from "./notched_blade.js";
 
 const CLASS_NO_TOUCH = 1;
 const CLASS_AESTHETIC = 2;
@@ -1094,6 +1099,223 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
 }
 
 /**
+ * Measure first-layer peel margin over the opening 3 mm above zMin using Phase 2 runPeelSim.
+ */
+function measureEarlyPeelMargin(mesh, contacts, simParams, pixelMm = 1.0, gridStepMm = 4.0) {
+  const zMin = mesh.bounds.zMin;
+  const zMax = mesh.bounds.zMax;
+  const offsets = [0.15, 0.5, 1.0, 2.0, 3.0];
+  const layers = [];
+  for (let i = 0; i < offsets.length; i++) {
+    const z = zMin + offsets[i];
+    if (z >= zMax - 0.05) continue;
+    const ps = sliceMeshAtZ(mesh, z, pixelMm);
+    if (ps.empty) continue;
+    const supPts = [];
+    for (let c = 0; c < contacts.length; c++) {
+      if (contacts[c].zMm >= z - 0.8) supPts.push([contacts[c].longMm, contacts[c].shortMm]);
+    }
+    layers.push({
+      zMm: Number(z.toFixed(2)),
+      partSlice: ps,
+      supportPoints: supPts,
+      partAreaMm2: ps.areaMm2,
+      partPerimeterMm: ps.perimeterMm,
+      minWallMm: ps.minWallMm,
+    });
+  }
+  if (!layers.length) return { minMargin: 0, dominantFailureMode: "empty_slice", worstZMm: zMin };
+  const peel = runPeelSim({
+    vat: simParams.vat,
+    resin: simParams.resin,
+    layers,
+    contacts,
+    isLcdOrigin: true,
+    gridStepMm,
+    includeFields: false,
+  });
+  return {
+    minMargin: Number(peel.minMargin.toFixed(3)),
+    dominantFailureMode: peel.dominantFailureMode,
+    worstZMm: Number(peel.worstLayerZMm.toFixed(2)),
+  };
+}
+
+/**
+ * Step 4: For flat-edged parts, evaluate single-axis continuous notched-blade edge starts
+ * against the best 2-axis corner start using first-layer peel margin.
+ */
+function compareBladeEdgeVsCornerStart(positions, faceTags, origBounds, evaluated, simParams, opts, plateInfo) {
+  const triCount = Math.floor(positions.length / 9);
+  if (triCount > 60000) return null;
+
+  // Locate best 2-axis corner start already evaluated in Stage 3.
+  const cornerCand = evaluated.find((c) => {
+    const rx = Math.abs(c.rotationDeg.rx), ry = Math.abs(c.rotationDeg.ry);
+    return rx >= 8 && ry >= 8 && c.firstLayerStart && c.firstLayerStart.type === "corner";
+  });
+  if (!cornerCand) return null;
+
+  const cosOverhang = Math.cos(opts.overhangAngleDeg * DEG);
+  const cornerMesh = transformToEngineMesh(
+    positions, origBounds,
+    cornerCand.rotationDeg.rx, cornerCand.rotationDeg.ry, cornerCand.rotationDeg.rz,
+    cornerCand.plateCenterMm.x, cornerCand.plateCenterMm.y, cornerCand.offsetMm.z
+  );
+  const cornerContacts = extractFastContacts(cornerMesh, faceTags, cosOverhang, cornerMesh.bounds.zMin);
+  // Ensure corner tip contact anchors the opening layers when overhang discretization misses the sub-4mm tip.
+  if (!cornerContacts.some((c) => c.zMm <= cornerMesh.bounds.zMin + 0.35)) {
+    const lowX = 0.5 * (cornerMesh.bounds.longMin + cornerMesh.bounds.longMax);
+    const lowY = 0.5 * (cornerMesh.bounds.shortMin + cornerMesh.bounds.shortMax);
+    let bestZ = Infinity, bx = lowX, by = lowY;
+    for (let i = 0; i < cornerMesh.verts.length; i += 3) {
+      const z = cornerMesh.verts[i + 2];
+      if (z < bestZ) { bestZ = z; bx = cornerMesh.verts[i]; by = cornerMesh.verts[i + 1]; }
+    }
+    cornerContacts.push({
+      longMm: bx, shortMm: by, zMm: Math.max(0.5, bestZ),
+      kind: "tip", tipDiameterMm: 0.58, neckDiameterMm: 1.15, trunkDiameterMm: 2.20,
+      heightMm: Math.max(2.0, bestZ), lateralOffsetMm: 1.1, trunkCount: 3, braceSpacingMm: 10.0,
+    });
+  }
+  const cornerEarly = measureEarlyPeelMargin(cornerMesh, cornerContacts, simParams, Math.min(opts.stage3PixelMm, 1.0), opts.stage3GridStepMm);
+
+  // Test canonical single-axis edge-start tilts at front-right / front-left (stiffest front clamp corners).
+  const singleAxisRots = [
+    { rx: 45, ry: 0, rz: 0 },
+    { rx: 45, ry: 0, rz: 90 },
+    { rx: 0, ry: 45, rz: 0 },
+    { rx: -45, ry: 0, rz: 90 },
+  ];
+  const { usableMinX, usableMaxX, usableMinY, usableMaxY, centerPlateX, centerPlateY } = plateInfo;
+  const maxSpanX = Math.max(10, usableMaxX - usableMinX);
+  const maxSpanY = Math.max(10, usableMaxY - usableMinY);
+
+  let bestBlade = null;
+  for (let r = 0; r < singleAxisRots.length; r++) {
+    const rot = singleAxisRots[r];
+    const tmp = transformToEngineMesh(positions, origBounds, rot.rx, rot.ry, rot.rz, centerPlateX, centerPlateY, opts.targetClearanceMm);
+    const sx = tmp.bounds.longMax - tmp.bounds.longMin;
+    const sy = tmp.bounds.shortMax - tmp.bounds.shortMin;
+    const sz = tmp.bounds.zMax - tmp.bounds.zMin;
+    if (sx > maxSpanX || sy > maxSpanY || sz > opts.maxHeightMm) continue;
+
+    const placeOptions = opts.allowOffCenter
+      ? [
+          { x: Math.max(centerPlateX, usableMaxX - 0.5 * sx), y: Math.min(centerPlateY, usableMinY + 0.5 * sy), posLabel: "front-right" },
+          { x: Math.min(centerPlateX, usableMinX + 0.5 * sx), y: Math.min(centerPlateY, usableMinY + 0.5 * sy), posLabel: "front-left" },
+        ]
+      : [{ x: centerPlateX, y: centerPlateY, posLabel: "center" }];
+
+    // Pick stiffest front placement for this rotation.
+    placeOptions.sort((a, b) =>
+      membraneStiffnessProxy(simParams.vat, b.x, b.y, sx, sy) - membraneStiffnessProxy(simParams.vat, a.x, a.y, sx, sy)
+    );
+    const pl = placeOptions[0];
+    const mesh = transformToEngineMesh(positions, origBounds, rot.rx, rot.ry, rot.rz, pl.x, pl.y, opts.targetClearanceMm);
+
+    const edgeRuns = detectGeometricEdgeRuns(
+      {
+        positions: mesh.verts,
+        tags: faceTags,
+        bounds: {
+          minX: mesh.bounds.longMin, maxX: mesh.bounds.longMax,
+          minY: mesh.bounds.shortMin, maxY: mesh.bounds.shortMax,
+          minZ: mesh.bounds.zMin, maxZ: mesh.bounds.zMax,
+        },
+      },
+      { bladeMode: "on", bladeMaxHeightMm: 18.0, bladeMinRunLengthMm: 8.0 }
+    );
+    // Keep runs along the starting low edge (within 2.5 mm of zMin).
+    const lowRuns = edgeRuns.filter((pts) => {
+      let minZ = Infinity;
+      for (let i = 0; i < pts.length; i++) if (pts[i].z < minZ) minZ = pts[i].z;
+      return minZ <= mesh.bounds.zMin + 2.5;
+    });
+    if (!lowRuns.length) continue;
+
+    const blades = lowRuns
+      .map((pts, idx) => planNotchedBladeRun(pts, { bladeMode: "on" }, idx, 0.8))
+      .filter(Boolean);
+    if (!blades.length) continue;
+
+    const totalBladeLen = blades.reduce((acc, b) => acc + Number(b.lengthMm || 0), 0);
+    if (totalBladeLen < 10.0) continue;
+
+    const bContacts = bladePeelContacts(blades);
+    const tipContacts = extractFastContacts(mesh, faceTags, cosOverhang, mesh.bounds.zMin);
+    const combinedContacts = bContacts.concat(tipContacts);
+
+    const bladeEarly = measureEarlyPeelMargin(mesh, combinedContacts, simParams, Math.min(opts.stage3PixelMm, 1.0), opts.stage3GridStepMm);
+
+    // Also run full-height peel summary for reporting & potential promotion.
+    const flStart = measureFirstLayerStartMesh(mesh, Math.min(opts.stage3PixelMm, 1.0));
+    const supEst = estimateSupportCost(combinedContacts, mesh.bounds.zMin, 0);
+    const entry = {
+      rotationDeg: rot,
+      offsetMm: {
+        x: Number((pl.x - origBounds.cx).toFixed(2)),
+        y: Number((pl.y - origBounds.cy).toFixed(2)),
+        z: Number(opts.targetClearanceMm.toFixed(2)),
+      },
+      plateCenterMm: { x: Number(pl.x.toFixed(2)), y: Number(pl.y.toFixed(2)) },
+      posLabel: pl.posLabel,
+      bladeCount: blades.length,
+      bladeLengthMm: Number(totalBladeLen.toFixed(2)),
+      firstLayerPeelMargin: bladeEarly.minMargin,
+      firstLayerFailureMode: bladeEarly.dominantFailureMode,
+      firstLayerSpanMm: flStart.spanMm,
+      firstLayerStart: {
+        type: flStart.type,
+        spanMm: flStart.spanMm,
+        areaMm2: flStart.areaMm2,
+        earlyAreaRamp: flStart.earlyAreaRamp,
+      },
+      supportEstimate: supEst,
+      heightMm: Number((mesh.bounds.zMax - mesh.bounds.zMin).toFixed(2)),
+      _mesh: mesh,
+      _contacts: combinedContacts,
+    };
+    if (!bestBlade || entry.firstLayerPeelMargin > bestBlade.firstLayerPeelMargin) {
+      bestBlade = entry;
+    }
+  }
+
+  if (!bestBlade) return null;
+
+  const chosenMode = bestBlade.firstLayerPeelMargin > cornerEarly.minMargin ? "blade_edge" : "corner";
+  const marginDelta = Number((bestBlade.firstLayerPeelMargin - cornerEarly.minMargin).toFixed(3));
+
+  const comparison = {
+    applicable: true,
+    cornerStart: {
+      rotationDeg: { ...cornerCand.rotationDeg },
+      offsetMm: { ...cornerCand.offsetMm },
+      posLabel: cornerCand.posLabel,
+      firstLayerPeelMargin: cornerEarly.minMargin,
+      firstLayerFailureMode: cornerEarly.dominantFailureMode,
+      peelMargin: cornerCand.peelMargin,
+      firstLayerSpanMm: cornerCand.firstLayerStart.spanMm,
+      score: cornerCand.score,
+    },
+    bladeEdgeStart: {
+      rotationDeg: { ...bestBlade.rotationDeg },
+      offsetMm: { ...bestBlade.offsetMm },
+      posLabel: bestBlade.posLabel,
+      bladeCount: bestBlade.bladeCount,
+      bladeLengthMm: bestBlade.bladeLengthMm,
+      firstLayerPeelMargin: bestBlade.firstLayerPeelMargin,
+      firstLayerFailureMode: bestBlade.firstLayerFailureMode,
+      firstLayerSpanMm: bestBlade.firstLayerSpanMm,
+    },
+    chosenMode,
+    marginDelta,
+  };
+
+  return { comparison, bestBlade, cornerCand };
+}
+
+/**
  * Coarse-to-fine Auto-Pose Search.
  *
  * @param {Float32Array | { positions?: Float32Array, verts?: Float32Array, faceTags?: Uint8Array, tags?: Uint8Array }} partMesh
@@ -1488,6 +1710,81 @@ export function searchAutoPose(partMesh, userOptions = {}) {
     }
   }
 
+  // Step 4: For flat-edged parts, compare single-axis continuous notched blade edge start
+  // against the best 2-axis corner start using first-layer peel margin.
+  let startComparison = null;
+  const cmpRes = compareBladeEdgeVsCornerStart(
+    positions,
+    faceTags,
+    origBounds,
+    evaluated,
+    simParams,
+    opts,
+    { usableMinX, usableMaxX, usableMinY, usableMaxY, centerPlateX, centerPlateY }
+  );
+  if (cmpRes) {
+    startComparison = cmpRes.comparison;
+    const bb = cmpRes.bestBlade;
+    // Compute full-height peel summary for the winning blade-edge pose when promoting it.
+    if (startComparison.chosenMode === "blade_edge") {
+      const m = bb._mesh;
+      const zLo = m.bounds.zMin + 0.5;
+      const zHi = Math.max(zLo + 2.0, m.bounds.zMax - 2.0);
+      const nL = Math.max(6, opts.stage3Layers);
+      const layers = [];
+      let peakA = 0;
+      for (let i = 0; i < nL; i++) {
+        const z = zLo + (nL > 1 ? i / (nL - 1) : 0.5) * Math.max(1.0, zHi - zLo);
+        const ps = sliceMeshAtZ(m, z, opts.stage3PixelMm);
+        if (ps.empty) continue;
+        if (ps.areaMm2 > peakA) peakA = ps.areaMm2;
+        const supPts = [];
+        for (let c = 0; c < bb._contacts.length; c++) {
+          if (bb._contacts[c].zMm >= z - 0.8) supPts.push([bb._contacts[c].longMm, bb._contacts[c].shortMm]);
+        }
+        layers.push({ zMm: Number(z.toFixed(2)), partSlice: ps, supportPoints: supPts, partAreaMm2: ps.areaMm2, partPerimeterMm: ps.perimeterMm, minWallMm: ps.minWallMm });
+      }
+      const peelFull = runPeelSim({ vat: simParams.vat, resin: simParams.resin, layers, contacts: bb._contacts, isLcdOrigin: true, gridStepMm: opts.stage3GridStepMm, includeFields: false });
+      startComparison.bladeEdgeStart.peelMargin = Number(peelFull.minMargin.toFixed(3));
+      const bladeRec = {
+        rank: 1,
+        label: "Blade-edge " + bb.rotationDeg.rx + "/" + bb.rotationDeg.ry + "/" + bb.rotationDeg.rz + " (" + bb.posLabel + ")",
+        posLabel: bb.posLabel,
+        startMode: "blade_edge",
+        rotationDeg: { ...bb.rotationDeg },
+        offsetMm: { ...bb.offsetMm },
+        plateCenterMm: { ...bb.plateCenterMm },
+        peelMargin: Number(peelFull.minMargin.toFixed(3)),
+        verdict: peelFull.verdict,
+        dominantFailureMode: peelFull.dominantFailureMode,
+        worstZMm: Number(peelFull.worstLayerZMm.toFixed(2)),
+        peakAreaMm2: Number(peakA.toFixed(1)),
+        heightMm: bb.heightMm,
+        noTouchOverhangMm2: 0,
+        aestheticOverhangMm2: 0,
+        unsupportedMinima: 0,
+        firstLayerStart: bb.firstLayerStart,
+        supportEstimate: bb.supportEstimate,
+        score: Number((cmpRes.cornerCand.score + Math.max(0.01, startComparison.marginDelta * 10.0)).toFixed(2)),
+        rationale: "Single-axis blade-edge start (" + bb.bladeLengthMm.toFixed(1) + " mm notched blade) beat 2-axis corner start on first-layer peel margin (" +
+          startComparison.bladeEdgeStart.firstLayerPeelMargin.toFixed(3) + "x vs " +
+          startComparison.cornerStart.firstLayerPeelMargin.toFixed(3) + "x)",
+        _mcData: { layers, contacts: bb._contacts },
+      };
+      // Promote blade-edge pose to rank 1 while retaining the best corner-start pose in recommendations.
+      const kept = recommendations.filter((r) =>
+        !(Math.abs(r.rotationDeg.rx - bb.rotationDeg.rx) < 5 && Math.abs(r.rotationDeg.ry - bb.rotationDeg.ry) < 5 && Math.abs(r.rotationDeg.rz - bb.rotationDeg.rz) < 5)
+      );
+      recommendations.length = 0;
+      recommendations.push(bladeRec, ...kept.slice(0, Math.max(0, opts.topK - 1)));
+      for (let i = 0; i < recommendations.length; i++) recommendations[i].rank = i + 1;
+    } else if (recommendations[0]) {
+      recommendations[0].startMode = "corner";
+    }
+    delete bb._mesh;
+    delete bb._contacts;
+  }
+
   // Fast Monte Carlo print confidence pass on baseline + Top K recommendations
   const mcTrials = Math.max(0, Math.round(Number(opts.mcTrials ?? 40)));
   const mcPreset = opts.mcPreset || "typical";
@@ -1538,6 +1835,7 @@ export function searchAutoPose(partMesh, userOptions = {}) {
       stage2Placements: stage2Candidates.length,
       stage3Verified: evaluated.length,
     },
+    startComparison,
     calibration: cal,
     runtimeMs,
   };

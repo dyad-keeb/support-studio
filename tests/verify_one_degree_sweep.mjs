@@ -189,6 +189,23 @@ const d45 = parseSTL(readFileSync(path.join(webRoot, "samples/ripple_case_right_
   check("autopose_plate_corner_start_beats_flat_baseline",
     Boolean(precs[0] && precs[0].score > pb.score && precs[0].firstLayerStart && precs[0].firstLayerStart.areaMm2 < pb.firstLayerStart.areaMm2 * 0.1),
     "top=" + (precs[0] && precs[0].score) + " base=" + (pb && pb.score));
+  const sc = rp.startComparison;
+  check("autopose_plate_reports_start_comparison",
+    Boolean(sc && sc.applicable === true && sc.cornerStart && sc.bladeEdgeStart &&
+      Number.isFinite(sc.cornerStart.firstLayerPeelMargin) &&
+      Number.isFinite(sc.bladeEdgeStart.firstLayerPeelMargin) &&
+      sc.bladeEdgeStart.bladeLengthMm >= 10 &&
+      (sc.chosenMode === "corner" || sc.chosenMode === "blade_edge")),
+    "startComparison=" + JSON.stringify(sc));
+  check("autopose_plate_start_comparison_matches_peel_margin_winner",
+    Boolean(sc && (
+      (sc.bladeEdgeStart.firstLayerPeelMargin > sc.cornerStart.firstLayerPeelMargin && sc.chosenMode === "blade_edge") ||
+      (sc.bladeEdgeStart.firstLayerPeelMargin <= sc.cornerStart.firstLayerPeelMargin && sc.chosenMode === "corner")
+    )),
+    "corner=" + (sc && sc.cornerStart && sc.cornerStart.firstLayerPeelMargin) +
+    " blade=" + (sc && sc.bladeEdgeStart && sc.bladeEdgeStart.firstLayerPeelMargin) +
+    " chosen=" + (sc && sc.chosenMode));
+
 }
 
 // ---------------------------------------------------------------- 2. Confidence optimizer +/-1 deg refinement
