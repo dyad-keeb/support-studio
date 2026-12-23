@@ -27,6 +27,8 @@ import {
   partitionTipsIntoBays,
   buildBayPillarGrid,
   clampToBayInner,
+  segmentsCross2D,
+  auditBayRouting,
 } from "./pillar_bays.js";
 import {
   DEFAULT_DIMPLE_OPTIONS,
@@ -1154,77 +1156,134 @@ export function generateSupports(partMesh, userOptions = {}) {
       }
     }
 
-    // Step B: Connect every tip strictly to vertical pillars inside its OWN bay (zero cross-bay links)
+    // Step B: Route short, steep (>= 45 deg) Y-merge branches strictly inside this bay.
+    // Prioritize non-crossing nearest pillars to avoid intra-bay spaghetti and enforce 0 cross-bay links.
+    const maxBranchLat = Math.max(4.5, Number(opts.maxBranchLateralMm || 10.5));
+    const bayBranchStart = branches.length;
+    const countCrossingsForCandidate = (tp, tr) => {
+      const seg = { x0: tr.rootX, y0: tr.rootY, x1: tp.neckX, y1: tp.neckY };
+      let hits = 0;
+      for (let k = bayBranchStart; k < branches.length; k++) {
+        const eb = branches[k];
+        if (eb.tipId === tp.id || eb.trunkId === tr.id) continue;
+        if (segmentsCross2D(seg, eb)) hits++;
+      }
+      return hits;
+    };
+
     for (let ti = 0; ti < bayTips.length; ti++) {
       const tp = bayTips[ti];
-      // Nearest bay pillars first (keeps Y-branches short and avoids crossings)
-      const ordered = bayTrunks
-        .slice()
+      const legalConeR = Math.max(0.5, (tp.neckZ - minAttachZ) / TARGET_GEN_TAN);
+      const shortR = Math.min(maxBranchLat, legalConeR);
+
+      // Rank existing bay pillars: within short reach, zero crossings first, then shortest lateral dist
+      const ranked = bayTrunks
+        .filter((tr) => getFanout(tr.id) < MAX_BRANCH_FANOUT && !tp.trunkIds.includes(tr.id))
+        .map((tr) => {
+          const dxy = Math.hypot(tr.rootX - tp.neckX, tr.rootY - tp.neckY);
+          const crossings = dxy <= shortR + 0.5 ? countCrossingsForCandidate(tp, tr) : 99;
+          return { tr, dxy, crossings, shortOk: dxy <= shortR };
+        })
         .sort((a, b) =>
-          Math.hypot(a.rootX - tp.neckX, a.rootY - tp.neckY) -
-          Math.hypot(b.rootX - tp.neckX, b.rootY - tp.neckY)
+          (a.shortOk === b.shortOk ? 0 : (a.shortOk ? -1 : 1)) ||
+          (a.crossings - b.crossings) ||
+          (a.dxy - b.dxy)
         );
-      for (let pi = 0; pi < ordered.length && tp.trunkIds.length < wantTrunks; pi++) {
-        tryConnectTipToTrunk(tp, ordered[pi]);
+
+      // First pass: strictly short, zero-crossing Y-merge branches
+      for (let pi = 0; pi < ranked.length && tp.trunkIds.length < wantTrunks; pi++) {
+        if (!ranked[pi].shortOk || ranked[pi].crossings > 0) continue;
+        tryConnectTipToTrunk(tp, ranked[pi].tr);
       }
 
-      // If tip still needs vertical pillar(s) inside this bay, place on deterministic axis-aligned
-      // orthogonal grid offsets (cardinal +X/-X/+Y/-Y then diagonals, snapped to 1 mm grid inside innerBounds)
+      // Second pass: if tip still needs a 2nd pillar, place a fresh local vertical pillar inside this bay
+      // on deterministic orthogonal offsets (prefers non-crossing short Y-merge before reusing crossing pillar)
       if (tp.trunkIds.length < wantTrunks) {
-        const coneR = Math.max(0.5, (tp.neckZ - minAttachZ - 0.5) / TARGET_GEN_TAN);
         const stepOffsets = [
           [0, 0],
+          [2, 0], [-2, 0], [0, 2], [0, -2],
           [3, 0], [-3, 0], [0, 3], [0, -3],
-          [5, 0], [-5, 0], [0, 5], [0, -5],
+          [4, 0], [-4, 0], [0, 4], [0, -4],
+          [2, 2], [-2, 2], [2, -2], [-2, -2],
           [3, 3], [-3, 3], [3, -3], [-3, -3],
-          [7, 0], [-7, 0], [0, 7], [0, -7],
-          [5, 5], [-5, 5], [5, -5], [-5, -5],
+          [5, 0], [-5, 0], [0, 5], [0, -5],
+          [6, 0], [-6, 0], [0, 6], [0, -6],
+          [4, 4], [-4, 4], [4, -4], [-4, -4],
+          [8, 0], [-8, 0], [0, 8], [0, -8],
+          [6, 6], [-6, 6], [6, -6], [-6, -6],
+          [10, 0], [-10, 0], [0, 10], [0, -10],
         ];
-        // Snap anchor to 1 mm grid inside the bay for clean aligned rows
         const baseX = Math.round(tp.neckX);
         const baseY = Math.round(tp.neckY);
 
-        for (let oi = 0; oi < stepOffsets.length && tp.trunkIds.length < wantTrunks; oi++) {
-          const [ox, oy] = stepOffsets[oi];
-          if (Math.hypot(ox, oy) > coneR + 1.0 && oi > 0) continue;
-          const [rx, ry] = clampToBayInner(baseX + ox, baseY + oy, bay);
+        for (let passNo = 0; passNo < 2 && tp.trunkIds.length < wantTrunks; passNo++) {
+          const allowCrossing = passNo === 1;
+          for (let oi = 0; oi < stepOffsets.length && tp.trunkIds.length < wantTrunks; oi++) {
+            const [ox, oy] = stepOffsets[oi];
+            const offDist = Math.hypot(ox, oy);
+            if (offDist > legalConeR + 0.5 && oi > 0) continue;
+            if (!allowCrossing && offDist > shortR + 0.5 && oi > 0) continue;
+            const [rx, ry] = clampToBayInner(baseX + ox, baseY + oy, bay);
 
-          // Try reusing an already-placed pillar in this bay within capacity
-          let reused = false;
-          for (let j = 0; j < bayTrunks.length; j++) {
-            const ex = bayTrunks[j];
-            if (Math.hypot(rx - ex.rootX, ry - ex.rootY) < 2.2) {
-              if (tryConnectTipToTrunk(tp, ex)) reused = true;
-              else reused = true; // spot occupied
-              break;
+            // Check if spot already has a bay pillar we can reuse cleanly
+            let spotTaken = false;
+            for (let j = 0; j < bayTrunks.length; j++) {
+              const ex = bayTrunks[j];
+              if (Math.hypot(rx - ex.rootX, ry - ex.rootY) < 1.9) {
+                spotTaken = true;
+                if (!tp.trunkIds.includes(ex.id) && getFanout(ex.id) < MAX_BRANCH_FANOUT) {
+                  if (allowCrossing || countCrossingsForCandidate(tp, ex) === 0) {
+                    tryConnectTipToTrunk(tp, ex);
+                  }
+                }
+                break;
+              }
             }
-          }
-          if (reused) continue;
+            if (spotTaken) continue;
 
-          // Keep separation from trunks already feeding this same tip
-          let sepOk = true;
-          for (let k = 0; k < tp.trunkIds.length; k++) {
-            const ex = trunks[tp.trunkIds[k]];
-            if (Math.hypot(rx - ex.rootX, ry - ex.rootY) < Math.min(3.5, Math.max(2.2, coneR * 0.6))) {
-              sepOk = false; break;
+            // Keep minimum separation from trunks already feeding this same tip (N-1 redundancy)
+            let sepOk = true;
+            const minTipTrunkSep = Math.min(3.2, Math.max(1.8, legalConeR * 0.5));
+            for (let k = 0; k < tp.trunkIds.length; k++) {
+              const ex = trunks[tp.trunkIds[k]];
+              if (Math.hypot(rx - ex.rootX, ry - ex.rootY) < minTipTrunkSep) {
+                sepOk = false; break;
+              }
             }
-          }
-          if (!sepOk) continue;
+            if (!sepOk) continue;
 
-          const localHubZ = Math.max(minAttachZ + 0.5, tp.neckZ - Math.max(1.0, Math.hypot(rx - tp.neckX, ry - tp.neckY) * TARGET_GEN_TAN));
-          const colIdx = Math.max(0, Math.round((rx - bay.innerBounds.minX) / 2.0));
-          const rowIdx = Math.max(0, Math.round((ry - bay.innerBounds.minY) / 2.0));
-          const cand = tryCandidateTrunk(rx, ry, localHubZ, rx, ry, bay, rowIdx, colIdx);
-          if (!cand) continue;
-          const tr = addTrunkFromCandidate(cand, bay.id);
-          if (!tryConnectTipToTrunk(tp, tr)) {
-            trunks.pop();
-            roots.pop();
-          } else {
-            bayTrunks.push(tr);
+            if (!allowCrossing && countCrossingsForCandidate(tp, { id: -1, rootX: rx, rootY: ry }) > 0) {
+              continue;
+            }
+
+            const lat = Math.hypot(rx - tp.neckX, ry - tp.neckY);
+            const localHubZ = Math.max(minAttachZ + 0.5, tp.neckZ - Math.max(0.8, lat * TARGET_GEN_TAN));
+            const colIdx = Math.max(0, Math.round((rx - bay.innerBounds.minX) / 2.0));
+            const rowIdx = Math.max(0, Math.round((ry - bay.innerBounds.minY) / 2.0));
+            const cand = tryCandidateTrunk(rx, ry, localHubZ, rx, ry, bay, rowIdx, colIdx);
+            if (!cand) continue;
+            const tr = addTrunkFromCandidate(cand, bay.id);
+            if (!tryConnectTipToTrunk(tp, tr)) {
+              trunks.pop();
+              roots.pop();
+            } else {
+              bayTrunks.push(tr);
+            }
           }
         }
       }
+
+      // Final fallback: connect to any remaining reachable pillar strictly inside this SAME bay
+      for (let pi = 0; pi < ranked.length && tp.trunkIds.length < wantTrunks; pi++) {
+        if (!tp.trunkIds.includes(ranked[pi].tr.id) && getFanout(ranked[pi].tr.id) < MAX_BRANCH_FANOUT) {
+          tryConnectTipToTrunk(tp, ranked[pi].tr);
+        }
+      }
+    }
+
+    // Stamp bayId on all branches created in this bay
+    for (let k = bayBranchStart; k < branches.length; k++) {
+      branches[k].bayId = bay.id;
     }
   }
 
@@ -1529,6 +1588,8 @@ export function generateSupports(partMesh, userOptions = {}) {
   const bladeAudit = auditNotchedBlades(bladeEdges, opts);
   const dimpleAudit = auditSubflushDimples(activeDimples, connectedTips, tags);
 
+  const bayAudit = auditBayRouting({ tips: connectedTips, trunks, branches, bays });
+
   const printability = analyzeSupportPrintability({
     trunks,
     branches,
@@ -1548,6 +1609,7 @@ export function generateSupports(partMesh, userOptions = {}) {
     dimpleAudit,
     sliceTips: sliceMeta,
     bays,
+    bayAudit,
     triCount: mb.triCount,
     roots,
     trunks,
@@ -1582,6 +1644,11 @@ export function generateSupports(partMesh, userOptions = {}) {
       sliceOverhangTipCount: connectedTips.filter((t) => t.source === "slice_overhang").length,
       sliceIslandTipCount: connectedTips.filter((t) => t.source === "slice_island").length,
       redundantTipCount: redundantTips.length,
+      redundantTipPct: bayAudit.redundantTipPct,
+      crossBayBranchCount: bayAudit.crossBayBranchLinks,
+      crossBayXYIntersections: bayAudit.crossBayXYIntersections,
+      intraBayXYIntersections: bayAudit.intraBayXYIntersections,
+      maxTipBranchLenMm: bayAudit.maxBranchLenMm,
       bladeCount: bladeEdges.length,
       bladeToothCount: bladeAudit.totalTeeth,
       windowTieCount: windowTies.length,

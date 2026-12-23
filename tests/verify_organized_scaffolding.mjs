@@ -228,5 +228,32 @@ check(
     " catWithGe2=" + catRes.bays.filter((b) => b.trunkIds.length >= 2).length
 );
 
+// ================================================================= Step 9: Short steep intra-bay Y-merge branches without crossings
+check(
+  "step9_zero_cross_bay_branch_links",
+  [fbRes, ovRes, d45Res, catRes].every((r) => r.bayAudit.crossBayBranchLinks === 0),
+  "crossBayLinks(fb/ov/d45/cat)=" + [fbRes, ovRes, d45Res, catRes].map((r) => r.bayAudit.crossBayBranchLinks).join("/")
+);
+check(
+  "step9_zero_cross_bay_xy_intersections",
+  [fbRes, ovRes, d45Res, catRes].every((r) => r.bayAudit.crossBayXYIntersections === 0),
+  "crossBayXY(fb/ov/d45/cat)=" + [fbRes, ovRes, d45Res, catRes].map((r) => r.bayAudit.crossBayXYIntersections).join("/") +
+    " intraBayXY=" + [fbRes, ovRes, d45Res, catRes].map((r) => r.bayAudit.intraBayXYIntersections).join("/")
+);
+check(
+  "step9_all_branches_steep_ge_45",
+  [fbRes, ovRes, d45Res, catRes].every((r) => r.bayAudit.minBranchAngleDeg >= 45.0 && r.printability.shallowBranchCount === 0),
+  "minAng(fb/ov/d45/cat)=" + [fbRes, ovRes, d45Res, catRes].map((r) => r.bayAudit.minBranchAngleDeg).join("/") +
+    " maxLen=" + [fbRes, ovRes, d45Res, catRes].map((r) => r.bayAudit.maxBranchLenMm).join("/")
+);
+check(
+  "step9_high_n1_redundancy_per_tip_and_bay",
+  fbRes.bayAudit.redundantTipPct === 100 &&
+    d45Res.bayAudit.redundantTipPct >= 98 &&
+    d45Res.bayAudit.redundantBayCount === d45Res.bayAudit.activeBayCount,
+  "redundantPct(fb/ov/d45/cat)=" + [fbRes, ovRes, d45Res, catRes].map((r) => r.bayAudit.redundantTipPct + "%").join("/") +
+    " d45RedundantBays=" + d45Res.bayAudit.redundantBayCount + "/" + d45Res.bayAudit.activeBayCount
+);
+
 console.log("\nSUMMARY: " + pass + " PASS, " + fail + " FAIL");
 process.exit(fail > 0 ? 1 : 0);

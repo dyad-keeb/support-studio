@@ -243,3 +243,83 @@ export function trunkInBay(tr, bay, tol = 1e-3) {
   if (!tr || !bay) return false;
   return pointInBay(tr.rootX, tr.rootY, bay, tol);
 }
+
+/**
+ * Strict 2D segment intersection test in XY plane (excludes touching endpoints).
+ */
+export function segmentsCross2D(a, b, eps = 1e-4) {
+  const o = (x1, y1, x2, y2, x3, y3) => (x2 - x1) * (y3 - y1) - (y2 - y1) * (x3 - x1);
+  const o1 = o(a.x0, a.y0, a.x1, a.y1, b.x0, b.y0);
+  const o2 = o(a.x0, a.y0, a.x1, a.y1, b.x1, b.y1);
+  const o3 = o(b.x0, b.y0, b.x1, b.y1, a.x0, a.y0);
+  const o4 = o(b.x0, b.y0, b.x1, b.y1, a.x1, a.y1);
+  return (
+    ((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps)) &&
+    ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))
+  );
+}
+
+/**
+ * Audit tip branches for bay isolation, XY crossings, length, angle, and N-1 redundancy.
+ * Note: blade feed branches are tracked separately (linked to blades, not tips).
+ */
+export function auditBayRouting({ tips = [], trunks = [], branches = [], bays = [] }) {
+  const tipMap = new Map();
+  for (let i = 0; i < tips.length; i++) tipMap.set(tips[i].id, tips[i]);
+  const trunkMap = new Map();
+  for (let i = 0; i < trunks.length; i++) trunkMap.set(trunks[i].id, trunks[i]);
+
+  const tipBranches = [];
+  let crossBayBranchLinks = 0;
+  let maxBranchLenMm = 0;
+  let minBranchAngleDeg = 90;
+
+  for (let i = 0; i < branches.length; i++) {
+    const br = branches[i];
+    if (br.kind === "blade_feed" || br.bladeId !== undefined) continue;
+    tipBranches.push(br);
+    const tp = tipMap.get(br.tipId);
+    const tr = trunkMap.get(br.trunkId);
+    if (!tp || !tr || br.bayId !== tp.bayId || br.bayId !== tr.bayId) {
+      crossBayBranchLinks++;
+    }
+    const dxy = Math.hypot(br.x1 - br.x0, br.y1 - br.y0);
+    const dz = br.z1 - br.z0;
+    const len = Math.hypot(dxy, dz);
+    if (len > maxBranchLenMm) maxBranchLenMm = len;
+    const ang = dxy <= 1e-6 ? (dz > 0 ? 90 : -90) : Math.atan2(dz, dxy) * (180 / Math.PI);
+    if (ang < minBranchAngleDeg) minBranchAngleDeg = ang;
+  }
+
+  let crossBayXYIntersections = 0;
+  let intraBayXYIntersections = 0;
+  for (let i = 0; i < tipBranches.length; i++) {
+    const a = tipBranches[i];
+    for (let j = i + 1; j < tipBranches.length; j++) {
+      const b = tipBranches[j];
+      if (a.tipId === b.tipId || a.trunkId === b.trunkId) continue;
+      if (!segmentsCross2D(a, b)) continue;
+      if (a.bayId !== b.bayId) crossBayXYIntersections++;
+      else intraBayXYIntersections++;
+    }
+  }
+
+  const redundantTips = tips.filter((t) => (t.trunkIds || []).length >= 2).length;
+  const redundantTipPct = tips.length ? Number(((100 * redundantTips) / tips.length).toFixed(1)) : 100;
+  const activeTipBays = bays.filter((b) => (b.trunkIds || []).length > 0);
+  const redundantBays = activeTipBays.filter((b) => b.trunkIds.length >= 2).length;
+
+  return {
+    tipBranchCount: tipBranches.length,
+    crossBayBranchLinks,
+    crossBayXYIntersections,
+    intraBayXYIntersections,
+    maxBranchLenMm: Number(maxBranchLenMm.toFixed(1)),
+    minBranchAngleDeg: Number(minBranchAngleDeg.toFixed(1)),
+    redundantTipCount: redundantTips,
+    totalTipCount: tips.length,
+    redundantTipPct,
+    activeBayCount: activeTipBays.length,
+    redundantBayCount: redundantBays,
+  };
+}
