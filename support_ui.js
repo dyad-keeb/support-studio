@@ -361,6 +361,8 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
       ["Braces", fmtInt(s.braceCount)],
       ["Rafts", fmtInt(s.raftCount)],
       ["Subflush dimples", fmtInt(s.dimpleCount) + (s.dimpleSkippedCount ? " (" + fmtInt(s.dimpleSkippedCount) + " skipped)" : "")],
+      ["Swept arms", s.sweptArmCount !== undefined ? fmtInt(s.sweptArmCount) + " of " + fmtInt((s.sweptArmCount || 0) + (s.straightArmCount || 0)) : "-"],
+      ["Part stiffness jumps", s.partDiscontinuityCount ? fmtInt(s.partDiscontinuityCount) + " (z " + (s.partDiscontinuityBandsMm || []).slice(0, 4).map((b) => b[0] === b[1] ? String(b[0]) : b[0] + "-" + b[1]).join(", ") + " mm)" + (s.partDiscontinuityCount > 4 ? " ..." : "") : "0"],
       ["Triangles", fmtInt(s.triCount)],
       ["Runtime", Math.round(res.runtimeMs) + " ms"],
     ];

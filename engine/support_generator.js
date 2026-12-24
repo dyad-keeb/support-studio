@@ -52,6 +52,15 @@ import {
   CONTOURED_RAFT_DEFAULTS,
   buildContouredRafts,
 } from "./contoured_raft.js";
+import {
+  refineSupportStiffness,
+} from "./stiffness_refiner.js";
+import {
+  buildFlowRoutes,
+  buildCrotchFillets,
+  splicePillarRoutes,
+  buildSharedNecks,
+} from "./support_flow.js";
 
 // support_generator.js - Phase 3a Parametric Special Support Library
 // Zero-dependency typed-array ES module runnable in Browser Web Workers and Node.
@@ -198,6 +207,113 @@ class MeshBuilder {
       this.addTri(x0, y0, z0, aX[j], aY[j], aZ[j], aX[i], aY[i], aZ[i]);
       // Top cap (outward +w)
       this.addTri(x1, y1, z1, bX[i], bY[i], bZ[i], bX[j], bY[j], bZ[j]);
+    }
+  }
+
+  // Single continuous watertight tube along a polyline with per-station radii (parallel-transport frames,
+  // averaged vertex tangents). Side quads only between stations, one bottom cap at pts[0], one top cap
+  // at pts[n-1]: no internal caps and no joint beads at intermediate stations.
+  addSweptTube(pts, radii, sides = 12) {
+    const P = [], R = [];
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      if (P.length && Math.hypot(p[0] - P[P.length - 1][0], p[1] - P[P.length - 1][1], p[2] - P[P.length - 1][2]) < 1e-5) {
+        R[R.length - 1] = radii[i];
+        continue;
+      }
+      P.push([p[0], p[1], p[2]]);
+      R.push(radii[i]);
+    }
+    const n = P.length;
+    if (n < 2) return;
+    if (n === 2) {
+      this.addFrustum(P[0][0], P[0][1], P[0][2], P[1][0], P[1][1], P[1][2], R[0], R[1], sides);
+      return;
+    }
+    const unit = (x, y, z) => { const l = Math.hypot(x, y, z) || 1; return [x / l, y / l, z / l]; };
+    const seg = [];
+    for (let i = 0; i < n - 1; i++) seg.push(unit(P[i + 1][0] - P[i][0], P[i + 1][1] - P[i][1], P[i + 1][2] - P[i][2]));
+    const T = new Array(n);
+    T[0] = seg[0];
+    T[n - 1] = seg[n - 2];
+    for (let i = 1; i < n - 1; i++) {
+      const a = seg[i - 1], b = seg[i];
+      const sx = a[0] + b[0], sy = a[1] + b[1], sz = a[2] + b[2];
+      T[i] = Math.hypot(sx, sy, sz) < 1e-6 ? b : unit(sx, sy, sz);
+    }
+    const U = new Array(n), V = new Array(n);
+    {
+      const [wx, wy, wz] = T[0];
+      let ux, uy, uz;
+      if (Math.abs(wz) < 0.9) {
+        const inv = 1 / Math.hypot(-wy, wx);
+        ux = -wy * inv; uy = wx * inv; uz = 0;
+      } else {
+        const inv = 1 / Math.hypot(wz, -wy);
+        ux = 0; uy = wz * inv; uz = -wy * inv;
+      }
+      U[0] = [ux, uy, uz];
+      V[0] = [wy * uz - wz * uy, wz * ux - wx * uz, wx * uy - wy * ux];
+    }
+    for (let i = 1; i < n; i++) {
+      const a = T[i - 1], b = T[i], u = U[i - 1];
+      // Minimal rotation taking a to b (Rodrigues), applied to the previous u.
+      const kx = a[1] * b[2] - a[2] * b[1], ky = a[2] * b[0] - a[0] * b[2], kz = a[0] * b[1] - a[1] * b[2];
+      const sn = Math.hypot(kx, ky, kz);
+      const cs = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+      let rx = u[0], ry = u[1], rz = u[2];
+      if (sn > 1e-12) {
+        const ax = kx / sn, ay = ky / sn, az = kz / sn;
+        const c = cs, s = sn;
+        const cx = ay * u[2] - az * u[1], cy = az * u[0] - ax * u[2], cz = ax * u[1] - ay * u[0];
+        const d = (ax * u[0] + ay * u[1] + az * u[2]) * (1 - c);
+        rx = u[0] * c + cx * s + ax * d;
+        ry = u[1] * c + cy * s + ay * d;
+        rz = u[2] * c + cz * s + az * d;
+      } else if (cs < 0) {
+        rx = -u[0]; ry = -u[1]; rz = -u[2];
+      }
+      // Re-orthogonalize against t_i.
+      const d2 = rx * b[0] + ry * b[1] + rz * b[2];
+      rx -= d2 * b[0]; ry -= d2 * b[1]; rz -= d2 * b[2];
+      let l = Math.hypot(rx, ry, rz);
+      if (l < 1e-8) {
+        if (Math.abs(b[2]) < 0.9) { rx = -b[1]; ry = b[0]; rz = 0; } else { rx = 0; ry = b[2]; rz = -b[1]; }
+        l = Math.hypot(rx, ry, rz);
+      }
+      U[i] = [rx / l, ry / l, rz / l];
+      const uu = U[i];
+      V[i] = [b[1] * uu[2] - b[2] * uu[1], b[2] * uu[0] - b[0] * uu[2], b[0] * uu[1] - b[1] * uu[0]];
+    }
+    const RX = [], RY = [], RZ = [];
+    for (let i = 0; i < n; i++) {
+      const rr = Math.max(1e-4, R[i]);
+      const u = U[i], v = V[i], p = P[i];
+      const xs = new Float64Array(sides), ys = new Float64Array(sides), zs = new Float64Array(sides);
+      for (let k = 0; k < sides; k++) {
+        const ang = (k * 2 * Math.PI) / sides;
+        const c = Math.cos(ang), s = Math.sin(ang);
+        xs[k] = p[0] + rr * (c * u[0] + s * v[0]);
+        ys[k] = p[1] + rr * (c * u[1] + s * v[1]);
+        zs[k] = Math.max(0, p[2] + rr * (c * u[2] + s * v[2]));
+      }
+      RX.push(xs); RY.push(ys); RZ.push(zs);
+    }
+    this._ensure((n - 1) * sides * 2 + sides * 2);
+    for (let i = 0; i < n - 1; i++) {
+      for (let k = 0; k < sides; k++) {
+        const j = (k + 1) % sides;
+        this.addTri(RX[i][k], RY[i][k], RZ[i][k], RX[i][j], RY[i][j], RZ[i][j], RX[i + 1][j], RY[i + 1][j], RZ[i + 1][j]);
+        this.addTri(RX[i][k], RY[i][k], RZ[i][k], RX[i + 1][j], RY[i + 1][j], RZ[i + 1][j], RX[i + 1][k], RY[i + 1][k], RZ[i + 1][k]);
+      }
+    }
+    const b0 = P[0], b1 = P[n - 1], e = n - 1;
+    for (let k = 0; k < sides; k++) {
+      const j = (k + 1) % sides;
+      // Bottom cap (outward -t0)
+      this.addTri(b0[0], b0[1], b0[2], RX[0][j], RY[0][j], RZ[0][j], RX[0][k], RY[0][k], RZ[0][k]);
+      // Top cap (outward +t_{n-1})
+      this.addTri(b1[0], b1[1], b1[2], RX[e][k], RY[e][k], RZ[e][k], RX[e][j], RY[e][j], RZ[e][j]);
     }
   }
 
@@ -1987,6 +2103,24 @@ export function generateSupports(partMesh, userOptions = {}) {
 
   if (rafts.length > 1 && !rafts[0].contoured) rafts.splice(0, rafts.length, ...mergeCloseRafts(rafts, convexHull2D));
 
+  // 7b. Post-gross-structure stiffness refinement: gated sweeping scaffold-to-tip arms,
+  // smooth junction flare + thick approach + C1 late taper, and part discontinuity flags.
+  let stiffnessRefinement = { enabled: false };
+  let refinedJoints = [];
+  let tipTapers = null;
+  if (opts.stiffnessRefine !== false) {
+    const refined = refineSupportStiffness(
+      { tips, trunks, branches, braces, roots },
+      grid,
+      opts,
+      { pointMinDistToGrid, segmentClearanceCheck },
+    );
+    branches = refined.branches;
+    refinedJoints = refined.refinedJoints;
+    tipTapers = refined.tipTapers;
+    stiffnessRefinement = refined.report;
+  }
+
   // 8. Tessellate all 5 support families into a single watertight, outward-oriented Float32Array
   const mb = new MeshBuilder(Math.max(4096, trunks.length * 120 + branches.length * 60 + tips.length * 60));
   const sides = opts.cylinderSides;
@@ -2004,22 +2138,73 @@ export function generateSupports(partMesh, userOptions = {}) {
     }
   }
 
+  // Flow routes: 1D beam routes with corner fillets (pillar -> arm -> neck -> contact), built
+  // after the gross structure and stiffness refinement. Only meshing changes; the scaffold data
+  // (trunks, branches, tips) is untouched.
+  let flow = null;
+  if (opts.stiffnessRefine !== false && opts.supportFlow !== false && tipTapers) {
+    flow = buildFlowRoutes({ tips, trunks, branches, braces }, tipTapers, opts);
+    if (opts.supportSharedNeck !== false) buildSharedNecks(flow, tips, opts);
+    if (opts.supportSeamlessSplice !== false) splicePillarRoutes(flow, trunks, opts);
+  }
+
   for (let i = 0; i < trunks.length; i++) {
     const tr = trunks[i];
     const rBase = tr.diameterMm * 0.55;
     const rTop = tr.diameterMm * 0.45;
+    let zTrim = flow && flow.trunkTrim.has(tr.id) ? flow.trunkTrim.get(tr.id) : null;
+    // Even when the corner fillet is tiny, sink the shaft end below the hub so the flat top cap
+    // and hub sphere stay buried inside the flow route's downward overlap.
+    if (zTrim !== null) zTrim = Math.min(zTrim, tr.hubZ - 0.35);
+    let trimmedTop = false;
     for (let s = 0; s < tr.segments.length; s++) {
       const sg = tr.segments[s];
       const r0 = s === 0 ? rBase : tr.diameterMm * 0.5;
-      const r1 = s === tr.segments.length - 1 ? rTop : tr.diameterMm * 0.5;
-      mb.addFrustum(sg.x0, sg.y0, sg.z0, sg.x1, sg.y1, sg.z1, r0, r1, sides);
+      let r1 = s === tr.segments.length - 1 ? rTop : tr.diameterMm * 0.5;
+      let z1 = sg.z1, x1 = sg.x1, y1 = sg.y1;
+      if (zTrim !== null && s === tr.segments.length - 1 && zTrim < sg.z1 - 1e-6 && zTrim > sg.z0 + 0.05) {
+        // Shaft ends at the start of the pillar->arm corner fillet; the flow route overlaps it below.
+        const u = (zTrim - sg.z0) / Math.max(1e-9, sg.z1 - sg.z0);
+        r1 = r0 + (r1 - r0) * u;
+        z1 = zTrim;
+        x1 = sg.x0 + (sg.x1 - sg.x0) * u;
+        y1 = sg.y0 + (sg.y1 - sg.y0) * u;
+        trimmedTop = true;
+      }
+      // Trimmed shafts share the flow route's ring count so the splice ring vertices line up.
+      const shaftSides = trimmedTop && flow && flow.trunkSides && flow.trunkSides.has(tr.id) ? flow.trunkSides.get(tr.id) : sides;
+      mb.addFrustum(sg.x0, sg.y0, sg.z0, x1, y1, z1, r0, r1, shaftSides);
       if (s > 0) mb.addJointSphere(sg.x0, sg.y0, sg.z0, r0 * 1.04);
     }
-    mb.addJointSphere(tr.hubX, tr.hubY, tr.hubZ, rTop * 1.08);
+    if (!trimmedTop) mb.addJointSphere(tr.hubX, tr.hubY, tr.hubZ, rTop * 1.08);
   }
 
   for (let i = 0; i < branches.length; i++) {
     const br = branches[i];
+    if (flow && flow.consumedBranchIdx.has(i)) {
+      // absorbed into a flow route
+      if (br.refined && br.armKey !== undefined) {
+        let j = i;
+        while (j < branches.length && branches[j].refined && branches[j].armKey === br.armKey) j++;
+        i = j - 1;
+      }
+      continue;
+    }
+    if (br.refined && br.armKey !== undefined) {
+      // Refined arm: mesh all consecutive sub-segments sharing armKey as one continuous tube.
+      let j = i;
+      const pts = [[br.x0, br.y0, br.z0]], radii = [br.r0];
+      while (j < branches.length && branches[j].refined && branches[j].armKey === br.armKey) {
+        const s = branches[j];
+        pts.push([s.x1, s.y1, s.z1]);
+        radii.push(s.r1);
+        j++;
+      }
+      if (pts.length > 2) mb.addSweptTube(pts, radii, 12);
+      else mb.addFrustum(br.x0, br.y0, br.z0, br.x1, br.y1, br.z1, br.r0, br.r1, sides);
+      i = j - 1;
+      continue;
+    }
     mb.addFrustum(br.x0, br.y0, br.z0, br.x1, br.y1, br.z1, br.r0, br.r1, sides);
     if (br.kind === "blade_feed") {
       // Joint sphere at the blade anchor: the angled feed ends in a tilted cap, so on a diagonal
@@ -2029,9 +2214,26 @@ export function generateSupports(partMesh, userOptions = {}) {
     }
   }
 
+  if (flow) {
+    for (const rt of flow.routes) mb.addSweptTube(rt.pts, rt.radii, flow.sides);
+    if (flow.sharedNecks) for (const nk of flow.sharedNecks) mb.addSweptTube(nk.pts, nk.radii, flow.sides);
+    if (opts.supportCrotch !== false) {
+      flow.gussets = buildCrotchFillets(flow, opts);
+      for (const g of flow.gussets) {
+        if (opts.crotchMode === "sphere") { if (g.sphere) mb.addJointSphere(g.sphere.p[0], g.sphere.p[1], g.sphere.p[2], g.sphere.r); }
+        else mb.addSweptTube(g.pts, g.radii, 12);
+      }
+    }
+  }
+
   for (let i = 0; i < tips.length; i++) {
     const tp = tips[i];
     if (tp.trunkIds.length === 0) continue;
+    if (flow && flow.tipsRouted.has(tp.id)) {
+      // Routes already carry the late taper to the exact contact; keep the contact sphere.
+      mb.addJointSphere(tp.contactX, tp.contactY, tp.contactZ, tp.tipDiameterMm * 0.5);
+      continue;
+    }
     mb.addJointSphere(tp.neckX, tp.neckY, tp.neckZ, opts.neckDiameterMm * 0.52);
     if (tp.dimple && tp.dimpleNeckPt) {
       const rp = tp.dimplePlugRadiusMm || (tp.tipDiameterMm * 0.5);
@@ -2050,6 +2252,20 @@ export function generateSupports(partMesh, userOptions = {}) {
         rp, rp,
         Math.max(8, sides - 2)
       );
+    } else if (tipTapers && tipTapers.has(tp.id)) {
+      // Refined late taper: smooth C1 radius profile from the thick approach at the neck
+      // down to the unchanged contact radius.
+      const tt = tipTapers.get(tp.id);
+      const smp = tt.samples;
+      const lerp = (u) => [
+        tp.neckX + (tp.contactX - tp.neckX) * u,
+        tp.neckY + (tp.contactY - tp.neckY) * u,
+        tp.neckZ + (tp.contactZ - tp.neckZ) * u,
+      ];
+      const tPts = [], tR = [];
+      for (let k = 0; k < smp.length; k++) { tPts.push(lerp(smp[k].u)); tR.push(smp[k].r); }
+      mb.addSweptTube(tPts, tR, 12);
+      mb.addJointSphere(tp.contactX, tp.contactY, tp.contactZ, tp.tipDiameterMm * 0.5);
     } else {
       mb.addFrustum(
         tp.neckX, tp.neckY, tp.neckZ,
@@ -2060,6 +2276,8 @@ export function generateSupports(partMesh, userOptions = {}) {
       mb.addJointSphere(tp.contactX, tp.contactY, tp.contactZ, tp.tipDiameterMm * 0.5);
     }
   }
+
+  // (Refined swept arms are continuous tubes; no intermediate joint spheres are meshed.)
 
   for (let i = 0; i < bladeEdges.length; i++) {
     emitNotchedBladeMesh(mb, bladeEdges[i]);
@@ -2153,6 +2371,7 @@ export function generateSupports(partMesh, userOptions = {}) {
 
   return {
     positions: supportPositions,
+    stiffnessRefinement,
     printability,
     bladeAudit,
     dimpleAudit,
@@ -2244,6 +2463,13 @@ export function generateSupports(partMesh, userOptions = {}) {
       maxBranchFanout: printability.maxBranchFanout,
       printable: printability.printable,
       runtimeMs: Number(runtimeMs.toFixed(1)),
+      stiffnessRefineMs: stiffnessRefinement.enabled ? stiffnessRefinement.runtimeMs : 0,
+      sweptArmCount: stiffnessRefinement.enabled ? stiffnessRefinement.sweptArmCount : 0,
+      straightArmCount: stiffnessRefinement.enabled ? stiffnessRefinement.straightArmCount : 0,
+      partDiscontinuityCount: stiffnessRefinement.enabled ? stiffnessRefinement.partDiscontinuities.length : 0,
+      partDiscontinuityBandsMm: stiffnessRefinement.enabled
+        ? stiffnessRefinement.partDiscontinuities.map((b) => [b.zLoMm, b.zHiMm])
+        : [],
     },
   };
 }
