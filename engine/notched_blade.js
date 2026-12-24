@@ -927,8 +927,43 @@ export function detectBladeRuns(grid, rawOpts = {}, pointMinDistFn = null) {
       void bestDot;
     }
 
-    if (chain.length >= 2 && arcLen >= opts.bladeMinRunLengthMm) {
-      runs.push(simplifyRunPoints(chain, 0.20));
+    if (chain.length >= 2 && arcLen >= Math.max(opts.bladeMinRunLengthMm, 6.0)) {
+      const a0 = chain[0], b0 = chain[chain.length - 1];
+      const ldx = b0.x - a0.x, ldy = b0.y - a0.y, ldz = b0.z - a0.z;
+      const ll2 = ldx * ldx + ldy * ldy + ldz * ldz || 1;
+      let maxDev3D = 0;
+      for (let pi = 0; pi < chain.length; pi++) {
+        const pt = chain[pi];
+        const u = Math.max(0, Math.min(1, ((pt.x - a0.x) * ldx + (pt.y - a0.y) * ldy + (pt.z - a0.z) * ldz) / ll2));
+        const d = Math.hypot(pt.x - (a0.x + ldx * u), pt.y - (a0.y + ldy * u), pt.z - (a0.z + ldz * u));
+        if (d > maxDev3D) maxDev3D = d;
+      }
+      const chordLen = Math.hypot(ldx, ldy);
+      const straightRatio = chordLen / Math.max(1e-6, arcLen);
+      // Legacy bottom-chain blades apply only to straight rigid edges (matching geometric straightTol = 0.35 mm)
+      if (straightRatio >= 0.85 && maxDev3D <= 0.35) {
+        const simplified = simplifyRunPoints(chain, 0.20);
+        // Reject duplicate overlapping legacy chains (within 3.5 mm of an accepted run)
+        const dup = runs.some((ex) => {
+          if (ex.length < 2) return false;
+          let hits = 0;
+          for (let si = 0; si < simplified.length; si++) {
+            const p = simplified[si];
+            let minD = Infinity;
+            for (let ei = 1; ei < ex.length; ei++) {
+              const a = ex[ei - 1], b = ex[ei];
+              const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+              const l2 = dx * dx + dy * dy + dz * dz;
+              const u = l2 > 1e-8 ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy + (p.z - a.z) * dz) / l2)) : 0;
+              const d = Math.hypot(p.x - a.x - dx * u, p.y - a.y - dy * u, p.z - a.z - dz * u);
+              if (d < minD) minD = d;
+            }
+            if (minD < 3.5) hits++;
+          }
+          return hits >= Math.ceil(simplified.length * 0.6);
+        });
+        if (!dup) runs.push(simplified);
+      }
     }
   }
 
@@ -1740,6 +1775,7 @@ export function connectBladesWithTreeFeeds({
   trunks,
   roots,
   branches,
+  tips = [],
   bays = [],
   lattice = null,
   grid,
@@ -2047,7 +2083,13 @@ export function connectBladesWithTreeFeeds({
       const tryDedicatedPass = (allowCrossBay) => {
         const tiers = allowHalfPitch ? [fullNodes, halfNodes] : [fullNodes];
         for (let tierIdx = 0; tierIdx < tiers.length && connected.size < wantPerAnchor; tierIdx++) {
-          const nodes = tiers[tierIdx];
+          const nodes = allowCrossBay
+            ? tiers[tierIdx].slice().sort((a, b) =>
+                (countCrossBayTipCrossings(a.rx, a.ry, anc.x, anc.y, bladeBayId) -
+                 countCrossBayTipCrossings(b.rx, b.ry, anc.x, anc.y, bladeBayId)) ||
+                (a.lat - b.lat)
+              )
+            : tiers[tierIdx];
           for (let ni = 0; ni < nodes.length && connected.size < wantPerAnchor; ni++) {
             const node = nodes[ni];
             const rx = node.rx;
@@ -2179,6 +2221,100 @@ export function connectBladesWithTreeFeeds({
       tryReusePass(false);
       // Tier 2: spawn/reuse organized local blade-bay pillar with zero cross-bay XY crossings
       if (connected.size < wantPerAnchor) tryDedicatedPass(false);
+      // Tier 2.5: before accepting any cross-bay XY crossing, rebalance a full zero-crossing
+      // backbone pillar by releasing one redundant non-island tip leg (tip keeps >= 1 other trunk).
+      const tryRebalanceFullZeroCrossTrunk = () => {
+        if (!Array.isArray(tips) || !tips.length) return;
+        const tipById = new Map();
+        for (let i = 0; i < tips.length; i++) if (tips[i]) tipById.set(tips[i].id, tips[i]);
+        const cands = [];
+        for (let ti = 0; ti < trunks.length; ti++) {
+          const tr = trunks[ti];
+          if (!isPlannedBackbone(tr) || connected.has(tr.id)) continue;
+          if (getFanout(tr.id) < MAX_BRANCH_FANOUT) continue;
+          const pick = tryCommitBackboneOrExisting(tr, bl, anc, refId, false);
+          if (!pick) continue;
+          const tipIdsOnTr = trunkTipSet.get(tr.id);
+          if (!tipIdsOnTr) continue;
+          let bestTip = null;
+          let bestLen = -1;
+          for (const tId of tipIdsOnTr) {
+            const tp = tipById.get(tId);
+            if (!tp || tp.isIsland || tp.source === "mesh_minima" || tp.source === "slice_island") continue;
+            const hasOtherBranch = branches.some((eb) => eb.tipId === tId && eb.trunkId !== tr.id && eb.kind !== "blade_feed" && eb.bladeId === undefined);
+            if (!hasOtherBranch || !Array.isArray(tp.trunkIds) || tp.trunkIds.length < 2) continue;
+            let legLen = 0;
+            for (let bi2 = 0; bi2 < branches.length; bi2++) {
+              const eb = branches[bi2];
+              if (eb.trunkId === tr.id && eb.tipId === tId && eb.kind !== "blade_feed" && eb.bladeId === undefined) {
+                legLen += Math.hypot(eb.x1 - eb.x0, eb.y1 - eb.y0, eb.z1 - eb.z0);
+              }
+            }
+            if (legLen > bestLen) {
+              bestLen = legLen;
+              bestTip = tp;
+            }
+          }
+          if (!bestTip) continue;
+          const sameAncBay = ancBayId >= 0 && tr.bayId === ancBayId;
+          cands.push({ pick, bestTip, bestLen, sameAncBay });
+        }
+        cands.sort((a, b) =>
+          (a.sameAncBay === b.sameAncBay ? 0 : (a.sameAncBay ? -1 : 1)) ||
+          (b.bestLen - a.bestLen) ||
+          (a.pick.dxy - b.pick.dxy)
+        );
+        for (let ci = 0; ci < cands.length && connected.size < wantPerAnchor; ci++) {
+          const { pick, bestTip } = cands[ci];
+          const tr = pick.tr;
+          const tId = bestTip.id;
+          for (let bi2 = branches.length - 1; bi2 >= 0; bi2--) {
+            const eb = branches[bi2];
+            if (eb.trunkId === tr.id && eb.tipId === tId && eb.kind !== "blade_feed" && eb.bladeId === undefined) {
+              branches.splice(bi2, 1);
+            }
+          }
+          for (let bi2 = 0; bi2 < branches.length; bi2++) branches[bi2].id = bi2;
+          bestTip.trunkIds = bestTip.trunkIds.filter((id) => id !== tr.id);
+          if (Array.isArray(tr.tipIds)) tr.tipIds = tr.tipIds.filter((id) => id !== tId);
+          const s = trunkTipSet.get(tr.id);
+          if (s) s.delete(tId);
+          if (pick.extended) {
+            const lastSeg = tr.segments[tr.segments.length - 1];
+            tr.segments.push({
+              x0: lastSeg.x1, y0: lastSeg.y1, z0: lastSeg.z1,
+              x1: pick.att.x, y1: pick.att.y, z1: pick.att.z,
+              lengthMm: Math.max(0.05, pick.att.z - lastSeg.z1),
+              r0: trunkR * 0.9, r1: trunkR * 0.9,
+            });
+            tr.hubX = pick.att.x;
+            tr.hubY = pick.att.y;
+            tr.hubZ = pick.att.z;
+            extendedPillars++;
+          }
+          branches.push({
+            id: branches.length,
+            trunkId: tr.id,
+            tipId: refId,
+            bladeId: bl.id,
+            bayId: pick.feedBayId,
+            kind: "blade_feed",
+            reusedBackbonePillar: pick.useBackbone,
+            x0: pick.att.x, y0: pick.att.y, z0: pick.att.z,
+            x1: anc.x, y1: anc.y, z1: anc.z,
+            r0: Math.min(Math.max(0.32, branchR * 0.98), Number(tr.diameterMm || 1.2) * 0.45),
+            r1: Math.max(0.30, Math.min(branchR * 0.82, 0.40)),
+            diameterMm: branchR * 2,
+            angleDeg: Number(pick.att.deg.toFixed(1)),
+          });
+          connected.add(tr.id);
+          bladeTrunkSet.add(tr.id);
+          markFanout(tr.id, refId);
+          ancUsedBackbone = true;
+          backboneFeedBranches++;
+        }
+      };
+      if (connected.size < wantPerAnchor) tryRebalanceFullZeroCrossTrunk();
       // Tier 3: fallback allowing cross-bay XY only if zero-crossing options could not link the anchor
       if (connected.size < wantPerAnchor) tryReusePass(true);
       if (connected.size < wantPerAnchor) tryDedicatedPass(true);

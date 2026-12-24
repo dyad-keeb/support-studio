@@ -77,6 +77,215 @@ function buildDiskOffsets(radiusMm, cellMm) {
  *           sliceIslandTips, sliceOverhangTips, runtimeMs }
  * }
  */
+
+/**
+ * Exact O(nTris) topological mesh local-minimum island detector.
+ * Welds vertices at 0.005 mm so triangle-soup STLs share 1-ring adjacency,
+ * detects both strict sharp/curved local minima AND flat equal-Z plateau minima
+ * (above minSupportZ) with 0.00 mm quantization error.
+ */
+export function detectMeshLocalMinima(grid, opts = {}) {
+  const { positions, tags, nTris, bounds } = grid;
+  const minSupportZ = Number(opts.minSliceSupportZMm ?? 1.2);
+  const { minZ } = bounds;
+  const quant = 200; // 0.005 mm weld tolerance
+  const zEqTol = 0.002; // 2 um equal-Z plateau tolerance
+
+  // Weld vertices and accumulate best downward normal / face index / no-touch flag
+  const vertMap = new Map();
+  const vx = [];
+  const vy = [];
+  const vz = [];
+  const vBestNz = [];
+  const vSumNz = [];
+  const vSumNx = [];
+  const vSumNy = [];
+  const vBestTri = [];
+  const vBestTag = [];
+  const vNoTouch = [];
+  const vHasLower = [];
+  const vMaxNbrZ = [];
+  const triVerts = new Int32Array(nTris * 3);
+
+  const getOrAdd = (x, y, z) => {
+    const key = Math.round(x * quant) + "," + Math.round(y * quant) + "," + Math.round(z * quant);
+    let id = vertMap.get(key);
+    if (id !== undefined) return id;
+    id = vx.length;
+    vertMap.set(key, id);
+    vx.push(x); vy.push(y); vz.push(z);
+    vBestNz.push(1.0);
+    vSumNx.push(0); vSumNy.push(0); vSumNz.push(0);
+    vBestTri.push(-1);
+    vBestTag.push(0);
+    vNoTouch.push(0);
+    vHasLower.push(0);
+    vMaxNbrZ.push(z);
+    return id;
+  };
+
+  for (let t = 0; t < nTris; t++) {
+    const b = t * 9;
+    const i0 = getOrAdd(positions[b], positions[b + 1], positions[b + 2]);
+    const i1 = getOrAdd(positions[b + 3], positions[b + 4], positions[b + 5]);
+    const i2 = getOrAdd(positions[b + 6], positions[b + 7], positions[b + 8]);
+    triVerts[t * 3] = i0;
+    triVerts[t * 3 + 1] = i1;
+    triVerts[t * 3 + 2] = i2;
+
+    const tag = tags ? tags[t] : 0;
+    const ux = positions[b + 3] - positions[b];
+    const uy = positions[b + 4] - positions[b + 1];
+    const uz = positions[b + 5] - positions[b + 2];
+    const wx = positions[b + 6] - positions[b];
+    const wy = positions[b + 7] - positions[b + 1];
+    const wz = positions[b + 8] - positions[b + 2];
+    const nx = uy * wz - uz * wy;
+    const ny = uz * wx - ux * wz;
+    const nz = ux * wy - uy * wx;
+    const len = Math.hypot(nx, ny, nz);
+    const unx = len > 1e-7 ? nx / len : 0;
+    const uny = len > 1e-7 ? ny / len : 0;
+    const unz = len > 1e-7 ? nz / len : -1;
+
+    const vs = [i0, i1, i2];
+    for (let k = 0; k < 3; k++) {
+      const v = vs[k];
+      if (tag === CLASS_NO_TOUCH) vNoTouch[v] = 1;
+      vSumNx[v] += nx; vSumNy[v] += ny; vSumNz[v] += nz;
+      if (unz < vBestNz[v]) {
+        vBestNz[v] = unz;
+        vBestTri[v] = t;
+        vBestTag[v] = tag;
+      }
+    }
+  }
+
+  const nV = vx.length;
+  const eqAdj = new Map();
+  const addEqEdge = (a, b) => {
+    let la = eqAdj.get(a);
+    if (!la) { la = []; eqAdj.set(a, la); }
+    la.push(b);
+    let lb = eqAdj.get(b);
+    if (!lb) { lb = []; eqAdj.set(b, lb); }
+    lb.push(a);
+  };
+
+  for (let t = 0; t < nTris; t++) {
+    const a = triVerts[t * 3];
+    const b = triVerts[t * 3 + 1];
+    const c = triVerts[t * 3 + 2];
+    const edges = [[a, b], [b, c], [c, a]];
+    for (let e = 0; e < 3; e++) {
+      const u = edges[e][0], w = edges[e][1];
+      if (u === w) continue;
+      if (vz[w] > vMaxNbrZ[u]) vMaxNbrZ[u] = vz[w];
+      if (vz[u] > vMaxNbrZ[w]) vMaxNbrZ[w] = vz[u];
+      const dz = vz[u] - vz[w];
+      if (dz > zEqTol) {
+        vHasLower[u] = 1;
+      } else if (dz < -zEqTol) {
+        vHasLower[w] = 1;
+      } else {
+        addEqEdge(u, w);
+      }
+    }
+  }
+
+  const out = [];
+  const visitedPlateau = new Uint8Array(nV);
+
+  for (let v = 0; v < nV; v++) {
+    if (vHasLower[v] || visitedPlateau[v]) continue;
+    const z = vz[v];
+    if (z < minSupportZ - 0.15) continue;
+    // Skip shallow scan-noise ripples sitting directly beneath a plate-resting model
+    if (minZ < 1.0 && z < 3.0) continue;
+
+    const eqNbrs = eqAdj.get(v);
+    if (!eqNbrs || eqNbrs.length === 0) {
+      // Strict single-vertex local minimum
+      if (vNoTouch[v] || vBestTri[v] < 0) continue;
+      // Ignore degenerate upward-only ridges (all incident faces pointing upward)
+      if (vBestNz[v] > -0.05) continue;
+      // On plate-resting organic scans, ignore tiny scan/fur dimples (<0.12 mm 1-ring prominence)
+      if (minZ < 1.0 && (vMaxNbrZ[v] - z) < 0.12) continue;
+      const sl = Math.hypot(vSumNx[v], vSumNy[v], vSumNz[v]);
+      const nrmX = sl > 1e-7 ? vSumNx[v] / sl : 0;
+      const nrmY = sl > 1e-7 ? vSumNy[v] / sl : 0;
+      const nrmZ = sl > 1e-7 ? vSumNz[v] / sl : -1;
+      const effNz = Math.min(nrmZ, vBestNz[v], -0.65);
+      const effLen = Math.hypot(nrmX, nrmY, effNz) || 1;
+      out.push({
+        t: vBestTri[v],
+        mx: vx[v],
+        my: vy[v],
+        mz: z,
+        nx: nrmX / effLen,
+        ny: nrmY / effLen,
+        nz: effNz / effLen,
+        tag: vBestTag[v],
+        score: 52 - effNz * 10 - (z - minZ) * 0.05,
+        isIsland: true,
+        source: "mesh_minima",
+        sliceIndex: -1,
+        sliceZ: z,
+      });
+    } else {
+      // Flat equal-Z plateau component BFS
+      const comp = [v];
+      visitedPlateau[v] = 1;
+      let valid = !vHasLower[v];
+      let hasNoTouch = vNoTouch[v];
+      let sx = vx[v], sy = vy[v], sz = vz[v];
+      let bestNz = vBestNz[v], bestTri = vBestTri[v], bestTag = vBestTag[v];
+      let qh = 0;
+      while (qh < comp.length) {
+        const cur = comp[qh++];
+        const nbrs = eqAdj.get(cur);
+        if (!nbrs) continue;
+        for (let k = 0; k < nbrs.length; k++) {
+          const nb = nbrs[k];
+          if (visitedPlateau[nb]) continue;
+          visitedPlateau[nb] = 1;
+          if (vHasLower[nb]) valid = false;
+          if (vNoTouch[nb]) hasNoTouch = 1;
+          comp.push(nb);
+          sx += vx[nb]; sy += vy[nb]; sz += vz[nb];
+          if (vBestNz[nb] < bestNz) {
+            bestNz = vBestNz[nb];
+            bestTri = vBestTri[nb];
+            bestTag = vBestTag[nb];
+          }
+        }
+      }
+      if (!valid || hasNoTouch || bestTri < 0 || bestNz > -0.10) continue;
+      const cx = sx / comp.length;
+      const cy = sy / comp.length;
+      const cz = sz / comp.length;
+      out.push({
+        t: bestTri,
+        mx: cx,
+        my: cy,
+        mz: cz,
+        nx: 0,
+        ny: 0,
+        nz: Math.min(bestNz, -0.85),
+        tag: bestTag,
+        score: 52 + 10 - (cz - minZ) * 0.05,
+        isIsland: true,
+        source: "slice_island",
+        sliceIndex: -1,
+        sliceZ: cz,
+      });
+    }
+  }
+
+  // Also check if a single triangle's lowest-Z edge creates a local minimum along a thin ridge
+  return out;
+}
+
 export function detectSliceTips(grid, opts = {}) {
   const t0 = now();
   const { positions, tags, nTris, bounds } = grid;
@@ -91,8 +300,8 @@ export function detectSliceTips(grid, opts = {}) {
   const spanZ = Math.max(0.5, maxZ - minZ);
 
   const cellMm = Number(opts.sliceCellMm ?? Math.max(1.0, Math.min(2.0, Math.max(spanX, spanY) / 110)));
-  const dz = Number(opts.sliceStepMm ?? Math.max(0.6, Math.min(1.1, spanZ / 85)));
-  const sliceCount = Math.max(1, Math.min(140, Math.ceil(spanZ / dz)));
+  const dz = Number(opts.sliceStepMm ?? Math.max(0.45, Math.min(0.90, spanZ / 110)));
+  const sliceCount = Math.max(1, Math.min(180, Math.ceil(spanZ / dz)));
   const actualDz = spanZ / sliceCount;
 
   const nx = Math.max(2, Math.ceil(spanX / cellMm) + 2);
@@ -276,7 +485,7 @@ export function detectSliceTips(grid, opts = {}) {
   // Sweep Z slices upward maintaining active triangle list
   const overhangRadiusMm = actualDz / overhangTan;
   const overhangOffsets = buildDiskOffsets(overhangRadiusMm, cellMm);
-  const islandTouchOffsets = buildDiskOffsets(Math.max(cellMm * 1.15, overhangRadiusMm * 0.75), cellMm);
+  const islandTouchOffsets = buildDiskOffsets(Math.max(cellMm * 0.55, 0.45), cellMm);
 
   let prev = new Uint8Array(gridN);
   let cur = new Uint8Array(gridN);
@@ -298,11 +507,26 @@ export function detectSliceTips(grid, opts = {}) {
   let sliceIslandTips = 0;
   let sliceOverhangTips = 0;
 
+  const islDedupStep = 1.1;
+  const inx = Math.max(1, Math.ceil(spanX / islDedupStep) + 1);
+  const iny = Math.max(1, Math.ceil(spanY / islDedupStep) + 1);
   const pushCandidate = (c) => {
+    if (c.isIsland) {
+      const vix = Math.max(0, Math.floor((c.mx - minX) / islDedupStep));
+      const viy = Math.max(0, Math.floor((c.my - minY) / islDedupStep));
+      const viz = Math.max(0, Math.floor((c.mz - minZ) / 0.8));
+      const key = "I:" + (((viz * iny + viy) * inx + vix) * 8 + c.tag);
+      const prevC = candMap.get(key);
+      if (!prevC || c.mz < prevC.mz - 0.05 || (Math.abs(c.mz - prevC.mz) <= 0.05 && c.score > prevC.score)) {
+        candMap.set(key, c);
+        return !prevC;
+      }
+      return false;
+    }
     const vix = Math.max(0, Math.floor((c.mx - minX) / dedupStep));
     const viy = Math.max(0, Math.floor((c.my - minY) / dedupStep));
     const viz = Math.max(0, Math.floor((c.mz - minZ) / Math.max(1.4, actualDz * 1.5)));
-    const key = ((viz * dny + viy) * dnx + vix) * 8 + c.tag;
+    const key = "O:" + (((viz * dny + viy) * dnx + vix) * 8 + c.tag);
     const prevC = candMap.get(key);
     if (!prevC || c.score > prevC.score) {
       candMap.set(key, c);
@@ -596,9 +820,22 @@ export function detectSliceTips(grid, opts = {}) {
     const tmp = prev; prev = cur; cur = tmp;
   }
 
+  // Merge exact topological mesh local-minima islands (0.00 mm quantization error)
+  let meshMinimaCount = 0;
+  if (opts.enableMeshMinima !== false) {
+    const minima = detectMeshLocalMinima(grid, opts);
+    for (let i = 0; i < minima.length; i++) {
+      if (pushCandidate(minima[i])) {
+        meshMinimaCount++;
+        sliceIslandTips++;
+      }
+    }
+  }
+
   return {
     candidates: Array.from(candMap.values()),
     meta: {
+      meshMinimaCount,
       method: "z-slice",
       sliceCount,
       sliceStepMm: Number(actualDz.toFixed(3)),

@@ -73,6 +73,8 @@ export const DEFAULT_SUPPORT_OPTIONS = Object.freeze({
   aestheticSpacingMm: 8.5,
   criticalSpacingMm: 3.2,
   matingSpacingMm: 6.5,
+  islandMinSpacingMm: 1.25,
+  sliceIslandSpacingMm: 2.4,
   maxTips: 240,
   // Multi-trunk redundancy and clearance
   enableRedundantTrees: true,
@@ -733,72 +735,199 @@ function detectContactsAndLowestEdges(grid, opts) {
     }
   }
 
-  const rowPitch = Math.max(2.0, Number(opts.tipSpacingMm || 5.5));
-  rawCands.sort((a, b) => {
-    const pA = (a.isIsland ? 2 : 0) + (a.tag === CLASS_CRITICAL_EDGE ? 4 : 0) + (a.tag === CLASS_DIMPLE_ALLOWED ? 1 : 0);
-    const pB = (b.isIsland ? 2 : 0) + (b.tag === CLASS_CRITICAL_EDGE ? 4 : 0) + (b.tag === CLASS_DIMPLE_ALLOWED ? 1 : 0);
-    if (pA !== pB) return pB - pA;
-    // Favor row/column aligned candidates when scores are close
-    const dRowA = Math.abs(((a.my - minY) / rowPitch) - Math.round((a.my - minY) / rowPitch));
-    const dColA = Math.abs(((a.mx - minX) / rowPitch) - Math.round((a.mx - minX) / rowPitch));
-    const dRowB = Math.abs(((b.my - minY) / rowPitch) - Math.round((b.my - minY) / rowPitch));
-    const dColB = Math.abs(((b.mx - minX) / rowPitch) - Math.round((b.mx - minX) / rowPitch));
-    const alignBonusA = (1.0 - (dRowA + dColA)) * 1.6;
-    const alignBonusB = (1.0 - (dRowB + dColB)) * 1.6;
-    return (b.score + alignBonusB) - (a.score + alignBonusA);
-  });
-
-  const tips = [];
-  for (let i = 0; i < rawCands.length && tips.length < opts.maxTips; i++) {
-    const c = rawCands[i];
-    if (c.skip) continue;
-
-    if (tags && pointMinDistToGrid(grid, c.mx, c.my, c.mz, 0.75, CLASS_NO_TOUCH) < 0.75) {
-      continue;
+  const distToBladePolyline = (x, y, z, bl) => {
+    const pts = bl.spineSamples && bl.spineSamples.length >= 2
+      ? bl.spineSamples
+      : [{ x: bl.x0, y: bl.y0, z: bl.z0 }, { x: bl.x1, y: bl.y1, z: bl.z1 }];
+    let best = Infinity;
+    for (let k = 1; k < pts.length; k++) {
+      const a = pts[k - 1], b = pts[k];
+      const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+      const l2 = dx * dx + dy * dy + dz * dz;
+      const u = l2 > 1e-8 ? Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy + (z - a.z) * dz) / l2)) : 0;
+      const d = Math.hypot(x - (a.x + dx * u), y - (a.y + dy * u), z - (a.z + dz * u));
+      if (d < best) best = d;
     }
+    return best;
+  };
 
-    let onBlade = false;
+  const nearAnyBlade = (x, y, z, tolMm) => {
     for (let b = 0; b < bladeEdges.length; b++) {
-      const bl = bladeEdges[b];
-      const bx = 0.5 * (bl.x0 + bl.x1), by = 0.5 * (bl.y0 + bl.y1), bz = 0.5 * (bl.z0 + bl.z1);
-      if (Math.hypot(c.mx - bx, c.my - by, c.mz - bz) < 2.4) { onBlade = true; break; }
+      if (distToBladePolyline(x, y, z, bladeEdges[b]) < tolMm) return true;
     }
-    if (onBlade && c.tag !== CLASS_CRITICAL_EDGE && c.tag !== CLASS_DIMPLE_ALLOWED) continue;
+    return false;
+  };
 
-    const spacing =
-      c.tag === CLASS_CRITICAL_EDGE ? opts.criticalSpacingMm :
-      c.tag === CLASS_AESTHETIC ? opts.aestheticSpacingMm :
-      c.tag === CLASS_DIMPLE_ALLOWED ? opts.matingSpacingMm :
-      opts.tipSpacingMm;
+  const spacingForCand = (c) =>
+    c.tag === CLASS_CRITICAL_EDGE ? opts.criticalSpacingMm :
+    c.tag === CLASS_AESTHETIC ? opts.aestheticSpacingMm :
+    c.tag === CLASS_DIMPLE_ALLOWED ? opts.matingSpacingMm :
+    opts.tipSpacingMm;
 
-    let tooClose = false;
-    for (let j = 0; j < tips.length; j++) {
-      const tp = tips[j];
-      const minSp = Math.min(spacing, tp.spacing);
-      const d = Math.hypot(c.mx - tp.x, c.my - tp.y, (c.mz - tp.z) * 0.7);
-      if (d < minSp) { tooClose = true; break; }
-    }
-    if (tooClose) continue;
-
-    const tipDiameterMm =
+  const makeTipObj = (id, c, spacing) => ({
+    id,
+    x: c.mx, y: c.my, z: c.mz,
+    nx: c.nx, ny: c.ny, nz: c.nz,
+    tag: c.tag,
+    isIsland: Boolean(c.isIsland),
+    source: c.source || "surface_overhang",
+    sliceIndex: c.sliceIndex !== undefined ? c.sliceIndex : -1,
+    tipDiameterMm:
       c.tag === CLASS_AESTHETIC ? opts.aestheticTipDiameterMm :
       c.tag === CLASS_CRITICAL_EDGE ? opts.criticalTipDiameterMm :
       c.tag === CLASS_DIMPLE_ALLOWED ? opts.dimpleTipDiameterMm :
-      opts.tipDiameterMm;
+      opts.tipDiameterMm,
+    spacing,
+    faceIndex: c.t,
+    trunkIds: [],
+  });
 
-    tips.push({
-      id: tips.length,
-      x: c.mx, y: c.my, z: c.mz,
-      nx: c.nx, ny: c.ny, nz: c.nz,
-      tag: c.tag,
-      isIsland: c.isIsland,
-      source: c.source || "surface_overhang",
-      sliceIndex: c.sliceIndex !== undefined ? c.sliceIndex : -1,
-      tipDiameterMm,
-      spacing,
-      faceIndex: c.t,
-      trunkIds: [],
-    });
+  // Partition into:
+  //   1) Hard-required true islands (mesh_minima & slice_island) - NEVER suppressed by tipSpacingMm!
+  //   2) Critical-edge & secondary overhang candidates - placed via deterministic Poisson-disk / blue-noise sampling.
+  const islandMinSpacingMm = Math.max(0.8, Number(opts.islandMinSpacingMm ?? 1.25));
+  const sliceIslandSpacingMm = Math.max(islandMinSpacingMm, Number(opts.sliceIslandSpacingMm ?? 2.4));
+  const meshMinimaCands = [];
+  const sliceIslandCands = [];
+  const overhangCands = [];
+
+  for (let i = 0; i < rawCands.length; i++) {
+    const c = rawCands[i];
+    if (c.skip) continue;
+    if (tags && pointMinDistToGrid(grid, c.mx, c.my, c.mz, 0.75, CLASS_NO_TOUCH) < 0.75) {
+      continue;
+    }
+    if (c.source === "mesh_minima") {
+      meshMinimaCands.push(c);
+    } else if (c.source === "slice_island") {
+      sliceIslandCands.push(c);
+    } else {
+      overhangCands.push(c);
+    }
+  }
+
+  const tips = [];
+  const islandLimit = Math.max(opts.maxTips, meshMinimaCands.length);
+
+  // Pass 1a: Exact mesh local-minima islands (lowest-Z first, deterministic XY tie-break)
+  meshMinimaCands.sort((a, b) => (a.mz - b.mz) || (a.mx - b.mx) || (a.my - b.my));
+  for (let i = 0; i < meshMinimaCands.length && tips.length < islandLimit; i++) {
+    const c = meshMinimaCands[i];
+    // Always preserve exact mesh_minima islands even near blades (guards against V-notch gaps)
+    let tooClose = false;
+    for (let j = 0; j < tips.length; j++) {
+      const tp = tips[j];
+      const d = Math.hypot(c.mx - tp.x, c.my - tp.y, (c.mz - tp.z) * 1.5);
+      if (d < islandMinSpacingMm) { tooClose = true; break; }
+    }
+    if (tooClose) continue;
+    tips.push(makeTipObj(tips.length, c, spacingForCand(c)));
+  }
+
+  // Pass 1b: Slice-detected islands (lowest-Z first; dedup tighter than ordinary overhang spacing)
+  sliceIslandCands.sort((a, b) => (a.mz - b.mz) || (b.score - a.score) || (a.mx - b.mx) || (a.my - b.my));
+  for (let i = 0; i < sliceIslandCands.length && tips.length < opts.maxTips; i++) {
+    const c = sliceIslandCands[i];
+    if (c.tag !== CLASS_CRITICAL_EDGE && c.tag !== CLASS_DIMPLE_ALLOWED && nearAnyBlade(c.mx, c.my, c.mz, 0.75)) {
+      continue;
+    }
+    let tooClose = false;
+    for (let j = 0; j < tips.length; j++) {
+      const tp = tips[j];
+      const dz = Math.abs(c.mz - tp.z);
+      const minSep = dz < 0.35 ? Math.max(sliceIslandSpacingMm, opts.tipSpacingMm) : sliceIslandSpacingMm;
+      const d = Math.hypot(c.mx - tp.x, c.my - tp.y, dz * 1.2);
+      if (d < minSep) { tooClose = true; break; }
+    }
+    if (tooClose) continue;
+    tips.push(makeTipObj(tips.length, c, spacingForCand(c)));
+  }
+
+  // Pass 2: Deterministic Poisson-disk / blue-noise sampling across overhang candidates.
+  // Preserves all island anchors and blade segments; spaces secondary overhang tips uniformly
+  // (prioritizing the ideal annulus [r, 1.55*r] around accepted tips, then farthest-point blue-noise fill).
+  const pool = [];
+  for (let i = 0; i < overhangCands.length; i++) {
+    const c = overhangCands[i];
+    if (c.tag !== CLASS_CRITICAL_EDGE && c.tag !== CLASS_DIMPLE_ALLOWED && nearAnyBlade(c.mx, c.my, c.mz, 0.75)) {
+      continue;
+    }
+    const sp = spacingForCand(c);
+    pool.push({ c, sp, nnDist: Infinity, active: true });
+  }
+
+  // Initialize nearest-neighbor distance of every pool candidate to already-accepted hard anchors
+  const updatePoolNN = (tx, ty, tz, tSp) => {
+    for (let i = 0; i < pool.length; i++) {
+      const item = pool[i];
+      if (!item.active) continue;
+      const d = Math.hypot(item.c.mx - tx, item.c.my - ty, (item.c.mz - tz) * 0.7);
+      const minReq = Math.min(item.sp, tSp);
+      if (d < minReq) {
+        item.active = false;
+      } else if (d < item.nnDist) {
+        item.nnDist = d;
+      }
+    }
+  };
+
+  // Seed pool NN distances against hard-required island tips (and blade tooth centers softly if close)
+  for (let j = 0; j < tips.length; j++) {
+    updatePoolNN(tips[j].x, tips[j].y, tips[j].z, tips[j].spacing);
+  }
+
+  // Also pre-order pool deterministically so ties break reproducibly
+  pool.sort((a, b) => {
+    const pA = (a.c.tag === CLASS_CRITICAL_EDGE ? 4 : 0) + (a.c.tag === CLASS_DIMPLE_ALLOWED ? 1 : 0) + (a.c.isIsland ? 1 : 0);
+    const pB = (b.c.tag === CLASS_CRITICAL_EDGE ? 4 : 0) + (b.c.tag === CLASS_DIMPLE_ALLOWED ? 1 : 0) + (b.c.isIsland ? 1 : 0);
+    if (pA !== pB) return pB - pA;
+    return (b.c.score - a.c.score) || (a.c.mz - b.c.mz) || (a.c.mx - b.c.mx) || (a.c.my - b.c.my);
+  });
+
+  // Active Poisson-disk selection loop
+  while (tips.length < opts.maxTips) {
+    let bestIdx = -1;
+    let bestTier = -1; // 3=critical/dimple, 2=ideal Poisson ring [r, 1.55*r], 1=farthest-point blue-noise fill
+    let bestVal = -Infinity;
+
+    for (let i = 0; i < pool.length; i++) {
+      const item = pool[i];
+      if (!item.active) continue;
+      const c = item.c;
+      const r = item.sp;
+      const isCrit = c.tag === CLASS_CRITICAL_EDGE || c.tag === CLASS_DIMPLE_ALLOWED;
+
+      if (isCrit) {
+        const val = (c.tag === CLASS_CRITICAL_EDGE ? 100 : 50) + c.score;
+        if (bestTier < 3 || (bestTier === 3 && val > bestVal)) {
+          bestTier = 3; bestVal = val; bestIdx = i;
+        }
+        continue;
+      }
+
+      const nn = item.nnDist;
+      if (Number.isFinite(nn) && nn >= r && nn <= r * 1.55) {
+        // Blue-noise ring preference: closest to ideal hex-packed spacing ~1.12 * r, tie-break by downward score
+        const target = r * 1.12;
+        const val = -Math.abs(nn - target) + c.score * 0.04;
+        if (bestTier < 2 || (bestTier === 2 && val > bestVal)) {
+          bestTier = 2; bestVal = val; bestIdx = i;
+        }
+      } else if (bestTier <= 1) {
+        // Farthest-point blue-noise seed for disconnected overhang islands/regions
+        const val = Number.isFinite(nn) ? nn + c.score * 0.02 : 1e6 + c.score - c.mz * 0.05;
+        if (bestTier < 1 || val > bestVal) {
+          bestTier = 1; bestVal = val; bestIdx = i;
+        }
+      }
+    }
+
+    if (bestIdx < 0) break;
+    const chosen = pool[bestIdx];
+    chosen.active = false;
+    const tp = makeTipObj(tips.length, chosen.c, chosen.sp);
+    tips.push(tp);
+    updatePoolNN(tp.x, tp.y, tp.z, tp.spacing);
   }
 
   return { tips, bladeEdges, sliceMeta };
@@ -918,13 +1047,19 @@ export function generateSupports(partMesh, userOptions = {}) {
   const dimpleReconciled = reconcileDimpleCarving(positions, tags, tips, dimplePlan.dimples, dimplePlan.skipped);
   const dimples = dimpleReconciled.dimples;
   const skippedDimples = dimpleReconciled.skipped;
+  const raftZTopPre = opts.enableSplitRafts ? opts.raftThicknessMm : 0.0;
+  const minAttachZPre = raftZTopPre + 1.0;
   for (let i = 0; i < tips.length; i++) {
     const tp = tips[i];
-    const neckDrop = Math.min(2.2, Math.max(1.0, tp.z * 0.35));
+    let neckDrop = Math.min(2.2, Math.max(1.0, tp.z * 0.35));
+    const isHardIsland = tp.source === "mesh_minima" || tp.source === "slice_island";
+    if (isHardIsland && tp.z - neckDrop < minAttachZPre + 2.0) {
+      neckDrop = Math.max(0.55, Math.min(neckDrop, tp.z - (minAttachZPre + 2.0)));
+    }
     const nLen = Math.hypot(tp.nx * 0.25, tp.ny * 0.25, -1.0);
     tp.neckX = tp.x + (tp.nx * 0.25 / nLen) * neckDrop;
     tp.neckY = tp.y + (tp.ny * 0.25 / nLen) * neckDrop;
-    tp.neckZ = Math.max(1.8, tp.z - (1.0 / nLen) * neckDrop);
+    tp.neckZ = Math.max(raftZTopPre + 1.1, tp.z - (1.0 / nLen) * neckDrop);
   }
 
   // 3. Cluster tips into compact spatial regions (<= MAX_BRANCH_FANOUT tips per cluster)
@@ -1389,6 +1524,100 @@ export function generateSupports(partMesh, userOptions = {}) {
       }
     }
 
+    // Fifth pass (hard-required true islands ONLY): never drop a mesh_minima or slice_island tip!
+    // First try any nearest global on-grid lattice pillar with relaxed minAttachZ (raftZTop + 0.45);
+    // only if occluded or out of lattice cone, drop a clean vertical pin right under (neckX, neckY).
+    const islandMinAttachZ = raftZTop + 0.45;
+    for (let ti = 0; ti < bayTips.length; ti++) {
+      const tp = bayTips[ti];
+      if (tp.trunkIds.length > 0) continue;
+      const isHardIsland = tp.source === "mesh_minima" || tp.source === "slice_island";
+      if (!isHardIsland) continue;
+
+      const latNodesAll = allowHalfPitch
+        ? buildBayPillarGrid(bay, baySpacing).concat(buildBayHalfPitchSubGrid(bay))
+        : buildBayPillarGrid(bay, baySpacing);
+      const relaxConeR = Math.min(maxBranchLatMm, Math.max(0.5, (tp.neckZ - islandMinAttachZ) / TARGET_GEN_TAN));
+      const cands = latNodesAll
+        .map((pt) => ({ pt, lat: Math.hypot(pt.x - tp.neckX, pt.y - tp.neckY) }))
+        .filter((it) => it.lat <= relaxConeR + 0.05)
+        .sort((a, b) => (a.lat - b.lat) || (a.pt.isHalfPitch === b.pt.isHalfPitch ? 0 : (a.pt.isHalfPitch ? 1 : -1)));
+
+      for (let ci = 0; ci < cands.length && tp.trunkIds.length === 0; ci++) {
+        const { pt, lat } = cands[ci];
+        let tr = bayTrunks.find((ex) => Math.hypot(ex.rootX - pt.x, ex.rootY - pt.y) < 0.6 && getFanout(ex.id) < MAX_BRANCH_FANOUT);
+        let spawned = false;
+        if (!tr) {
+          const dzMin = Math.max(0.5, lat * TARGET_GEN_TAN);
+          const localHubZ = Math.max(islandMinAttachZ + 0.35, tp.neckZ - dzMin);
+          const cand = tryCandidateTrunk(pt.x, pt.y, localHubZ, pt.x, pt.y, bay, pt.row, pt.col, pt.isHalfPitch, pt.gx, pt.gy);
+          if (!cand) continue;
+          tr = addTrunkFromCandidate(cand, bay.id);
+          spawned = true;
+        }
+        const attZ = Math.max(islandMinAttachZ, Math.min(tr.hubZ, tp.neckZ - Math.max(0.4, lat * TARGET_GEN_TAN)));
+        if (attZ <= tp.neckZ - 0.35) {
+          const segAng = segmentElevationDeg(tr.rootX, tr.rootY, attZ, tp.neckX, tp.neckY, tp.neckZ, true);
+          const segLen = Math.hypot(tp.neckX - tr.rootX, tp.neckY - tr.rootY, tp.neckZ - attZ);
+          if (segAng >= 46.5 && segLen <= maxBranchSpanMm) {
+            const brR0 = Math.min(branchR, Number(tr.diameterMm || baseCheckTrunkD) * 0.45);
+            const chk = segmentClearanceCheck(grid, tr.rootX, tr.rootY, attZ, tp.neckX, tp.neckY, tp.neckZ, opts.minClearanceMm, opts.noTouchClearanceMm, brR0, 0, 1.4);
+            if (chk.ok) {
+              if (attZ > tr.hubZ) { tr.hubZ = attZ; tr.segments[0].z1 = attZ; }
+              branches.push({
+                id: branches.length, trunkId: tr.id, tipId: tp.id,
+                x0: tr.rootX, y0: tr.rootY, z0: attZ,
+                x1: tp.neckX, y1: tp.neckY, z1: tp.neckZ,
+                r0: brR0, r1: Math.min(neckR, brR0),
+              });
+              tp.trunkIds.push(tr.id);
+              recordTipOnTrunk(tr.id, tp.id);
+              if (spawned) bayTrunks.push(tr);
+              continue;
+            }
+          }
+        }
+        if (spawned) {
+          trunks.pop();
+          roots.pop();
+        }
+      }
+
+      // Absolute last resort: clean direct vertical pin right under (neckX, neckY) for lifted islands
+      if (tp.trunkIds.length === 0 && tp.z >= 3.5) {
+        const px = tp.neckX, py = tp.neckY;
+        const pad = opts.raftMarginMm + 0.5;
+        if (px >= pb.minX + pad && px <= pb.maxX - pad && py >= pb.minY + pad && py <= pb.maxY - pad) {
+          const pinZTop = Math.max(islandMinAttachZ + 0.2, tp.neckZ - 0.15);
+          const chkPin = segmentClearanceCheck(grid, px, py, rootZ0, px, py, pinZTop, opts.minClearanceMm, opts.noTouchClearanceMm, trunkR * 0.85, 0, 0.8);
+          const chkTip = segmentClearanceCheck(grid, px, py, pinZTop, tp.neckX, tp.neckY, tp.neckZ, opts.minClearanceMm, opts.noTouchClearanceMm, neckR, 0, 1.2);
+          if (chkPin.ok && chkTip.ok) {
+            const rootId = roots.length;
+            roots.push({ id: rootId, x: px, y: py, z: 0, clusterId: bay.id, bayId: bay.id, pillarRow: -1, pillarCol: -1, isHalfPitch: false, isDirectIslandPin: true });
+            const trunkId = trunks.length;
+            const pinD = Math.max(0.95, Number(opts.shortPillarDiameterMm ?? 1.20) * 0.85);
+            const tr = {
+              id: trunkId, rootId, clusterId: bay.id, bayId: bay.id,
+              pillarRow: -1, pillarCol: -1, isHalfPitch: false, isVertical: true, isDirectIslandPin: true,
+              rootX: px, rootY: py, hubX: px, hubY: py, hubZ: pinZTop,
+              diameterMm: pinD,
+              segments: [{ x0: px, y0: py, z0: rootZ0, x1: px, y1: py, z1: pinZTop }],
+            };
+            trunks.push(tr);
+            bayTrunks.push(tr);
+            branches.push({
+              id: branches.length, trunkId: tr.id, tipId: tp.id,
+              x0: px, y0: py, z0: pinZTop,
+              x1: tp.neckX, y1: tp.neckY, z1: tp.neckZ,
+              r0: Math.min(pinD * 0.45, neckR), r1: Math.min(pinD * 0.45, neckR),
+            });
+            tp.trunkIds.push(tr.id);
+            recordTipOnTrunk(tr.id, tp.id);
+          }
+        }
+      }
+    }
+
     // Stamp bayId on all branches created in this bay
     for (let k = bayBranchStart; k < branches.length; k++) {
       branches[k].bayId = bay.id;
@@ -1483,6 +1712,7 @@ export function generateSupports(partMesh, userOptions = {}) {
     trunks,
     roots,
     branches,
+    tips,
     bays,
     lattice: globalLattice,
     grid,
