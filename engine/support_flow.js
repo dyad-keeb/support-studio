@@ -698,3 +698,299 @@ function radiusAtS(route, cum, s) {
   const t = (s - cum[i - 1]) / Math.max(1e-12, cum[i] - cum[i - 1]);
   return R[i - 1] + (R[i] - R[i - 1]) * t;
 }
+
+// ------------------------------------------------------------------ elliptical arm sections
+// Equal-resin vertical-plane elliptical cross sections on the arm span of each flow route.
+// alpha(s) = a/b morphs from 1.0 (circular) at the pillar splice bend up to the target aspect
+// over ~2.5 mm, holds, and returns to 1.0 before the neck / shared Y-neck merge. Equal area:
+// a = r*sqrt(alpha) along the vertical-plane normal, b = r/sqrt(alpha) along the lateral axis.
+export const ARM_SECTION_DEFAULTS = Object.freeze({
+  armSectionAspect: 1.4,
+  armSectionMorphMm: 2.5,
+  armSectionFullMorphArmMm: 5.0,
+  armSectionSpliceGuardMm: 0.6,
+  armSectionNeckGuardMm: 0.4,
+});
+
+const easeC2 = (u) => { u = Math.max(0, Math.min(1, u)); return u * u * u * (u * (6 * u - 15) + 10); };
+
+function stationTangent(P, i) {
+  const a = P[Math.max(0, i - 1)], b = P[Math.min(P.length - 1, i + 1)];
+  return unit(sub(b, a));
+}
+
+function pointSegDist3(p, a, b) {
+  const ab = sub(b, a);
+  const L2 = dot(ab, ab);
+  const t = L2 > 1e-12 ? Math.max(0, Math.min(1, dot(sub(p, a), ab) / L2)) : 0;
+  return dist(p, add(a, mul(ab, t)));
+}
+
+export function applyEllipticalArmSections(flow, options = {}) {
+  const o = { ...ARM_SECTION_DEFAULTS, ...options };
+  const target = Math.max(1.0, Number(o.armSectionAspect ?? 1.4));
+  const Lm = Math.max(0.5, Number(o.armSectionMorphMm ?? 2.5));
+  const routes = flow.routes || [];
+  const byTip = new Map();
+  for (const r of routes) {
+    if (!byTip.has(r.tipId)) byTip.set(r.tipId, []);
+    byTip.get(r.tipId).push(r);
+  }
+  const summary = {
+    armSectionAspect: target,
+    armSectionMorphMm: Lm,
+    ellipticalArmCount: 0,
+    peakAspectMax: 1,
+    arms: [],
+  };
+  for (const rt of routes) {
+    const P = rt.pts, R = rt.radii, n = P.length;
+    const aspect = new Array(n).fill(1);
+    rt.aspect = aspect;
+    rt.armSection = null;
+    if (n < 3 || target <= 1.0001) continue;
+    const cum = cumLen(P);
+    const T = P.map((_, i) => stationTangent(P, i));
+    const elev = T.map((t) => Math.atan2(t[2], Math.hypot(t[0], t[1])) / DEG);
+    let iA = 0;
+    while (iA < n - 1 && elev[iA] >= 80) iA++;
+    const N = rt.neck;
+    let iN = n - 1;
+    for (let i = Math.max(iA, Math.floor(n * 0.25)); i < n; i++) {
+      if (dist(P[i], N) < 0.15) { iN = i; break; }
+    }
+    const sibs = (byTip.get(rt.tipId) || []).filter((q) => q !== rt);
+    let sMerge = Infinity;
+    if (sibs.length) {
+      for (let i = iA; i <= iN; i++) {
+        for (const q of sibs) {
+          const QP = q.crotchPts || q.pts;
+          let dm = Infinity;
+          for (let k = 1; k < QP.length; k++) dm = Math.min(dm, pointSegDist3(P[i], QP[k - 1], QP[k]));
+          if (dm < R[i] + 0.12) { sMerge = cum[i]; break; }
+        }
+        if (Number.isFinite(sMerge)) break;
+      }
+    }
+    const s0 = cum[iA] + o.armSectionSpliceGuardMm;
+    let s1 = cum[iN] - o.armSectionNeckGuardMm;
+    if (Number.isFinite(sMerge)) s1 = Math.min(s1, sMerge - 0.3);
+    const armLen = s1 - s0;
+    if (armLen < 0.8) continue;
+    const shortScale = Math.min(1, armLen / o.armSectionFullMorphArmMm);
+    const peak = 1 + (target - 1) * shortScale;
+    const LmEff = Math.min(Lm, Math.max(0.4, 0.5 * armLen));
+    let peakUsed = 1;
+    for (let i = 0; i < n; i++) {
+      const s = cum[i];
+      let w = Math.min(easeC2((s - s0) / LmEff), easeC2((s1 - s) / LmEff));
+      const h = Math.hypot(T[i][0], T[i][1]);
+      w *= easeC2((h - 0.12) / 0.23);
+      aspect[i] = 1 + (peak - 1) * Math.max(0, w);
+      peakUsed = Math.max(peakUsed, aspect[i]);
+    }
+    // Sharp plan-view turns (for example where a route hooks back into a shared Y-neck) flip the
+    // lateral axis between stations, so an elliptical ring there can twist and leave a shallow
+    // underside facet. Keep the section circular through any turn above 40 deg in plan, with a
+    // short smooth recovery on both sides.
+    if (peakUsed > 1.001) {
+      const turn = new Array(n).fill(0);
+      for (let i = 1; i < n - 1; i++) {
+        const ax = P[i][0] - P[i - 1][0], ay = P[i][1] - P[i - 1][1];
+        const bx = P[i + 1][0] - P[i][0], by = P[i + 1][1] - P[i][1];
+        const la = Math.hypot(ax, ay), lb = Math.hypot(bx, by);
+        if (la < 1e-4 || lb < 1e-4) continue;
+        turn[i] = Math.acos(Math.max(-1, Math.min(1, (ax * bx + ay * by) / (la * lb)))) / DEG;
+      }
+      const rec = 0.8;
+      for (let j = 1; j < n - 1; j++) {
+        if (turn[j] <= 40) continue;
+        for (let i = 0; i < n; i++) {
+          const d = Math.abs(cum[i] - cum[j]);
+          const keep = easeC2((d - 0.15) / rec);
+          aspect[i] = 1 + (aspect[i] - 1) * keep;
+        }
+      }
+      peakUsed = 1;
+      for (let i = 0; i < n; i++) peakUsed = Math.max(peakUsed, aspect[i]);
+    }
+    // Underside-overhang guard: track the exact lowest point of each section ring and require the
+    // underside ridge between consecutive stations to climb at >= 45 deg wherever the circular
+    // section did. Where the elliptical ridge climbs shallower, pull alpha down at the station
+    // whose taller section lowers the ridge, then limit the alpha slope so the profile stays smooth.
+    if (o.armSectionOverhangGuard !== false && peakUsed > 1.001) {
+      const botPt = (i, al) => {
+        const t = T[i];
+        let lat = cross(t, [0, 0, 1]);
+        const hl = len(lat);
+        if (hl < 1e-6 || !(al > 1.0001)) {
+          const zp = [-t[0] * t[2], -t[1] * t[2], 1 - t[2] * t[2]];
+          const l = len(zp);
+          if (l < 1e-9) return [P[i][0], P[i][1], P[i][2] - R[i]];
+          return [P[i][0] - (R[i] * zp[0]) / l, P[i][1] - (R[i] * zp[1]) / l, P[i][2] - (R[i] * zp[2]) / l];
+        }
+        lat = mul(lat, 1 / hl);
+        const m = cross(lat, t);
+        const aa = R[i] * Math.sqrt(al);
+        const sg = m[2] >= 0 ? -1 : 1;
+        return [P[i][0] + sg * aa * m[0], P[i][1] + sg * aa * m[1], P[i][2] + sg * aa * m[2]];
+      };
+      const ridgeSlope = (B0, B1) => {
+        const dh = Math.hypot(B1[0] - B0[0], B1[1] - B0[1]);
+        if (dh < 1e-6) return 90;
+        return Math.atan2(B1[2] - B0[2], dh) / DEG;
+      };
+      const circB = P.map((_, i) => botPt(i, 1));
+      const segOk = (i0, i1, a0, a1) => {
+        // segment from station i0 to i1 (route runs upward from pillar toward tip)
+        if (Math.abs(T[i0][2]) >= 0.985 && Math.abs(T[i1][2]) >= 0.985) return true;
+        const cb = ridgeSlope(circB[i0], circB[i1]);
+        const eb = ridgeSlope(botPt(i0, a0), botPt(i1, a1));
+        const limit = Math.min(45.0, cb) - 0.05;
+        return eb >= limit || cb < -45; // descending circular ridge: not an upward arm underside
+      };
+      for (let pass = 0; pass < 8; pass++) {
+        let changed = false;
+        for (let i = 1; i < n; i++) {
+          if (aspect[i] <= 1.0001 && aspect[i - 1] <= 1.0001) continue;
+          if (segOk(i - 1, i, aspect[i - 1], aspect[i])) continue;
+          // lower whichever end is taller; try the later station first when it is rising
+          const order = aspect[i] >= aspect[i - 1] ? [i, i - 1] : [i - 1, i];
+          for (const j of order) {
+            if (aspect[j] <= 1.0001) continue;
+            const other = j === i ? i - 1 : i;
+            const trial = (aj) => (j === i ? segOk(i - 1, i, aspect[i - 1], aj) : segOk(i - 1, i, aj, aspect[i]));
+            if (!trial(1)) { if (aspect[j] > 1) { aspect[j] = 1; changed = true; } if (segOk(i - 1, i, aspect[i - 1], aspect[i])) break; continue; }
+            let lo = 1, hi = aspect[j];
+            for (let k = 0; k < 20; k++) {
+              const mid = 0.5 * (lo + hi);
+              if (trial(mid)) lo = mid; else hi = mid;
+            }
+            if (lo < aspect[j] - 1e-5) { aspect[j] = lo; changed = true; }
+            break;
+          }
+          void 0;
+        }
+        if (!changed) break;
+      }
+      // Smooth alpha so local clamping cannot leave kinks: limit rises of alpha along s using the
+      // slope of the original smooth morph (plus a small allowance).
+      const maxRise = 0.55; // alpha per mm
+      for (let q = 0; q < 3; q++) {
+        for (let i = 1; i < n; i++) {
+          const ds = Math.max(1e-6, cum[i] - cum[i - 1]);
+          if (aspect[i] > aspect[i - 1] + maxRise * ds) aspect[i] = aspect[i - 1] + maxRise * ds;
+        }
+        for (let i = n - 2; i >= 0; i--) {
+          const ds = Math.max(1e-6, cum[i + 1] - cum[i]);
+          if (aspect[i] > aspect[i + 1] + maxRise * ds) aspect[i] = aspect[i + 1] + maxRise * ds;
+        }
+      }
+      peakUsed = 1;
+      for (let i = 0; i < n; i++) peakUsed = Math.max(peakUsed, aspect[i]);
+    }
+    if (peakUsed <= 1.001) { rt.armSection = null; continue; }
+    if (rt.armSection) rt.armSection.peakAspect = peakUsed;
+    if (peakUsed <= 1.001) continue;
+    rt.armSection = { s0, s1, armLenMm: armLen, peakAspect: peakUsed, iA, iN, merged: Number.isFinite(sMerge) };
+    summary.ellipticalArmCount++;
+    summary.peakAspectMax = Math.max(summary.peakAspectMax, peakUsed);
+  }
+  flow.armSections = summary;
+  return summary;
+}
+
+// Directional 1D beam sweep of one route: tip compliance and peak arm-body stress for unit
+// vertical (-Z) and lateral loads, circular vs. the route's elliptical sections.
+export function analyzeRouteSections(rt, E = 650) {
+  const P = rt.pts, R = rt.radii, n = P.length;
+  const asp = rt.aspect || new Array(n).fill(1);
+  const cum = cumLen(P);
+  const L = cum[n - 1];
+  const T = P.map((_, i) => stationTangent(P, i));
+  let lx = 0, ly = 0;
+  for (let i = 0; i < n; i++) { lx += -T[i][1]; ly += T[i][0]; }
+  const ll = Math.hypot(lx, ly) || 1; lx /= ll; ly /= ll;
+  const tip = P[n - 1];
+  const loads = { v: [0, 0, -1], l: [lx, ly, 0], c: [0.12 * lx, 0.12 * ly, -1] };
+  const res = { circ: {}, ell: {} };
+  for (const mode of ["circ", "ell"]) {
+    for (const [nm, F] of Object.entries(loads)) {
+      let dfl = 0, pk = 0;
+      for (let i = 0; i < n; i++) {
+        const t = T[i];
+        const ds = 0.5 * ((i > 0 ? cum[i] - cum[i - 1] : 0) + (i < n - 1 ? cum[i + 1] - cum[i] : 0));
+        const d = sub(tip, P[i]);
+        const M = cross(d, F);
+        const Nax = dot(F, t);
+        let lat = cross(t, [0, 0, 1]);
+        const hl = len(lat);
+        lat = hl > 1e-6 ? mul(lat, 1 / hl) : [1, 0, 0];
+        const vAx = cross(lat, t);
+        const al = mode === "ell" ? asp[i] : 1;
+        const r = R[i];
+        const Ic = (Math.PI * Math.pow(r, 4)) / 4;
+        const Iv = Ic * al, Il = Ic / al;
+        const Sc = Ic / r;
+        const Sv = Sc * Math.sqrt(al), Sl = Sc / Math.sqrt(al);
+        const A = Math.PI * r * r;
+        const Mlat = dot(M, lat);
+        const Mv = dot(M, vAx);
+        dfl += ds * ((Mlat * Mlat) / (E * Iv) + (Mv * Mv) / (E * Il) + (Nax * Nax) / (E * A));
+        if (L - cum[i] > 2.2 && cum[i] > 0.5) {
+          const sg = Math.abs(Mlat) / Sv + Math.abs(Mv) / Sl + Math.abs(Nax) / A;
+          pk = Math.max(pk, sg);
+        }
+      }
+      res[mode][nm] = { dfl, pk };
+    }
+  }
+  let minW = Infinity, maxA = 1;
+  for (let i = 0; i < n; i++) {
+    if (asp[i] > 1.02) minW = Math.min(minW, (2 * R[i]) / Math.sqrt(asp[i]));
+    maxA = Math.max(maxA, asp[i]);
+  }
+  // Section properties at the station with the peak aspect on the arm body, plus a transition
+  // stress-concentration proxy from the steepest change of the vertical semi-axis a(s) = r*sqrt(alpha)
+  // through the morph zones (same fillet-shoulder proxy used by the stiffness refiner).
+  let iPk = 0;
+  for (let i = 0; i < n; i++) if (asp[i] > asp[iPk]) iPk = i;
+  const rPk = R[iPk], aPk = Math.max(1, asp[iPk]);
+  const IcPk = (Math.PI * Math.pow(rPk, 4)) / 4, ScPk = IcPk / rPk;
+  const ktProxy = (semi) => {
+    let kt = 1;
+    for (let i = 1; i < n; i++) {
+      if (L - cum[i] < 1.2) continue;
+      const ds = Math.max(1e-9, cum[i] - cum[i - 1]);
+      const d = Math.abs(semi(i) - semi(i - 1)) / ds;
+      const k = 1 + 0.6 * Math.pow(Math.max(0, 2 * d), 0.7) * Math.sqrt(Math.max(semi(i), semi(i - 1)) / Math.max(0.05, Math.min(semi(i), semi(i - 1)))) / 2;
+      kt = Math.max(kt, k);
+    }
+    return kt;
+  };
+  const ktCirc = ktProxy((i) => R[i]);
+  const ktEll = ktProxy((i) => R[i] * Math.sqrt(Math.max(1, asp[i])));
+  const section = {
+    radiusMm: rPk,
+    aspect: aPk,
+    IvMm4: IcPk * aPk,
+    IlMm4: IcPk / aPk,
+    SvMm3: ScPk * Math.sqrt(aPk),
+    SlMm3: ScPk / Math.sqrt(aPk),
+    IcMm4: IcPk,
+    ScMm3: ScPk,
+    transitionKt: ktEll,
+    circularTransitionKt: ktCirc,
+    transitionKtRatio: ktEll / Math.max(1e-9, ktCirc),
+  };
+  return {
+    vertStiffRatio: res.circ.v.dfl / Math.max(1e-12, res.ell.v.dfl),
+    latDeflRatio: res.ell.l.dfl / Math.max(1e-12, res.circ.l.dfl),
+    vertDeflRatio: res.ell.v.dfl / Math.max(1e-12, res.circ.v.dfl),
+    stressMarginRatio: res.circ.c.pk / Math.max(1e-12, res.ell.c.pk),
+    latStressRatio: res.ell.l.pk / Math.max(1e-12, res.circ.l.pk),
+    minWidthMm: minW,
+    peakAspect: maxA,
+    section,
+  };
+}

@@ -287,5 +287,148 @@ check("part_discontinuities_flagged_in_metadata_on_real_parts",
   check("refined_output_deterministic", eq);
 }
 
+// ------------------------------------------------------------------ 6. Equal-resin 1.4:1 vertical-plane elliptical arms
+{
+  const { computeContactStiffness, normalizeResinParams } = await import(path.join(webRoot, "engine/support_mechanics.js"));
+  const { runMonteCarloSim } = await import(path.join(webRoot, "engine/monte_carlo.js"));
+  const meshVol = (p) => { let v = 0; for (let i = 0; i < p.length; i += 9) {
+    v += p[i] * (p[i + 4] * p[i + 8] - p[i + 5] * p[i + 7]) - p[i + 1] * (p[i + 3] * p[i + 8] - p[i + 5] * p[i + 6]) + p[i + 2] * (p[i + 3] * p[i + 7] - p[i + 4] * p[i + 6]); } return v / 6; };
+  const sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const unit3 = (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+  // Exact lowest point of a section ring (circular when alpha = 1).
+  const bottomPt = (P, R, asp, T, i) => {
+    const t = T[i];
+    let lat = cross3(t, [0, 0, 1]);
+    const hl = Math.hypot(lat[0], lat[1]);
+    const al = asp ? asp[i] : 1;
+    if (hl < 1e-6 || !(al > 1.0001)) {
+      const zp = [-t[0] * t[2], -t[1] * t[2], 1 - t[2] * t[2]];
+      const l = Math.hypot(zp[0], zp[1], zp[2]);
+      if (l < 1e-9) return [P[i][0], P[i][1], P[i][2] - R[i]];
+      return [P[i][0] - R[i] * zp[0] / l, P[i][1] - R[i] * zp[1] / l, P[i][2] - R[i] * zp[2] / l];
+    }
+    lat = lat.map((x) => x / hl);
+    const m = cross3(lat, t);
+    const aa = R[i] * Math.sqrt(al);
+    const sg = m[2] >= 0 ? -1 : 1;
+    return [P[i][0] + sg * aa * m[0], P[i][1] + sg * aa * m[1], P[i][2] + sg * aa * m[2]];
+  };
+  const circ = {}, ell = {};
+  for (const k of Object.keys(parts)) {
+    circ[k] = generateSupports({ positions: parts[k] }, { armSectionAspect: 1.0 });
+    ell[k] = ref[k];
+  }
+  const keys = Object.keys(parts);
+  check("elliptical_arms_default_aspect_1_4_and_circular_toggle",
+    keys.every((k) => ell[k].stiffnessRefinement.armSectionAspect === 1.4 && ell[k].stiffnessRefinement.ellipticalArmCount > 0 &&
+      circ[k].stiffnessRefinement.ellipticalArmCount === 0 && circ[k].flowRoutes.every((rt) => !rt.aspect || rt.aspect.every((x) => x === 1))),
+    keys.map((k) => k + ":" + ell[k].stiffnessRefinement.ellipticalArmCount).join(" "));
+  const volRows = keys.map((k) => [k, meshVol(circ[k].positions), meshVol(ell[k].positions)]);
+  check("elliptical_arms_equal_resin_volume", volRows.every(([, vb, va]) => Math.abs(va / vb - 1) < 0.005),
+    volRows.map(([k, vb, va]) => k + " " + (vb / 1000).toFixed(3) + "->" + (va / 1000).toFixed(3) + " cm3 (" + ((va / vb - 1) * 100).toFixed(2) + "%)").join("; "));
+  let areaOk = true, endOk = true, peakOk = true, minW = Infinity;
+  for (const k of keys) {
+    for (const rt of ell[k].flowRoutes) {
+      if (!rt.aspect) continue;
+      const n = rt.pts.length;
+      for (let i = 0; i < n; i++) {
+        const al = rt.aspect[i];
+        const a = rt.radii[i] * Math.sqrt(al), b = rt.radii[i] / Math.sqrt(al);
+        if (Math.abs((a * b) / (rt.radii[i] * rt.radii[i]) - 1) > 1e-9) areaOk = false;
+        if (al > 1.02) minW = Math.min(minW, 2 * b);
+      }
+      if (rt.aspect[0] !== 1 || rt.aspect[n - 1] !== 1) endOk = false;
+      if (rt.armSection) {
+        const { iA, iN } = rt.armSection;
+        if (rt.aspect[iA] > 1.0001) endOk = false;
+        for (let i = iN; i < n; i++) if (rt.aspect[i] > 1.0001) endOk = false;
+        if (rt.armSection.peakAspect > 1.4 + 1e-6) peakOk = false;
+      }
+    }
+  }
+  check("elliptical_arms_equal_area_sections", areaOk);
+  check("elliptical_arms_circular_at_pillar_splice_and_neck_tip", endOk);
+  check("elliptical_arms_peak_aspect_at_most_1_4", peakOk);
+  check("elliptical_arms_min_width_at_least_0_55mm", minW >= 0.55, "minWidth=" + minW.toFixed(3) + " mm");
+  const sig = (res) => JSON.stringify({
+    trunks: res.trunks.map((t) => [t.rootX, t.rootY, t.topZ, t.diameterMm]),
+    braces: res.braces.map((b) => [b.x0, b.y0, b.z0, b.x1, b.y1, b.z1, b.diameterMm ?? b.r]),
+    rafts: res.rafts.map((r) => r.hull),
+    blades: res.blades.map((b) => [b.x0, b.y0, b.x1, b.y1]),
+    tips: res.tips.map((t) => [t.id, t.x, t.y, t.z, t.tipDiameterMm]),
+  });
+  check("elliptical_arms_leave_pillars_braces_rafts_blades_tips_unchanged", keys.every((k) => sig(circ[k]) === sig(ell[k])));
+  check("elliptical_arms_route_centerlines_and_radii_unchanged", keys.every((k) =>
+    JSON.stringify(circ[k].flowRoutes.map((rt) => [rt.pts, rt.radii])) === JSON.stringify(ell[k].flowRoutes.map((rt) => [rt.pts, rt.radii]))));
+  const tOh = Date.now();
+  const ohRows = [];
+  let ohOk = true;
+  for (const k of keys) {
+    let newBelow = 0, minEll = 90, segs = 0;
+    const ra = ell[k].flowRoutes, rb = circ[k].flowRoutes;
+    for (let q = 0; q < ra.length; q++) {
+      const rt = ra[q];
+      if (!rt.armSection) continue;
+      const P = rt.pts, n = P.length;
+      const T = P.map((_, i) => unit3(sub3(P[Math.min(n - 1, i + 1)], P[Math.max(0, i - 1)])));
+      const Ba = P.map((_, i) => bottomPt(P, rt.radii, rt.aspect, T, i));
+      const Bb = P.map((_, i) => bottomPt(P, rb[q].radii, null, T, i));
+      const { iA, iN } = rt.armSection;
+      for (let i = Math.max(0, iA - 1); i < Math.min(n - 1, iN + 1); i++) {
+        if (Math.abs(T[i][2]) >= 0.985 && Math.abs(T[i + 1][2]) >= 0.985) continue;
+        if (!(rt.aspect[i] > 1.0001 || rt.aspect[i + 1] > 1.0001)) continue;
+        const slope = (B) => { const d = sub3(B[i + 1], B[i]); const dh = Math.hypot(d[0], d[1]); return dh < 1e-6 ? 90 : Math.atan2(d[2], dh) / DEG; };
+        const sa = slope(Ba), sb = slope(Bb);
+        segs++;
+        minEll = Math.min(minEll, sa);
+        if (sa < 44.95 && sa < sb - 0.05) newBelow++;
+      }
+    }
+    // Segments already below 45 deg on the circular baseline (buried splice transitions) are allowed
+    // as long as the elliptical section does not make them shallower.
+    if (newBelow > 0) ohOk = false;
+    ohRows.push(k + ": min " + minEll.toFixed(2) + " deg, newBelow " + newBelow + ", segs " + segs);
+  }
+  const ohMs = Date.now() - tOh;
+  check("elliptical_arms_underside_morph_slope_at_least_45deg", ohOk && ohMs < 5000, ohRows.join("; ") + "; check " + ohMs + " ms");
+  const resin = normalizeResinParams({});
+  let dirOk = true, compatOk = true, nDir = 0;
+  for (const k of keys) {
+    const pc = circ[k].peelContacts, pa = ell[k].peelContacts;
+    if (pc.some((c) => c.armSectionDirectional)) compatOk = false;
+    for (let i = 0; i < pa.length; i++) {
+      const kb = computeContactStiffness(pc[i], resin), ka = computeContactStiffness(pa[i], resin);
+      if (!pa[i].armSectionDirectional) {
+        if (kb.kAxial !== ka.kAxial || kb.kLat !== ka.kLat || ka.directional) compatOk = false;
+        continue;
+      }
+      const d = pa[i].armSectionDirectional;
+      if (!(d.verticalStiffnessRatio > 1.0001)) continue;
+      nDir++;
+      if (!(ka.kAxial >= kb.kAxial && ka.kLat < kb.kLat && ka.directional && ka.directional.IvMm4 > ka.directional.IlMm4 &&
+        ka.directional.SvMm3 > ka.directional.SlMm3 && ka.directional.transitionKtRatio > 0)) dirOk = false;
+    }
+  }
+  const plain = computeContactStiffness({ kind: "tip", tipDiameterMm: 0.35, neckDiameterMm: 1.0, trunkDiameterMm: 2.0, heightMm: 20, lateralOffsetMm: 2, trunkCount: 1 }, resin);
+  check("directional_mechanics_vertical_gain_and_lateral_tradeoff", dirOk && nDir > 0, "directional contacts=" + nDir);
+  check("directional_mechanics_backward_compatible_without_metadata", compatOk && !plain.directional && plain.kAxial > 0);
+  {
+    const k = "latch";
+    const m1 = runMonteCarloSim({ partPositions: parts[k], supportPositions: ell[k].positions, plan: ell[k], trialCount: 40, preset: "typical" });
+    const m2 = runMonteCarloSim({ partPositions: parts[k], supportPositions: ell[k].positions, plan: ell[k], trialCount: 40, preset: "typical" });
+    const m0 = runMonteCarloSim({ partPositions: parts[k], supportPositions: circ[k].positions, contacts: circ[k].peelContacts, trialCount: 40, preset: "typical" });
+    check("directional_monte_carlo_deterministic_with_plan", JSON.stringify(m1.marginDistribution) === JSON.stringify(m2.marginDistribution),
+      "p50 circular=" + m0.marginDistribution.p50 + " elliptical=" + m1.marginDistribution.p50);
+  }
+  for (const k of keys) {
+    const g = runClearanceGate({ positions: parts[k] }, ell[k], {});
+    const gb = runClearanceGate({ positions: parts[k] }, circ[k], {});
+    check("elliptical_arms_watertight_zero_collisions_" + k,
+      g.metrics.watertight && g.metrics.clearanceCollisions === 0 && g.metrics.clearanceNearMisses === 0 && g.verdict === gb.verdict,
+      "verdict=" + g.verdict + " watertight=" + g.metrics.watertight + " coll=" + g.metrics.clearanceCollisions + " near=" + g.metrics.clearanceNearMisses);
+  }
+}
+
 console.log("SUMMARY: " + pass + " PASS, " + fail + " FAIL");
 process.exit(fail ? 1 : 0);

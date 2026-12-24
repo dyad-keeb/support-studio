@@ -118,7 +118,7 @@ export function computeContactStiffness(contact, resin) {
   const kAxial = 1.0 / Math.max(cAxial + cBend, 1e-9);
   const kLat = (3.0 * E * iTrunk * trunkCount) / Math.pow(lUnbraced, 3);
 
-  return {
+  const out = {
     kind,
     areaTip,
     areaNeck,
@@ -131,6 +131,35 @@ export function computeContactStiffness(contact, resin) {
     wallMm,
     trunkCount,
   };
+
+  // Optional directional arm-section properties (vertical-plane elliptical arms). Plans without
+  // this metadata take exactly the circular path above.
+  const dir = contact.armSectionDirectional || contact.directionalArmSection || null;
+  if (dir && typeof dir === "object") {
+    const vRatio = Math.max(0.05, Number(dir.verticalStiffnessRatio ?? 1));
+    const lDefl = Math.max(0.05, Number(dir.lateralDeflectionRatio ?? 1));
+    const sRatio = Math.max(0.05, Number(dir.stressMarginRatio ?? 1));
+    const lStress = Math.max(0.05, Number(dir.lateralStressRatio ?? 1));
+    const ktRatio = Math.max(0.2, Number(dir.transitionKtRatio ?? 1));
+    // Vertical-plane cantilever bending compliance scales with 1 / I_v: rescale the bending part.
+    const cBendV = cBend / vRatio;
+    out.kAxial = 1.0 / Math.max(cAxial + cBendV, 1e-9);
+    // Lateral-plane compliance uses I_l (sideways trade-off of a vertical-plane ellipse).
+    out.kLat = kLat / lDefl;
+    out.directional = {
+      IvMm4: Number(dir.IvMm4 ?? iNeck * vRatio),
+      IlMm4: Number(dir.IlMm4 ?? iNeck / lDefl),
+      SvMm3: Number(dir.SvMm3 ?? sNeck * sRatio),
+      SlMm3: Number(dir.SlMm3 ?? sNeck / lStress),
+      verticalStiffnessRatio: vRatio,
+      lateralStiffnessRatio: 1 / lDefl,
+      sNeckVertical: sNeck * sRatio,
+      sNeckLateral: sNeck / lStress,
+      transitionKtRatio: ktRatio,
+      azimuthRad: Number(dir.azimuthRad ?? 0),
+    };
+  }
+  return out;
 }
 
 /**
@@ -360,8 +389,18 @@ export function evaluateLayerMechanics(layer, membrane, grid, contacts, contactS
     const tipM = sigmaTip > 1e-9 ? (resin.tipTearStrengthMpa / sigmaTip) : 99.0;
 
     // Mode 2a: Tall / off-axis neck bending + combined stress
-    const mNeck = fz * st.eEff + fLat * Math.min(st.lUnbraced, 12.0) * (st.trunkCount >= 2 ? 0.25 : 1.0);
-    const sigmaNeck = (fz / Math.max(st.areaNeck, 1e-6)) + (mNeck / Math.max(st.sNeck, 1e-6));
+    const mNeckVert = fz * st.eEff;
+    const mNeckLat = fLat * Math.min(st.lUnbraced, 12.0) * (st.trunkCount >= 2 ? 0.25 : 1.0);
+    const mNeck = mNeckVert + mNeckLat;
+    let sigmaNeck = (fz / Math.max(st.areaNeck, 1e-6)) + (mNeck / Math.max(st.sNeck, 1e-6));
+    if (st.directional) {
+      // Vertical-plane bending uses S_v with the morph transition K_t on the peak stress;
+      // lateral bending uses S_l.
+      const d = st.directional;
+      sigmaNeck = (fz / Math.max(st.areaNeck, 1e-6)) +
+        (d.transitionKtRatio * mNeckVert) / Math.max(d.sNeckVertical, 1e-6) +
+        mNeckLat / Math.max(d.sNeckLateral, 1e-6);
+    }
     const neckM = sigmaNeck > 1e-9 ? (resin.tipTearStrengthMpa / sigmaNeck) : 99.0;
 
     // Mode 2b: Tip axial deflection under peel load (delta = Fz / k_z)

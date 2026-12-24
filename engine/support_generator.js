@@ -60,6 +60,8 @@ import {
   buildCrotchFillets,
   splicePillarRoutes,
   buildSharedNecks,
+  applyEllipticalArmSections,
+  analyzeRouteSections,
 } from "./support_flow.js";
 
 // support_generator.js - Phase 3a Parametric Special Support Library
@@ -313,6 +315,127 @@ class MeshBuilder {
       // Bottom cap (outward -t0)
       this.addTri(b0[0], b0[1], b0[2], RX[0][j], RY[0][j], RZ[0][j], RX[0][k], RY[0][k], RZ[0][k]);
       // Top cap (outward +t_{n-1})
+      this.addTri(b1[0], b1[1], b1[2], RX[e][k], RY[e][k], RZ[e][k], RX[e][j], RY[e][j], RZ[e][j]);
+    }
+  }
+
+  // Elliptical-section sweep for flow routes: same parallel-transport frames, ring count and caps
+  // as addSweptTube, but each ring point is placed on the equal-area ellipse with semi-axis
+  // r*sqrt(alpha) along the vertical-plane normal and r/sqrt(alpha) along the lateral axis
+  // (t x z). Stations with alpha = 1 reproduce addSweptTube exactly (same vertices).
+  addSweptEllipse(pts, radii, aspects, sides = 16) {
+    if (!aspects || aspects.every((a) => !(a > 1.0001))) return this.addSweptTube(pts, radii, sides);
+    const P = [], R = [], AL = [];
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      if (P.length && Math.hypot(p[0] - P[P.length - 1][0], p[1] - P[P.length - 1][1], p[2] - P[P.length - 1][2]) < 1e-5) {
+        R[R.length - 1] = radii[i];
+        AL[AL.length - 1] = aspects[i];
+        continue;
+      }
+      P.push([p[0], p[1], p[2]]);
+      R.push(radii[i]);
+      AL.push(aspects[i] > 1 ? aspects[i] : 1);
+    }
+    const n = P.length;
+    if (n < 3) return this.addSweptTube(pts, radii, sides);
+    const unit = (x, y, z) => { const l = Math.hypot(x, y, z) || 1; return [x / l, y / l, z / l]; };
+    const seg = [];
+    for (let i = 0; i < n - 1; i++) seg.push(unit(P[i + 1][0] - P[i][0], P[i + 1][1] - P[i][1], P[i + 1][2] - P[i][2]));
+    const T = new Array(n);
+    T[0] = seg[0];
+    T[n - 1] = seg[n - 2];
+    for (let i = 1; i < n - 1; i++) {
+      const a = seg[i - 1], b = seg[i];
+      const sx = a[0] + b[0], sy = a[1] + b[1], sz = a[2] + b[2];
+      T[i] = Math.hypot(sx, sy, sz) < 1e-6 ? b : unit(sx, sy, sz);
+    }
+    const U = new Array(n), V = new Array(n);
+    {
+      const [wx, wy, wz] = T[0];
+      let ux, uy, uz;
+      if (Math.abs(wz) < 0.9) {
+        const inv = 1 / Math.hypot(-wy, wx);
+        ux = -wy * inv; uy = wx * inv; uz = 0;
+      } else {
+        const inv = 1 / Math.hypot(wz, -wy);
+        ux = 0; uy = wz * inv; uz = -wy * inv;
+      }
+      U[0] = [ux, uy, uz];
+      V[0] = [wy * uz - wz * uy, wz * ux - wx * uz, wx * uy - wy * ux];
+    }
+    for (let i = 1; i < n; i++) {
+      const a = T[i - 1], b = T[i], u = U[i - 1];
+      const kx = a[1] * b[2] - a[2] * b[1], ky = a[2] * b[0] - a[0] * b[2], kz = a[0] * b[1] - a[1] * b[2];
+      const sn = Math.hypot(kx, ky, kz);
+      const cs = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+      let rx = u[0], ry = u[1], rz = u[2];
+      if (sn > 1e-12) {
+        const ax = kx / sn, ay = ky / sn, az = kz / sn;
+        const c = cs, s = sn;
+        const cx = ay * u[2] - az * u[1], cy = az * u[0] - ax * u[2], cz = ax * u[1] - ay * u[0];
+        const d = (ax * u[0] + ay * u[1] + az * u[2]) * (1 - c);
+        rx = u[0] * c + cx * s + ax * d;
+        ry = u[1] * c + cy * s + ay * d;
+        rz = u[2] * c + cz * s + az * d;
+      } else if (cs < 0) {
+        rx = -u[0]; ry = -u[1]; rz = -u[2];
+      }
+      const d2 = rx * b[0] + ry * b[1] + rz * b[2];
+      rx -= d2 * b[0]; ry -= d2 * b[1]; rz -= d2 * b[2];
+      let l = Math.hypot(rx, ry, rz);
+      if (l < 1e-8) {
+        if (Math.abs(b[2]) < 0.9) { rx = -b[1]; ry = b[0]; rz = 0; } else { rx = 0; ry = b[2]; rz = -b[1]; }
+        l = Math.hypot(rx, ry, rz);
+      }
+      U[i] = [rx / l, ry / l, rz / l];
+      const uu = U[i];
+      V[i] = [b[1] * uu[2] - b[2] * uu[1], b[2] * uu[0] - b[0] * uu[2], b[0] * uu[1] - b[1] * uu[0]];
+    }
+    const RX = [], RY = [], RZ = [];
+    for (let i = 0; i < n; i++) {
+      const rr = Math.max(1e-4, R[i]);
+      const al = AL[i];
+      const u = U[i], v = V[i], p = P[i], t = T[i];
+      const xs = new Float64Array(sides), ys = new Float64Array(sides), zs = new Float64Array(sides);
+      // lateral axis l = t x z (horizontal), vertical-plane normal m = l x t
+      let lx = -t[1], ly = t[0], lz = 0;
+      const hl = Math.hypot(lx, ly);
+      const elliptical = al > 1.0001 && hl > 1e-6;
+      if (elliptical) { lx /= hl; ly /= hl; }
+      const mx = ly * t[2] - lz * t[1], my = lz * t[0] - lx * t[2], mz = lx * t[1] - ly * t[0];
+      const sa = Math.sqrt(al), sb = 1 / sa;
+      for (let k = 0; k < sides; k++) {
+        const ang = (k * 2 * Math.PI) / sides;
+        const c = Math.cos(ang), s = Math.sin(ang);
+        let dx = c * u[0] + s * v[0];
+        let dy = c * u[1] + s * v[1];
+        let dz = c * u[2] + s * v[2];
+        if (elliptical) {
+          const dl = dx * lx + dy * ly + dz * lz;
+          const dm = dx * mx + dy * my + dz * mz;
+          dx = sb * dl * lx + sa * dm * mx;
+          dy = sb * dl * ly + sa * dm * my;
+          dz = sb * dl * lz + sa * dm * mz;
+        }
+        xs[k] = p[0] + rr * dx;
+        ys[k] = p[1] + rr * dy;
+        zs[k] = Math.max(0, p[2] + rr * dz);
+      }
+      RX.push(xs); RY.push(ys); RZ.push(zs);
+    }
+    this._ensure((n - 1) * sides * 2 + sides * 2);
+    for (let i = 0; i < n - 1; i++) {
+      for (let k = 0; k < sides; k++) {
+        const j = (k + 1) % sides;
+        this.addTri(RX[i][k], RY[i][k], RZ[i][k], RX[i][j], RY[i][j], RZ[i][j], RX[i + 1][j], RY[i + 1][j], RZ[i + 1][j]);
+        this.addTri(RX[i][k], RY[i][k], RZ[i][k], RX[i + 1][j], RY[i + 1][j], RZ[i + 1][j], RX[i + 1][k], RY[i + 1][k], RZ[i + 1][k]);
+      }
+    }
+    const b0 = P[0], b1 = P[n - 1], e = n - 1;
+    for (let k = 0; k < sides; k++) {
+      const j = (k + 1) % sides;
+      this.addTri(b0[0], b0[1], b0[2], RX[0][j], RY[0][j], RZ[0][j], RX[0][k], RY[0][k], RZ[0][k]);
       this.addTri(b1[0], b1[1], b1[2], RX[e][k], RY[e][k], RZ[e][k], RX[e][j], RY[e][j], RZ[e][j]);
     }
   }
@@ -2147,6 +2270,68 @@ export function generateSupports(partMesh, userOptions = {}) {
     if (opts.supportSharedNeck !== false) buildSharedNecks(flow, tips, opts);
     if (opts.supportSeamlessSplice !== false) splicePillarRoutes(flow, trunks, opts);
   }
+  if (flow) applyEllipticalArmSections(flow, opts);
+  if (flow && stiffnessRefinement && stiffnessRefinement.enabled) {
+    const sec = flow.armSections || { armSectionAspect: 1, ellipticalArmCount: 0 };
+    let minW = Infinity, sv = 0, ss = 0, sl = 0, nm = 0;
+    const armRows = [];
+    for (const rt of flow.routes) {
+      if (!rt.aspect) continue;
+      const m = analyzeRouteSections(rt);
+      if (Number.isFinite(m.minWidthMm)) minW = Math.min(minW, m.minWidthMm);
+      if (rt.armSection) {
+        sv += m.vertStiffRatio; ss += m.stressMarginRatio; sl += m.latDeflRatio; nm++;
+        armRows.push({
+          tipId: rt.tipId, trunkId: rt.trunkId,
+          armLenMm: Number(rt.armSection.armLenMm.toFixed(2)),
+          peakAspect: Number(rt.armSection.peakAspect.toFixed(3)),
+          minWidthMm: Number(m.minWidthMm.toFixed(3)),
+          verticalStiffnessRatio: Number(m.vertStiffRatio.toFixed(4)),
+          stressMarginRatio: Number(m.stressMarginRatio.toFixed(4)),
+          lateralDeflectionRatio: Number(m.latDeflRatio.toFixed(4)),
+        });
+      }
+    }
+    stiffnessRefinement.armSectionAspect = sec.armSectionAspect;
+    stiffnessRefinement.ellipticalArmCount = sec.ellipticalArmCount;
+    stiffnessRefinement.minArmWidthMm = Number.isFinite(minW) ? Number(minW.toFixed(3)) : null;
+    stiffnessRefinement.meanVerticalStiffnessGain = nm ? Number((sv / nm - 1).toFixed(4)) : 0;
+    stiffnessRefinement.meanStressMarginGain = nm ? Number((ss / nm - 1).toFixed(4)) : 0;
+    stiffnessRefinement.meanLateralDeflectionChange = nm ? Number((sl / nm - 1).toFixed(4)) : 0;
+    stiffnessRefinement.armSections = armRows;
+    stiffnessRefinement.directionalMechanics = {
+      routes: flow.routes.filter((rt) => rt.aspect).map((rt) => {
+        const m = analyzeRouteSections(rt);
+        const P = rt.pts;
+        let az = 0;
+        for (let i = 1; i < P.length; i++) {
+          const dx = P[i][0] - P[i - 1][0], dy = P[i][1] - P[i - 1][1];
+          if (Math.hypot(dx, dy) > 0.2) { az = Math.atan2(dy, dx); break; }
+        }
+        return {
+          tipId: rt.tipId,
+          trunkId: rt.trunkId,
+          neck: rt.neck,
+          azimuthRad: az,
+          verticalStiffnessRatio: m.vertStiffRatio,
+          lateralDeflectionRatio: m.latDeflRatio,
+          stressMarginRatio: m.stressMarginRatio,
+          lateralStressRatio: m.latStressRatio,
+          peakAspect: m.peakAspect,
+          IvMm4: m.section.IvMm4,
+          IlMm4: m.section.IlMm4,
+          SvMm3: m.section.SvMm3,
+          SlMm3: m.section.SlMm3,
+          IvRatio: m.section.aspect,
+          IlRatio: 1 / m.section.aspect,
+          SvRatio: Math.sqrt(m.section.aspect),
+          SlRatio: 1 / Math.sqrt(m.section.aspect),
+          transitionKt: m.section.transitionKt,
+          transitionKtRatio: m.section.transitionKtRatio,
+        };
+      }),
+    };
+  }
 
   for (let i = 0; i < trunks.length; i++) {
     const tr = trunks[i];
@@ -2215,7 +2400,10 @@ export function generateSupports(partMesh, userOptions = {}) {
   }
 
   if (flow) {
-    for (const rt of flow.routes) mb.addSweptTube(rt.pts, rt.radii, flow.sides);
+    for (const rt of flow.routes) {
+      if (rt.aspect) mb.addSweptEllipse(rt.pts, rt.radii, rt.aspect, flow.sides);
+      else mb.addSweptTube(rt.pts, rt.radii, flow.sides);
+    }
     if (flow.sharedNecks) for (const nk of flow.sharedNecks) mb.addSweptTube(nk.pts, nk.radii, flow.sides);
     if (opts.supportCrotch !== false) {
       flow.gussets = buildCrotchFillets(flow, opts);
@@ -2327,6 +2515,35 @@ export function generateSupports(partMesh, userOptions = {}) {
       braceSpacingMm: opts.enableCrossBracing ? opts.braceSpacingZMm : 0,
     });
   }
+  // Directional arm-section properties per tip contact (only when elliptical arms are active),
+  // so support mechanics and Monte Carlo can model the vertical gain and the sideways trade-off.
+  if (flow && stiffnessRefinement && stiffnessRefinement.directionalMechanics &&
+      Number(stiffnessRefinement.armSectionAspect ?? 1) > 1.0001 && stiffnessRefinement.ellipticalArmCount > 0) {
+    const byTip = new Map();
+    for (const row of stiffnessRefinement.directionalMechanics.routes) {
+      if (!byTip.has(row.tipId)) byTip.set(row.tipId, []);
+      byTip.get(row.tipId).push(row);
+    }
+    for (let i = 0; i < connectedTips.length && i < peelContacts.length; i++) {
+      const rows = byTip.get(connectedTips[i].id);
+      if (!rows || !rows.length) continue;
+      const mean = (f) => rows.reduce((acc, r) => acc + f(r), 0) / rows.length;
+      peelContacts[i].armSectionDirectional = {
+        IvMm4: mean((r) => r.IvMm4),
+        IlMm4: mean((r) => r.IlMm4),
+        SvMm3: mean((r) => r.SvMm3),
+        SlMm3: mean((r) => r.SlMm3),
+        verticalStiffnessRatio: mean((r) => r.verticalStiffnessRatio),
+        lateralDeflectionRatio: mean((r) => r.lateralDeflectionRatio),
+        stressMarginRatio: mean((r) => r.stressMarginRatio),
+        lateralStressRatio: mean((r) => r.lateralStressRatio),
+        azimuthRad: rows[0].azimuthRad,
+        transitionKt: Math.max(...rows.map((r) => r.transitionKt)),
+        transitionKtRatio: Math.max(...rows.map((r) => r.transitionKtRatio)),
+        routeCount: rows.length,
+      };
+    }
+  }
   const bContacts = bladePeelContacts(bladeEdges, opts);
   for (let i = 0; i < bContacts.length; i++) peelContacts.push(bContacts[i]);
 
@@ -2372,6 +2589,7 @@ export function generateSupports(partMesh, userOptions = {}) {
   return {
     positions: supportPositions,
     stiffnessRefinement,
+    flowRoutes: flow ? flow.routes : null,
     printability,
     bladeAudit,
     dimpleAudit,

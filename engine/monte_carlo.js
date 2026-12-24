@@ -214,6 +214,10 @@ export function prepareMonteCarloModel(input = {}) {
 
   let layers = input.layers || null;
   let contacts = input.contacts || null;
+  // Optional support plan: use its peel contacts (which carry directional arm-section
+  // properties when elliptical arms are active) unless contacts were given explicitly.
+  const planContacts = input.plan && Array.isArray(input.plan.peelContacts) ? input.plan.peelContacts : null;
+  if (!contacts && planContacts && planContacts.length) contacts = planContacts;
 
   if (!layers && input.partPositions && input.partPositions.length >= 9) {
     const partMesh = meshFromPositions(input.partPositions);
