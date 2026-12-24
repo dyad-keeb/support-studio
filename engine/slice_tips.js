@@ -286,6 +286,113 @@ export function detectMeshLocalMinima(grid, opts = {}) {
   return out;
 }
 
+/**
+ * Welded vertex graph (same 0.005 mm weld as detectMeshLocalMinima) used to tell whether two
+ * nearby island candidates belong to the same printed island or to separate ones.
+ */
+export function buildWeldedVertexGraph(positions, nTris) {
+  const quant = 200;
+  // Open-addressing weld table keyed by quantized integer coordinates (no string keys)
+  let cap = 1;
+  while (cap < nTris * 4) cap <<= 1;
+  const mask = cap - 1;
+  const tX = new Int32Array(cap), tY = new Int32Array(cap), tZ = new Int32Array(cap), tId = new Int32Array(cap).fill(-1);
+  const corner = new Int32Array(nTris * 3);
+  const vx = [], vy = [], vz = [];
+  for (let t = 0; t < nTris; t++) {
+    const b = t * 9;
+    for (let k = 0; k < 3; k++) {
+      const x = positions[b + k * 3], y = positions[b + k * 3 + 1], z = positions[b + k * 3 + 2];
+      const qx = Math.round(x * quant), qy = Math.round(y * quant), qz = Math.round(z * quant);
+      let h = (Math.imul(qx, 73856093) ^ Math.imul(qy, 19349663) ^ Math.imul(qz, 83492791)) & mask;
+      let id = -1;
+      while (tId[h] !== -1) {
+        if (tX[h] === qx && tY[h] === qy && tZ[h] === qz) { id = tId[h]; break; }
+        h = (h + 1) & mask;
+      }
+      if (id === -1) {
+        id = vx.length;
+        tX[h] = qx; tY[h] = qy; tZ[h] = qz; tId[h] = id;
+        vx.push(x); vy.push(y); vz.push(z);
+      }
+      corner[t * 3 + k] = id;
+    }
+  }
+  const nV = vx.length;
+  // CSR adjacency with both directions of every triangle edge (duplicate neighbors are harmless)
+  const offsets = new Int32Array(nV + 1);
+  for (let t = 0; t < nTris; t++) {
+    const a0 = corner[t * 3], a1 = corner[t * 3 + 1], a2 = corner[t * 3 + 2];
+    if (a0 !== a1) { offsets[a0 + 1]++; offsets[a1 + 1]++; }
+    if (a1 !== a2) { offsets[a1 + 1]++; offsets[a2 + 1]++; }
+    if (a2 !== a0) { offsets[a2 + 1]++; offsets[a0 + 1]++; }
+  }
+  for (let v = 0; v < nV; v++) offsets[v + 1] += offsets[v];
+  const adj = new Int32Array(offsets[nV]);
+  const fill = offsets.slice(0, nV);
+  for (let t = 0; t < nTris; t++) {
+    const a0 = corner[t * 3], a1 = corner[t * 3 + 1], a2 = corner[t * 3 + 2];
+    if (a0 !== a1) { adj[fill[a0]++] = a1; adj[fill[a1]++] = a0; }
+    if (a1 !== a2) { adj[fill[a1]++] = a2; adj[fill[a2]++] = a1; }
+    if (a2 !== a0) { adj[fill[a2]++] = a0; adj[fill[a0]++] = a2; }
+  }
+  // Spatial hash (1 mm cells) for nearest-vertex lookup
+  const cell = 1.0;
+  const hash = new Map();
+  const hkey = (ix, iy, iz) => (ix + 4096) * 67108864 + (iy + 4096) * 8192 + (iz + 4096);
+  const X = Float64Array.from(vx), Y = Float64Array.from(vy), Z = Float64Array.from(vz);
+  for (let v = 0; v < nV; v++) {
+    const key = hkey(Math.floor(X[v] / cell), Math.floor(Y[v] / cell), Math.floor(Z[v] / cell));
+    let arr = hash.get(key);
+    if (!arr) { arr = []; hash.set(key, arr); }
+    arr.push(v);
+  }
+  const nearest = (x, y, z, maxR = 1.5) => {
+    const cx = Math.floor(x / cell), cy = Math.floor(y / cell), cz = Math.floor(z / cell);
+    let best = -1, bestD = maxR * maxR;
+    const rc = Math.ceil(maxR / cell);
+    for (let dz = -rc; dz <= rc; dz++) for (let dy = -rc; dy <= rc; dy++) for (let dx = -rc; dx <= rc; dx++) {
+      const arr = hash.get(hkey(cx + dx, cy + dy, cz + dz));
+      if (!arr) continue;
+      for (const v of arr) {
+        const d = (X[v] - x) ** 2 + (Y[v] - y) ** 2 + (Z[v] - z) ** 2;
+        if (d < bestD) { bestD = d; best = v; }
+      }
+    }
+    return best;
+  };
+  return { vx: X, vy: Y, vz: Z, offsets, adj, nearest };
+}
+
+/**
+ * True when vertex b is reachable from vertex a through mesh edges while staying at or below zLimit
+ * (i.e. both lie in one connected slice component at that height). Search is local.
+ */
+export function connectedBelowZ(graph, a, b, zLimit, maxRadiusMm = 6.0) {
+  if (a < 0 || b < 0) return true; // unknown -> keep conservative spacing behavior
+  if (a === b) return true;
+  const { vx, vy, vz, offsets, adj } = graph;
+  if (vz[a] > zLimit + 1e-6 || vz[b] > zLimit + 1e-6) return false;
+  const seen = new Set([a]);
+  const queue = [a];
+  let qh = 0;
+  const ax = vx[a], ay = vy[a];
+  const r2 = maxRadiusMm * maxRadiusMm;
+  while (qh < queue.length) {
+    const cur = queue[qh++];
+    for (let k = offsets[cur]; k < offsets[cur + 1]; k++) {
+      const w = adj[k];
+      if (seen.has(w)) continue;
+      if (vz[w] > zLimit + 1e-6) continue;
+      if ((vx[w] - ax) ** 2 + (vy[w] - ay) ** 2 > r2) continue;
+      if (w === b) return true;
+      seen.add(w);
+      queue.push(w);
+    }
+  }
+  return false;
+}
+
 export function detectSliceTips(grid, opts = {}) {
   const t0 = now();
   const { positions, tags, nTris, bounds } = grid;

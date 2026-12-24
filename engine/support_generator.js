@@ -20,6 +20,8 @@ import {
 } from "./notched_blade.js";
 import {
   detectSliceTips,
+  buildWeldedVertexGraph,
+  connectedBelowZ,
 } from "./slice_tips.js";
 import {
   DEFAULT_BAY_OPTIONS,
@@ -635,6 +637,58 @@ export function applyRecessedDimples(partMesh, dimples = [], tags = null) {
   };
 }
 
+// A gently rising straight edge bordering a near-horizontal downward ledge gets a continuous
+// blade whose contact registers as a dense chain of ~0.9 mm contacts, while the flat ledge itself
+// is already held by evenly spaced pin tips. Such blades are left to the pins so contact spacing
+// stays even; horizontal/steep edges and edges beside sloped faces keep their blades.
+function dropSlopedFlatLedgeBlades(grid, bladeEdges) {
+  const { positions, nTris } = grid;
+  for (let i = bladeEdges.length - 1; i >= 0; i--) {
+    const bl = bladeEdges[i];
+    if (!bl.geometricEdge) continue;
+    const dx = bl.x1 - bl.x0, dy = bl.y1 - bl.y0, dz = bl.z1 - bl.z0;
+    const xy = Math.hypot(dx, dy);
+    const slope = Math.atan2(Math.abs(dz), xy) / DEG;
+    if (slope < 3.0 || slope > 14.0) continue;
+    const L2 = dx * dx + dy * dy + dz * dz || 1;
+    let flat = false;
+    let ledgeWidth = 0;
+    for (let t = 0; t < nTris; t++) {
+      const b = t * 9;
+      const ux = positions[b + 3] - positions[b], uy = positions[b + 4] - positions[b + 1], uz = positions[b + 5] - positions[b + 2];
+      const vx = positions[b + 6] - positions[b], vy = positions[b + 7] - positions[b + 1], vz = positions[b + 8] - positions[b + 2];
+      const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      const len = Math.hypot(nx, ny, nz);
+      if (len < 1e-9 || nz / len > -0.975) continue;
+      // The flat face must actually border the blade edge: one of its triangle edges lies on the blade line.
+      for (let e = 0; e < 3 && !flat; e++) {
+        const i0 = b + e * 3, i1 = b + ((e + 1) % 3) * 3;
+        let onLine = true, tMin = Infinity, tMax = -Infinity;
+        for (const ii of [i0, i1]) {
+          const px = positions[ii], py = positions[ii + 1], pz = positions[ii + 2];
+          const tt = ((px - bl.x0) * dx + (py - bl.y0) * dy + (pz - bl.z0) * dz) / L2;
+          const dist = Math.hypot(px - bl.x0 - dx * tt, py - bl.y0 - dy * tt, pz - bl.z0 - dz * tt);
+          if (dist > 0.45) { onLine = false; break; }
+          tMin = Math.min(tMin, tt); tMax = Math.max(tMax, tt);
+        }
+        if (onLine && Math.min(tMax, 0.9) - Math.max(tMin, 0.1) > 0.05) {
+          flat = true;
+          // Horizontal reach of this bordering flat triangle away from the edge.
+          for (let k = 0; k < 3; k++) {
+            const ii = b + k * 3;
+            const px = positions[ii], py = positions[ii + 1], pz = positions[ii + 2];
+            const tv = ((px - bl.x0) * dx + (py - bl.y0) * dy + (pz - bl.z0) * dz) / L2;
+            const hx = px - bl.x0 - dx * tv, hy = py - bl.y0 - dy * tv;
+            ledgeWidth = Math.max(ledgeWidth, Math.hypot(hx, hy));
+          }
+        }
+      }
+    }
+    // Only a ledge wide enough to carry its own pin tips replaces the blade; a narrow lip keeps it.
+    if (flat && ledgeWidth >= 1.0) bladeEdges.splice(i, 1);
+  }
+}
+
 // ------------------------------------------------------------------ Candidate Contact Detection
 function detectContactsAndLowestEdges(grid, opts, precomputedBladeRuns = null) {
   const { positions, tags, nTris, bounds } = grid;
@@ -717,6 +771,7 @@ function detectContactsAndLowestEdges(grid, opts, precomputedBladeRuns = null) {
     if (bl) bl.geometricEdge = Boolean(bladeRuns[ri].geometricEdge);
     if (bl) bladeEdges.push(bl);
   }
+  dropSlopedFlatLedgeBlades(grid, bladeEdges);
 
   const rawCands = Array.from(voxelBest.values());
   for (let i = 0; i < rawCands.length; i++) {
@@ -822,6 +877,8 @@ function detectContactsAndLowestEdges(grid, opts, precomputedBladeRuns = null) {
   }
 
   const tips = [];
+  let islandGraph = null;
+  const islandMergeCheckMm = Math.max(0.02, Number(opts.islandMergeCheckMm ?? 0.06));
   const islandLimit = Math.max(opts.maxTips, meshMinimaCands.length);
 
   // Pass 1a: Exact mesh local-minima islands (lowest-Z first, deterministic XY tie-break)
@@ -829,11 +886,26 @@ function detectContactsAndLowestEdges(grid, opts, precomputedBladeRuns = null) {
   for (let i = 0; i < meshMinimaCands.length && tips.length < islandLimit; i++) {
     const c = meshMinimaCands[i];
     // Always preserve exact mesh_minima islands even near blades (guards against V-notch gaps)
-    let tooClose = false;
+    const closeTips = [];
     for (let j = 0; j < tips.length; j++) {
       const tp = tips[j];
       const d = Math.hypot(c.mx - tp.x, c.my - tp.y, (c.mz - tp.z) * 1.5);
-      if (d < islandMinSpacingMm) { tooClose = true; break; }
+      if (d < islandMinSpacingMm) closeTips.push(tp);
+    }
+    let tooClose = closeTips.length > 0;
+    if (tooClose) {
+      // A nearby accepted tip only covers this minimum if both sit in the same connected
+      // slice component just above the higher of the two. Separate islands that start close
+      // together (e.g. a small nub beside a supported toe) still need their own anchor.
+      if (!islandGraph) islandGraph = buildWeldedVertexGraph(grid.positions, grid.nTris);
+      const vc = islandGraph.nearest(c.mx, c.my, c.mz, 0.05);
+      let covered = false;
+      for (const tp of closeTips) {
+        const vt = islandGraph.nearest(tp.x, tp.y, tp.z, 0.6);
+        const zLimit = Math.max(c.mz, tp.z) + islandMergeCheckMm;
+        if (connectedBelowZ(islandGraph, vc, vt, zLimit)) { covered = true; break; }
+      }
+      if (!covered && vc >= 0) tooClose = false;
     }
     if (tooClose) continue;
     tips.push(makeTipObj(tips.length, c, spacingForCand(c)));
