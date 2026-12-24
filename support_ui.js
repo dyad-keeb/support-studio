@@ -2,6 +2,7 @@
 // Runs generation and the clearance gate in support_worker.js (module Web Worker), with a main-thread fallback.
 
 import { encodeBinarySTL } from "./engine/support_generator.js";
+import { getStyleLabel } from "./engine/support_style.js";
 import { runSupportJob } from "./support_worker.js";
 import { createPhase4Runner } from "./autopose_ui.js";
 
@@ -109,6 +110,15 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
         '<button type="button" data-mode="topo" aria-pressed="false">Topo-Opt</button>' +
       "</div>" +
       '<p class="status suptarget" data-el="target">Load a part to generate supports.</p>' +
+      '<div class="supstyle">' +
+        '<label>Support style<select data-el="supportStyle">' +
+          '<option value="dynamic" selected>Dynamic (Auto)</option>' +
+          '<option value="bay_lattice">Bay Lattice</option>' +
+          '<option value="even_branching">Even Branching</option>' +
+          '<option value="slim_tree">Slim Tree</option>' +
+        '</select></label>' +
+        '<p class="hint supstylenote" data-el="styleNote" hidden></p>' +
+      '</div>' +
       '<div class="supfeat">' +
         FEATURES.map(([k, label]) => '<label class="chk"><input type="checkbox" data-feat="' + k + '" checked> ' + label + "</label>").join("") +
       "</div>" +
@@ -198,10 +208,40 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
   }
   el.partType.onchange = syncFlexHint;
   syncFlexHint();
+  const styleControlledKeys = new Set(["tipDiameterMm", "aestheticTipDiameterMm", "trunkDiameterMm", "enableCrossBracing"]);
+  const manualOverrides = new Set();
+  for (const inp of root.querySelectorAll("[data-size]")) {
+    if (styleControlledKeys.has(inp.dataset.size)) {
+      inp.addEventListener("input", () => { manualOverrides.add(inp.dataset.size); });
+      inp.addEventListener("change", () => { manualOverrides.add(inp.dataset.size); });
+    }
+  }
+  for (const chk of root.querySelectorAll("[data-feat]")) {
+    if (styleControlledKeys.has(chk.dataset.feat)) {
+      chk.addEventListener("change", () => { manualOverrides.add(chk.dataset.feat); });
+    }
+  }
+  if (el.supportStyle) {
+    el.supportStyle.addEventListener("change", () => {
+      manualOverrides.clear();
+      if (el.styleNote) {
+        const v = el.supportStyle.value;
+        if (v === "dynamic") {
+          el.styleNote.hidden = true;
+          el.styleNote.textContent = "";
+        } else {
+          el.styleNote.hidden = false;
+          el.styleNote.textContent = "Using " + getStyleLabel(v) + ".";
+        }
+      }
+    });
+  }
 
   function readSharedBladeDimpleOptions() {
     const bladeMode = el.bladeMode ? el.bladeMode.value : "auto";
+    const supportStyle = el.supportStyle ? el.supportStyle.value : "dynamic";
     const o = {
+      supportStyle,
       bladeMode,
       enableDashedBlades: bladeMode !== "off",
       partType: el.partType ? el.partType.value : "rigid",
@@ -244,10 +284,16 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
 
   function readOptions() {
     const o = {};
-    for (const c of root.querySelectorAll("[data-feat]")) o[c.dataset.feat] = c.checked;
+    const supportStyle = el.supportStyle ? el.supportStyle.value : "dynamic";
+    const allowStyleDefaults = supportStyle !== "bay_lattice";
+    for (const c of root.querySelectorAll("[data-feat]")) {
+      if (allowStyleDefaults && styleControlledKeys.has(c.dataset.feat) && !manualOverrides.has(c.dataset.feat)) continue;
+      o[c.dataset.feat] = c.checked;
+    }
     o.enableWindowTies = false;
     Object.assign(o, readSharedBladeDimpleOptions());
     for (const inp of root.querySelectorAll("[data-size]")) {
+      if (allowStyleDefaults && styleControlledKeys.has(inp.dataset.size) && !manualOverrides.has(inp.dataset.size)) continue;
       const v = parseFloat(inp.value);
       if (Number.isFinite(v) && v > 0) o[inp.dataset.size] = v;
     }
@@ -296,7 +342,18 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
   function showStats(res, wallMs) {
     const s = res.stats;
     el.statsSec.hidden = false;
+    const reqStyle = res.requestedStyle || s.requestedStyle || (res.options && res.options.requestedStyle) || "bay_lattice";
+    const resStyle = res.resolvedStyle || s.resolvedStyle || (res.options && res.options.resolvedStyle) || reqStyle;
+    const styleReason = res.styleReason || s.styleReason || (res.options && res.options.styleReason) || "";
+    const styleLabel = getStyleLabel(resStyle) + (reqStyle === "dynamic" ? " (auto)" : "");
+    if (el.styleNote) {
+      el.styleNote.hidden = !styleLabel;
+      el.styleNote.textContent = reqStyle === "dynamic"
+        ? "Style: " + styleLabel + (styleReason ? " - " + styleReason : "")
+        : "Style: " + styleLabel;
+    }
     const rows = [
+      ["Style", styleLabel],
       ["Roots", fmtInt(s.rootCount)],
       ["Trunks", fmtInt(s.trunkCount)],
       ["Tips", fmtInt(s.tipCount) + " (" + fmtInt(s.redundantTipCount) + " redundant)"],

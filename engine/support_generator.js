@@ -41,6 +41,11 @@ import {
   carveSubflushDimples,
   auditSubflushDimples,
 } from "./subflush_dimple.js";
+import {
+  normalizeSupportStyle,
+  getStylePresetOverrides,
+  resolveSupportStyle,
+} from "./support_style.js";
 
 // support_generator.js - Phase 3a Parametric Special Support Library
 // Zero-dependency typed-array ES module runnable in Browser Web Workers and Node.
@@ -54,6 +59,7 @@ export const CLASS_CRITICAL_EDGE = 4;
 
 export const DEFAULT_SUPPORT_OPTIONS = Object.freeze({
   plateBounds: Object.freeze({ minX: 0, maxX: 233, minY: 0, maxY: 142 }),
+  supportStyle: "bay_lattice",
   overhangAngleDeg: 45,
   enableSliceTips: true,
   ...DEFAULT_BAY_OPTIONS,
@@ -623,7 +629,7 @@ export function applyRecessedDimples(partMesh, dimples = [], tags = null) {
 }
 
 // ------------------------------------------------------------------ Candidate Contact Detection
-function detectContactsAndLowestEdges(grid, opts) {
+function detectContactsAndLowestEdges(grid, opts, precomputedBladeRuns = null) {
   const { positions, tags, nTris, bounds } = grid;
   const overhangSin = Math.sin(opts.overhangAngleDeg * DEG);
   const { minX, maxX, minY, maxY, minZ } = bounds;
@@ -695,7 +701,9 @@ function detectContactsAndLowestEdges(grid, opts) {
 
   // Detect lowest plate-facing edge contours for watertight notched blades
   const raftZTopForBlades = opts.enableSplitRafts ? opts.raftThicknessMm : 0.0;
-  const bladeRuns = detectBladeRuns(grid, opts, pointMinDistToGrid);
+  const bladeRuns = (opts.bladeMode === "off" || opts.enableDashedBlades === false)
+    ? []
+    : (precomputedBladeRuns !== null ? precomputedBladeRuns : detectBladeRuns(grid, opts, pointMinDistToGrid));
   const bladeEdges = [];
   for (let ri = 0; ri < bladeRuns.length; ri++) {
     const bl = planNotchedBladeRun(bladeRuns[ri], opts, bladeEdges.length, raftZTopForBlades);
@@ -1020,20 +1028,44 @@ export function generateSupports(partMesh, userOptions = {}) {
   const tags = userOptions.tags || (partMesh instanceof Float32Array ? null : (partMesh.tags || null));
 
   const explicitTrunkDiam = userOptions && userOptions.trunkDiameterMm !== undefined && userOptions.trunkDiameterMm !== null;
-  const opts = {
+  const requestedStyle = normalizeSupportStyle(userOptions.supportStyle ?? DEFAULT_SUPPORT_OPTIONS.supportStyle);
+  const baseOpts = {
     ...DEFAULT_SUPPORT_OPTIONS,
     ...userOptions,
+    supportStyle: requestedStyle,
+    plateBounds: { ...DEFAULT_SUPPORT_OPTIONS.plateBounds, ...(userOptions.plateBounds || {}) },
+  };
+
+  const grid = buildPartSpatialGrid(positions, tags, 3.0);
+
+  // Resolve geometry-driven support style before placing tips, blades, and pillars.
+  const precomputedBladeRuns = requestedStyle === "dynamic"
+    ? detectBladeRuns(grid, baseOpts, pointMinDistToGrid)
+    : null;
+  const styleResolution = resolveSupportStyle(requestedStyle, grid, baseOpts, precomputedBladeRuns || []);
+  const styleOverrides = getStylePresetOverrides(styleResolution.resolvedStyle);
+
+  const opts = {
+    ...DEFAULT_SUPPORT_OPTIONS,
+    ...styleOverrides,
+    ...userOptions,
+    supportStyle: styleResolution.requestedStyle,
+    requestedStyle: styleResolution.requestedStyle,
+    resolvedStyle: styleResolution.resolvedStyle,
+    styleReason: styleResolution.styleReason,
     autoGradePillarDiameters: userOptions && userOptions.autoGradePillarDiameters !== undefined
       ? Boolean(userOptions.autoGradePillarDiameters)
       : !explicitTrunkDiam,
     plateBounds: { ...DEFAULT_SUPPORT_OPTIONS.plateBounds, ...(userOptions.plateBounds || {}) },
   };
+  if (opts.suppressAutoBlades && (userOptions.bladeMode === undefined || userOptions.bladeMode === "auto")) {
+    opts.bladeMode = "off";
+    opts.enableDashedBlades = false;
+  }
   const pb = opts.plateBounds;
 
-  const grid = buildPartSpatialGrid(positions, tags, 3.0);
-
   // 1. Detect candidate contacts and lowest-edge dashed blades
-  const { tips, bladeEdges, sliceMeta } = detectContactsAndLowestEdges(grid, opts);
+  const { tips, bladeEdges, sliceMeta } = detectContactsAndLowestEdges(grid, opts, precomputedBladeRuns);
 
   // 1b. Grade tips (heavy/medium/light), align row/column order, and assign non-overlapping local bays
   const tipGradeCounts = gradeAndAlignTips(tips, grid.bounds, opts);
@@ -1791,10 +1823,10 @@ export function generateSupports(partMesh, userOptions = {}) {
         braceDiameterMm: opts.braceDiameterMm,
         braceSpacingZMm: opts.braceSpacingZMm,
         braceMaxSpanMm: opts.braceMaxSpanMm,
-        maxNeighbors: 2,
-        slendernessLimit: 0,
+        maxNeighbors: opts.braceMaxNeighbors ?? 2,
+        slendernessLimit: opts.braceSlendernessLimit ?? 0,
         enforceSameBay: true,
-        fullXBracing: true,
+        fullXBracing: opts.fullXBracing !== undefined ? Boolean(opts.fullXBracing) : true,
         segmentClearanceCheck,
       })
     : [];
@@ -2038,8 +2070,15 @@ export function generateSupports(partMesh, userOptions = {}) {
     dimples: activeDimples,
     skippedDimples,
     peelContacts,
+    requestedStyle: styleResolution.requestedStyle,
+    resolvedStyle: styleResolution.resolvedStyle,
+    styleReason: styleResolution.styleReason,
+    styleMetrics: styleResolution.metrics,
     options: opts,
     stats: {
+      requestedStyle: styleResolution.requestedStyle,
+      resolvedStyle: styleResolution.resolvedStyle,
+      styleReason: styleResolution.styleReason,
       triCount: mb.triCount,
       rootCount: roots.length,
       trunkCount: trunks.length,
