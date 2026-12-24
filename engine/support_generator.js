@@ -46,6 +46,10 @@ import {
   getStylePresetOverrides,
   resolveSupportStyle,
 } from "./support_style.js";
+import {
+  CONTOURED_RAFT_DEFAULTS,
+  buildContouredRafts,
+} from "./contoured_raft.js";
 
 // support_generator.js - Phase 3a Parametric Special Support Library
 // Zero-dependency typed-array ES module runnable in Browser Web Workers and Node.
@@ -111,6 +115,9 @@ export const DEFAULT_SUPPORT_OPTIONS = Object.freeze({
   raftMarginMm: 3.0,
   raftChamferMm: 0.8,
   raftClusterRadiusMm: 18.0,
+  // Contoured raft: disk seats around roots/blade feet joined by slim MST tie strips (Increment 3)
+  contouredRaft: true,
+  ...CONTOURED_RAFT_DEFAULTS,
   // Primitive tessellation
   cylinderSides: 10,
 });
@@ -1857,6 +1864,24 @@ export function generateSupports(partMesh, userOptions = {}) {
 
     const islands = clusterRaftAnchors(anchors, opts.raftClusterRadiusMm, opts.raftMarginMm);
 
+    if (opts.contouredRaft !== false && anchors.length) {
+      const clusters = islands.map((isl) => isl.pts.map((p) => anchors.indexOf(p)));
+      const raftQueryR = Number(opts.raftThicknessMm) + 3.0;
+      const raftZTopQ = Number(opts.raftThicknessMm);
+      const raftOpts = {
+        ...opts,
+        raftClearanceAt: (x, y) => Math.min(
+          pointMinDistToGrid(grid, x, y, 0.0, raftQueryR, -1),
+          pointMinDistToGrid(grid, x, y, raftZTopQ * 0.5, raftQueryR, -1),
+          pointMinDistToGrid(grid, x, y, raftZTopQ, raftQueryR, -1),
+        ),
+      };
+      const cr = buildContouredRafts(anchors, clusters, raftOpts, pb);
+      if (cr.length) {
+        rafts.push(...cr);
+      }
+    }
+    if (rafts.length === 0)
     for (let k = 0; k < islands.length; k++) {
       const isl = islands[k];
       const padPts = [];
@@ -1888,7 +1913,7 @@ export function generateSupports(partMesh, userOptions = {}) {
     }
   }
 
-  if (rafts.length > 1) rafts.splice(0, rafts.length, ...mergeCloseRafts(rafts, convexHull2D));
+  if (rafts.length > 1 && !rafts[0].contoured) rafts.splice(0, rafts.length, ...mergeCloseRafts(rafts, convexHull2D));
 
   // 8. Tessellate all 5 support families into a single watertight, outward-oriented Float32Array
   const mb = new MeshBuilder(Math.max(4096, trunks.length * 120 + branches.length * 60 + tips.length * 60));
@@ -1896,7 +1921,15 @@ export function generateSupports(partMesh, userOptions = {}) {
 
   for (let i = 0; i < rafts.length; i++) {
     const rf = rafts[i];
-    mb.addChamferedRaft(rf.hull, rf.zBot, rf.zTop, rf.chamferMm);
+    if (rf.contoured && rf.positions) {
+      const rp = rf.positions;
+      mb._ensure(Math.floor(rp.length / 9));
+      for (let t = 0; t < rp.length; t += 9) {
+        mb.addTri(rp[t], rp[t + 1], rp[t + 2], rp[t + 3], rp[t + 4], rp[t + 5], rp[t + 6], rp[t + 7], rp[t + 8]);
+      }
+    } else {
+      mb.addChamferedRaft(rf.hull, rf.zBot, rf.zTop, rf.chamferMm);
+    }
   }
 
   for (let i = 0; i < trunks.length; i++) {
