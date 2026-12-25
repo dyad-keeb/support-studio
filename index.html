@@ -9,7 +9,7 @@
 { "imports": { "three": "./vendor/three/three.module.js" } }
 </script>
 </head>
-<body class="studio">
+<body class="studio simple-mode">
 <header class="topbar">
   <div class="brand"><span class="title">Support Studio</span></div>
   <nav class="menubar" id="menuBar" aria-label="Main menu">
@@ -23,7 +23,7 @@
     <label class="sel"><span class="sr-only">Printer</span>
       <select id="printerSel" aria-label="Printer"></select>
     </label>
-    <label class="btn secondary file">Open<input type="file" id="fileIn" accept=".stl,.obj" multiple></label>
+    <label class="btn secondary file">Open<input type="file" id="fileIn" accept=".stl,.obj,.3mf" multiple></label>
     <button class="btn secondary" id="sampleBtn">Sample</button>
     <button class="btn primary" id="exportBtn" disabled>Export</button>
     <span class="topsep" aria-hidden="true"></span>
@@ -162,6 +162,27 @@
 
     <aside class="panel side">
     <div class="insphead"><span>Inspector</span><button type="button" class="iconbtn sm" id="inspectorCloseBtn" title="Hide inspector (Tab)" aria-label="Hide inspector"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m8 5 5 5-5 5"/></svg></button></div>
+    <div class="advbar" id="advBar"><label class="advchk"><input type="checkbox" id="advancedSettingsToggle"> Advanced settings</label></div>
+    <div class="simpleflow" id="simpleFlow">
+      <section class="sfstep" id="sfModels">
+        <div class="sfhead"><h2>1. Models</h2><button type="button" class="sflink" id="sfClearBtn" hidden>Clear all</button></div>
+        <label class="sfadd" id="sfAddLabel">+ Add models<input type="file" id="sfFileIn" accept=".stl,.obj,.3mf" multiple aria-label="Add models"></label>
+        <ul class="sflist" id="sfModelList" aria-label="Loaded models"></ul>
+      </section>
+      <section class="sfstep" id="sfSolver">
+        <div class="sfhead"><h2>2. Solver</h2></div>
+        <label class="sfslider" for="sfPasses"><span class="sflabel">Passes</span><output class="sfval" id="sfPassesVal" for="sfPasses">5</output><input type="range" id="sfPasses" min="1" max="20" step="1" value="5"></label>
+        <label class="sfslider" for="sfConfidence"><span class="sflabel">Confidence</span><output class="sfval" id="sfConfidenceVal" for="sfConfidence">90%</output><input type="range" id="sfConfidence" min="50" max="99" step="1" value="90"></label>
+        <label class="sfslider" for="sfDensity"><span class="sflabel">Support density</span><output class="sfval" id="sfDensityVal" for="sfDensity">Balanced</output><input type="range" id="sfDensity" min="0" max="2" step="1" value="1"></label>
+      </section>
+      <section class="sfstep" id="sfSolve">
+        <div class="sfhead"><h2>3. Solve</h2><span class="sfpct" id="sfProgressPct"></span></div>
+        <div class="sfsolvebtns"><button type="button" class="btn primary wide" id="sfSolveBtn" disabled>Solve</button><button type="button" class="btn secondary" id="sfCancelBtn" hidden>Cancel</button></div>
+        <div class="sfprogress" id="sfProgress" role="progressbar" aria-label="Solve progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-state="idle"><div class="sffill" id="sfProgressFill"></div></div>
+        <div class="sfprogressread"><span class="sfstatus" id="sfStatus" aria-live="polite">Ready. Add a model to begin.</span></div>
+        <div class="sfexport" id="sfExportRow" hidden><button type="button" class="btn secondary" id="sfExportStlBtn">Export STL</button><button type="button" class="btn secondary" id="sfExport3mfBtn">Export 3MF</button></div>
+      </section>
+    </div>
     <div class="autorun-banner" id="autoRunBanner" hidden aria-live="polite">
       <div class="autorun-head">
         <span class="autorun-title" id="autoRunTitle">Auto workflow</span>

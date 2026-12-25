@@ -1469,7 +1469,7 @@ window.addEventListener('dragover', (e) => { e.preventDefault(); });
 window.addEventListener('dragleave', (e) => { e.preventDefault(); if (--dragDepth <= 0) { dragDepth = 0; $('dropMsg').hidden = true; } });
 window.addEventListener('drop', (e) => {
   e.preventDefault(); dragDepth = 0; $('dropMsg').hidden = true;
-  const files = [...(e.dataTransfer?.files || [])].filter((f) => /\.stl$/i.test(f.name));
+  const files = [...(e.dataTransfer?.files || [])].filter((f) => /\.(stl|obj|3mf)$/i.test(f.name));
   if (files.length) loadFiles(files, { triggerAutoRun: true });
 });
 
@@ -1919,6 +1919,8 @@ function stopAutoRunWork() {
 }
 
 function isAutoRunEnabled() {
+  // Simple Mode waits for the Solve button, so loading models never starts the workflow by itself.
+  if (document.body.classList.contains('simple-mode')) return false;
   const chk = $('autoRunDropChk');
   return chk ? Boolean(chk.checked) : true;
 }
@@ -1946,6 +1948,7 @@ function setAutoRunBanner({ visible = true, tone = '', title = 'Auto workflow', 
   const dEl = $('autoRunDetail'); if (dEl) dEl.textContent = detail;
   const fEl = $('autoRunFill'); if (fEl) fEl.style.width = Math.max(0, Math.min(100, pct)) + '%';
   const bEl = $('autoRunCancelBtn'); if (bEl) bEl.textContent = btnText;
+  if (typeof simpleMirrorBanner === 'function') simpleMirrorBanner({ visible, tone, title, detail, pct });
 }
 
 function cancelAutoRun(hide = true) {
@@ -2016,7 +2019,7 @@ async function runAutoWorkflow(partObj, runIdOverride = null) {
     const mcRes = await mcUI.run({ trialCount: 120, signal });
     if (!alive()) return null;
 
-    const targetConf = Number(mcUI.elements?.optTarget?.value) || 0.90;
+    const targetConf = Number(mcUI.elements?.optTarget?.value ?? document.querySelector('#mcHost [data-el="optTarget"]')?.value) || 0.90;
     const gateVerdict = generated.result?.gate?.verdict || 'PASS';
     const printableOk = generated.result?.printability ? generated.result.printability.printable : true;
     const initProb = mcRes ? Number(mcRes.successProbability || 0) : 0;
@@ -2076,7 +2079,7 @@ async function runAutoWorkflow(partObj, runIdOverride = null) {
       optRes = await mcUI.optimize({
         signal,
         targetConfidence: targetConf,
-        maxIterations: Number(mcUI.elements?.optPasses?.value) || 5,
+        maxIterations: Number(mcUI.elements?.optPasses?.value ?? document.querySelector('#mcHost [data-el="optPasses"]')?.value) || 5,
         allowOrientationChange: true,
         onProgress: (info) => {
           if (!alive()) return;
@@ -4621,6 +4624,8 @@ function setReadyPopOpen(open) {
 
 function s4OpenInspectorTab(tab) {
   setInspectorOpen(true);
+  // These rows point at detailed tabs, so reveal Advanced settings when Simple Mode is showing.
+  if (document.body.classList.contains('simple-mode') && window.SupportStudio.simple) window.SupportStudio.simple.setAdvanced(true);
   setTab(tab);
 }
 
@@ -4912,13 +4917,46 @@ function looksLikeOBJ(name, buf) {
   const origLoadFiles = loadFilesOrig;
   loadFiles = async function (files, opts) {
     const list = [...files];
-    const objs = [], stls = [];
+    const objs = [], stls = [], tmfs = [];
     for (const f of list) {
       const buf = await f.arrayBuffer();
+      if (/\.3mf$/i.test(f.name) || is3mfBuffer(buf)) { tmfs.push({ f, buf }); continue; }
       (looksLikeOBJ(f.name, buf) ? objs : stls).push({ f, buf });
     }
-    if (stls.length) await origLoadFiles(stls.map((x) => x.f), objs.length ? { ...(opts || {}), triggerAutoRun: false } : opts);
-    if (!objs.length) return;
+    const rest = objs.length + tmfs.length > 0;
+    if (stls.length) await origLoadFiles(stls.map((x) => x.f), rest ? { ...(opts || {}), triggerAutoRun: false } : opts);
+    if (tmfs.length) {
+      cancelAutoRun();
+      const loaded3 = [];
+      for (const { f, buf } of tmfs) {
+        try {
+          const meshes = await parse3MF(buf);
+          if (!meshes.length) throw new Error('no mesh objects');
+          for (const m of meshes) {
+            const o = addObject(meshes.length > 1 ? f.name.replace(/\.3mf$/i, '') + ' - ' + m.name : f.name, m.positions, { role: roleForUpload(m.name || f.name) });
+            o.source = null;
+            loaded3.push(o);
+          }
+        } catch (e) {
+          setStatus('Could not read ' + f.name + ': ' + e.message, true);
+        }
+      }
+      if (loaded3.length) {
+        for (const o of loaded3) dropToPlate(o);
+        select(loaded3[0].id);
+        refreshList();
+        onObjectsChanged();
+        scheduleSlice();
+        scheduleSave();
+      }
+    }
+    if (!objs.length) {
+      if (tmfs.length && opts && opts.triggerAutoRun && isAutoRunEnabled()) {
+        const fp = state.objects.find((o) => o.role === 'part');
+        if (fp) scheduleAutoWorkflow(fp);
+      }
+      return;
+    }
     cancelAutoRun();
     const loaded = [];
     for (const { f, buf } of objs) {
@@ -5234,3 +5272,483 @@ function initStage5() {
   resize();
 }
 initStage5();
+
+// ---------------------------------------------------------------- 3MF import (zip stored or deflate)
+function is3mfBuffer(buf) {
+  if (!buf || buf.byteLength < 4) return false;
+  const u = new Uint8Array(buf, 0, 4);
+  return u[0] === 0x50 && u[1] === 0x4b && u[2] === 0x03 && u[3] === 0x04;
+}
+
+async function inflateRaw(bytes) {
+  if (typeof DecompressionStream !== 'function') throw new Error('this browser cannot unpack compressed 3MF files');
+  const ds = new DecompressionStream('deflate-raw');
+  const stream = new Blob([bytes]).stream().pipeThrough(ds);
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+async function unzipEntries(buf) {
+  const u8 = new Uint8Array(buf);
+  const dv = new DataView(buf);
+  let eocd = -1;
+  for (let i = u8.length - 22; i >= Math.max(0, u8.length - 65557); i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('not a zip archive');
+  const count = dv.getUint16(eocd + 10, true);
+  let p = dv.getUint32(eocd + 16, true);
+  const out = {};
+  const dec = new TextDecoder();
+  for (let n = 0; n < count; n++) {
+    if (dv.getUint32(p, true) !== 0x02014b50) break;
+    const method = dv.getUint16(p + 10, true);
+    const csize = dv.getUint32(p + 20, true);
+    const nlen = dv.getUint16(p + 28, true);
+    const xlen = dv.getUint16(p + 30, true);
+    const clen = dv.getUint16(p + 32, true);
+    const lho = dv.getUint32(p + 42, true);
+    const name = dec.decode(u8.subarray(p + 46, p + 46 + nlen));
+    const lnlen = dv.getUint16(lho + 26, true);
+    const lxlen = dv.getUint16(lho + 28, true);
+    const start = lho + 30 + lnlen + lxlen;
+    const data = u8.subarray(start, start + csize);
+    if (method === 0) out[name] = data;
+    else if (method === 8) out[name] = await inflateRaw(data);
+    p += 46 + nlen + xlen + clen;
+  }
+  return out;
+}
+
+function parse3mfTransform(str) {
+  if (!str) return null;
+  const v = str.trim().split(/\s+/).map(Number);
+  return v.length === 12 && v.every(Number.isFinite) ? v : null;
+}
+
+// 3MF matrices are row-vector form: [x y z 1] * M.
+function apply3mfTransform(x, y, z, m) {
+  if (!m) return [x, y, z];
+  return [
+    x * m[0] + y * m[3] + z * m[6] + m[9],
+    x * m[1] + y * m[4] + z * m[7] + m[10],
+    x * m[2] + y * m[5] + z * m[8] + m[11],
+  ];
+}
+
+function mul3mf(a, b) {
+  // apply a first, then b
+  if (!a) return b;
+  if (!b) return a;
+  const A = [[a[0], a[1], a[2], 0], [a[3], a[4], a[5], 0], [a[6], a[7], a[8], 0], [a[9], a[10], a[11], 1]];
+  const B = [[b[0], b[1], b[2], 0], [b[3], b[4], b[5], 0], [b[6], b[7], b[8], 0], [b[9], b[10], b[11], 1]];
+  const R = A.map((row, i) => [0, 1, 2, 3].map((j) => row.reduce((s, v, k) => s + v * B[k][j], 0)));
+  return [R[0][0], R[0][1], R[0][2], R[1][0], R[1][1], R[1][2], R[2][0], R[2][1], R[2][2], R[3][0], R[3][1], R[3][2]];
+}
+
+async function parse3MF(buf) {
+  const entries = await unzipEntries(buf);
+  const dec = new TextDecoder();
+  const names = Object.keys(entries);
+  const modelName = names.find((n) => /^3D\/.*\.model$/i.test(n)) || names.find((n) => /\.model$/i.test(n));
+  if (!modelName) throw new Error('no 3D model inside');
+  const doc = new DOMParser().parseFromString(dec.decode(entries[modelName]), 'application/xml');
+  const unitScale = { micron: 0.001, millimeter: 1, centimeter: 10, inch: 25.4, foot: 304.8, meter: 1000 }[(doc.documentElement.getAttribute('unit') || 'millimeter').toLowerCase()] || 1;
+  const objects = new Map();
+  for (const ob of doc.getElementsByTagName('object')) {
+    const id = ob.getAttribute('id');
+    const name = ob.getAttribute('name') || ('Object ' + id);
+    const meshEl = [...ob.children].find((c) => c.localName === 'mesh');
+    const compEl = [...ob.children].find((c) => c.localName === 'components');
+    const rec = { name, tris: null, comps: [] };
+    if (meshEl) {
+      const verts = [];
+      for (const v of meshEl.getElementsByTagName('vertex')) verts.push(+v.getAttribute('x'), +v.getAttribute('y'), +v.getAttribute('z'));
+      const tris = [];
+      for (const t of meshEl.getElementsByTagName('triangle')) {
+        for (const k of ['v1', 'v2', 'v3']) {
+          const i = +t.getAttribute(k);
+          tris.push(verts[i * 3], verts[i * 3 + 1], verts[i * 3 + 2]);
+        }
+      }
+      rec.tris = tris;
+    }
+    if (compEl) {
+      for (const c of compEl.children) if (c.localName === 'component') rec.comps.push({ id: c.getAttribute('objectid'), m: parse3mfTransform(c.getAttribute('transform')) });
+    }
+    objects.set(id, rec);
+  }
+  const collect = (id, m, depth, out) => {
+    const rec = objects.get(id);
+    if (!rec || depth > 8) return;
+    if (rec.tris) {
+      for (let k = 0; k + 2 < rec.tris.length; k += 3) {
+        const q = apply3mfTransform(rec.tris[k], rec.tris[k + 1], rec.tris[k + 2], m);
+        out.push(q[0] * unitScale, q[1] * unitScale, q[2] * unitScale);
+      }
+    }
+    for (const c of rec.comps) collect(c.id, mul3mf(c.m, m), depth + 1, out);
+  };
+  const meshes = [];
+  const items = [...doc.getElementsByTagName('item')];
+  for (const it of items) {
+    const id = it.getAttribute('objectid');
+    const out = [];
+    collect(id, parse3mfTransform(it.getAttribute('transform')), 0, out);
+    if (out.length >= 9) meshes.push({ name: (objects.get(id) && objects.get(id).name) || 'Object', positions: new Float32Array(out) });
+  }
+  if (!meshes.length) {
+    for (const [id, rec] of objects) {
+      const out = [];
+      collect(id, null, 0, out);
+      if (out.length >= 9) meshes.push({ name: rec.name, positions: new Float32Array(out) });
+    }
+  }
+  return meshes;
+}
+
+// ---------------------------------------------------------------- Simple Mode: 3-step right inspector (Models, Solver, Solve)
+var simpleMirrorBanner = null;
+
+function initSimpleWorkflow() {
+  const toggle = $('advancedSettingsToggle');
+  if (!toggle) return;
+  const DENSITY = [
+    { label: 'Light', spacing: 7.5 },
+    { label: 'Balanced', spacing: null },
+    { label: 'Heavy', spacing: 4.0 },
+  ];
+  const optTarget = () => document.querySelector('#mcHost [data-el="optTarget"]');
+  const optPasses = () => document.querySelector('#mcHost [data-el="optPasses"]');
+  const tipSpacing = () => document.querySelector('#supportHost [data-el="tipSpacing"]');
+
+  function ensureOption(sel, value, text) {
+    if (!sel) return;
+    const v = String(value);
+    if ([...sel.options].some((o) => o.value === v)) return;
+    const o = document.createElement('option');
+    o.value = v; o.textContent = text;
+    const after = [...sel.options].find((q) => Number(q.value) > Number(v));
+    if (after) sel.insertBefore(o, after); else sel.appendChild(o);
+  }
+
+  // ---- mode
+  function setAdvanced(on) {
+    toggle.checked = Boolean(on);
+    document.body.classList.toggle('simple-mode', !on);
+    if (!on) refreshSimpleModels();
+    resize();
+  }
+  toggle.addEventListener('change', () => setAdvanced(toggle.checked));
+
+  // ---- step 1: models
+  const EYE_ON_S = EYE_ON, EYE_OFF_S = EYE_OFF;
+  const X_SVG = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 6l8 8M14 6l-8 8"/></svg>';
+  function refreshSimpleModels() {
+    const ul = $('sfModelList');
+    if (!ul) return;
+    ul.innerHTML = state.objects.map((o) => '<li data-id="' + o.id + '" class="' + (o.id === state.selected ? 'sel ' : '') + (o.hidden ? 'hiddenobj' : '') + '">' +
+      '<span class="dot" style="background:' + (o.role === 'support' ? '#e8863a' : '#c7c7cc') + '"></span>' +
+      '<span class="nm" title="' + escapeHtml(o.name) + '">' + escapeHtml(o.name) + '</span>' +
+      (o.role === 'support' ? '<span class="role">Support</span>' : '') +
+      '<button type="button" class="sfeye" data-sfeye="' + o.id + '" aria-pressed="' + (o.hidden ? 'false' : 'true') + '" title="' + (o.hidden ? 'Show' : 'Hide') + '" aria-label="' + (o.hidden ? 'Show ' : 'Hide ') + escapeHtml(o.name) + '">' + (o.hidden ? EYE_OFF_S : EYE_ON_S) + '</button>' +
+      '<button type="button" class="sfremove" data-sfremove="' + o.id + '" title="Remove" aria-label="Remove ' + escapeHtml(o.name) + '">' + X_SVG + '</button>' +
+      '</li>').join('');
+    const has = state.objects.length > 0;
+    $('sfClearBtn').hidden = !has;
+    if (!simpleRunning) {
+      $('sfSolveBtn').disabled = !state.objects.some((o) => o.role === 'part');
+      if (!simpleSolved) setSimpleStatus(has ? 'Ready to solve.' : 'Ready. Add a model to begin.', { muted: !has });
+    }
+  }
+  {
+    const orig = refreshList;
+    refreshList = function () { const r = orig.apply(this, arguments); refreshSimpleModels(); return r; };
+  }
+  $('sfModelList').addEventListener('click', (e) => {
+    const eye = e.target.closest('[data-sfeye]');
+    if (eye) { const o = state.objects.find((q) => q.id === +eye.dataset.sfeye); if (o) setObjectHidden(o.id, !o.hidden); refreshSimpleModels(); return; }
+    const rm = e.target.closest('[data-sfremove]');
+    if (rm) { removeObjectById(+rm.dataset.sfremove); return; }
+    const li = e.target.closest('li[data-id]');
+    if (li) select(+li.dataset.id);
+  });
+  function removeObjectById(id) {
+    const o = state.objects.find((q) => q.id === id);
+    if (!o) return;
+    cancelAutoRun();
+    recordScene('Delete object', () => {
+      modelGroup.remove(o.mesh);
+      o.mesh.geometry.dispose();
+      state.objects = state.objects.filter((q) => q !== o);
+      if (generated.support === o) { generated.support = null; generated.result = null; touchupSession = null; state.generatedPeelContacts = null; }
+      if (state.selected === id || !state.objects.some((q) => q.id === state.selected)) state.selected = state.objects[0]?.id ?? null;
+      refreshList(); syncTransformInputs(); onObjectsChanged(); scheduleSlice(); scheduleSave();
+    });
+    if (!state.objects.length) resetSimpleSolve();
+    syncStudioChrome();
+  }
+  $('sfClearBtn').addEventListener('click', () => { clearAll(); resetSimpleSolve(); });
+  $('sfFileIn').addEventListener('change', (e) => { const fs = [...e.target.files]; e.target.value = ''; if (fs.length) { resetSimpleSolve(true); loadFiles(fs, { triggerAutoRun: false }); } });
+
+  // ---- step 2: solver sliders, two-way synced with the advanced controls
+  function syncSlidersFromAdvanced() {
+    const p = optPasses(), c = optTarget(), t = tipSpacing();
+    if (p) { $('sfPasses').value = String(Math.max(1, Math.min(20, Number(p.value) || 5))); }
+    if (c) { $('sfConfidence').value = String(Math.round((Number(c.value) || 0.9) * 100)); }
+    if (t) {
+      const v = parseFloat(t.value);
+      let idx = 1;
+      if (Number.isFinite(v)) idx = v >= 6.5 ? 0 : v <= 4.6 ? 2 : 1;
+      $('sfDensity').value = String(idx);
+    }
+    updateSliderLabels();
+  }
+  function updateSliderLabels() {
+    $('sfPassesVal').textContent = $('sfPasses').value;
+    $('sfConfidenceVal').textContent = $('sfConfidence').value + '%';
+    $('sfDensityVal').textContent = DENSITY[Number($('sfDensity').value)].label;
+  }
+  $('sfPasses').addEventListener('input', () => {
+    const p = optPasses();
+    if (p) { ensureOption(p, $('sfPasses').value, $('sfPasses').value); p.value = $('sfPasses').value; p.dispatchEvent(new Event('change', { bubbles: true })); }
+    updateSliderLabels();
+  });
+  $('sfConfidence').addEventListener('input', () => {
+    const c = optTarget();
+    if (c) { const v = (Number($('sfConfidence').value) / 100).toFixed(2); ensureOption(c, v, $('sfConfidence').value + '%'); c.value = v; c.dispatchEvent(new Event('change', { bubbles: true })); }
+    updateSliderLabels();
+  });
+  $('sfDensity').addEventListener('input', () => {
+    const t = tipSpacing();
+    if (t) { const sp = DENSITY[Number($('sfDensity').value)].spacing; t.value = sp === null ? '' : sp.toFixed(1); t.dispatchEvent(new Event('change', { bubbles: true })); }
+    updateSliderLabels();
+  });
+  document.addEventListener('change', (e) => {
+    const t = e.target;
+    if (t && t.matches && t.matches('#mcHost [data-el="optTarget"], #mcHost [data-el="optPasses"], #supportHost [data-el="tipSpacing"]')) syncSlidersFromAdvanced();
+  });
+  document.addEventListener('input', (e) => {
+    const t = e.target;
+    if (t && t.matches && t.matches('#supportHost [data-el="tipSpacing"]')) syncSlidersFromAdvanced();
+  });
+
+  // ---- step 3: solve, progress, status
+  let simpleRunning = false;
+  let simpleSolved = false;
+  let simpleSolveId = 0;
+  let simplePct = 0;
+  function setSimpleStatus(text, { muted = false } = {}) {
+    const el = $('sfStatus');
+    el.textContent = text;
+    el.classList.toggle('muted', muted);
+  }
+  function setSimpleProgress(pct, stateName) {
+    simplePct = Math.max(0, Math.min(100, Math.round(pct)));
+    $('sfProgressFill').style.width = simplePct + '%';
+    const bar = $('sfProgress');
+    bar.setAttribute('aria-valuenow', String(simplePct));
+    if (stateName) bar.dataset.state = stateName;
+    $('sfProgressPct').textContent = simplePct > 0 ? simplePct + '%' : '';
+  }
+  function resetSimpleSolve(keepStatus = false) {
+    simpleSolved = false;
+    $('sfExportRow').hidden = true;
+    setSimpleProgress(0, 'idle');
+    if (!keepStatus) setSimpleStatus(state.objects.length ? 'Ready to solve.' : 'Ready. Add a model to begin.', { muted: !state.objects.length });
+  }
+  function setSimpleRunning(on) {
+    simpleRunning = on;
+    $('sfSolveBtn').disabled = on || !state.objects.some((o) => o.role === 'part');
+    $('sfSolveBtn').textContent = on ? 'Solving...' : 'Solve';
+    $('sfCancelBtn').hidden = !on;
+    for (const id of ['sfPasses', 'sfConfidence', 'sfDensity']) $(id).disabled = on;
+  }
+  function humanizeDetail(detail, title) {
+    let d = String(detail || '').replace(/(\.\.\.|\.)\s*$/, '');
+    d = d.replace(/\s*\(>= 45 deg braces and branches\)/, '');
+    d = d.replace(/ \| /g, ', ').replace(/ -> /g, ' to ');
+    if (!d) d = String(title || 'Working');
+    return d;
+  }
+  simpleMirrorBanner = ({ visible, tone, title, detail, pct }) => {
+    if (!simpleRunning || !visible) return;
+    if (/cancel/i.test(title || '')) return;
+    setSimpleProgress(Math.max(simplePct, Math.min(97, pct)), 'running');
+    setSimpleStatus(humanizeDetail(detail, title) + '...');
+  };
+
+  function supportTipCount() {
+    try { if (touchupSession && touchupSession.current && touchupSession.current.tips) return touchupSession.current.tips.length; } catch {}
+    const r = generated.result;
+    if (r && Array.isArray(r.peelContacts)) return r.peelContacts.length;
+    return null;
+  }
+
+  function mergeSupportMeshes(chunks, contacts) {
+    const sup = generated.support;
+    if (!sup || chunks.length < 2) return;
+    const total = chunks.reduce((a, c) => a + c.length, 0);
+    const all = new Float32Array(total);
+    let off = 0;
+    for (const c of chunks) { all.set(c, off); off += c.length; }
+    sup.positions = all;
+    sup.triangles = all.length / 9;
+    sup.source = null;
+    sup.geomEdited = true;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(all.slice(), 3));
+    geo.computeVertexNormals();
+    sup.mesh.geometry.dispose();
+    sup.mesh.geometry = geo;
+    setBaseColors(sup);
+    applyTransform(sup);
+    if (generated.result) generated.result = { ...generated.result, peelContacts: contacts };
+    state.generatedPeelContacts = contacts;
+  }
+
+  async function runSimpleSolve() {
+    if (simpleRunning) return null;
+    const parts = state.objects.filter((o) => o.role === 'part');
+    if (!parts.length) { setSimpleStatus('Add a model to begin.', { muted: true }); return null; }
+    const myId = ++simpleSolveId;
+    cancelAutoRun(false);
+    simpleSolved = false;
+    $('sfExportRow').hidden = true;
+    setSimpleRunning(true);
+    setSimpleProgress(2, 'running');
+    setSimpleStatus('Starting solve...');
+    const alive = () => myId === simpleSolveId;
+    const t0 = performance.now();
+    try {
+      let summary = null;
+      if (parts.length === 1) {
+        select(parts[0].id);
+        summary = await runAutoWorkflow(parts[0]);
+      } else {
+        // Multiple models: orient each part, lay the plate out, support each part, then check peel and confidence.
+        const chunks = [], contacts = [];
+        let i = 0;
+        for (const part of parts) {
+          if (!alive()) return null;
+          i++;
+          select(part.id);
+          setSimpleProgress(4 + (i - 1) * (20 / parts.length), 'running');
+          setSimpleStatus('Orienting ' + part.name + ' (' + i + ' of ' + parts.length + ')...');
+          const apRes = await autoPoseUI.find({});
+          if (!alive()) return null;
+          if (apRes && apRes.recommendations && apRes.recommendations.length > 0) applyAutoPose(apRes.recommendations[0]);
+        }
+        setSimpleProgress(26, 'running');
+        setSimpleStatus('Laying out ' + parts.length + ' models on the plate...');
+        try { await plateUI.balance(); } catch {}
+        if (!alive()) return null;
+        i = 0;
+        for (const part of parts) {
+          if (!alive()) return null;
+          i++;
+          select(part.id);
+          setSimpleProgress(30 + (i - 1) * (30 / parts.length), 'running');
+          setSimpleStatus('Generating supports for ' + part.name + ' (' + i + ' of ' + parts.length + ')...');
+          supportUI.setMode('topo');
+          const res = await supportUI.generate({});
+          if (!alive()) return null;
+          if (res && generated.support) {
+            chunks.push(generated.support.positions.slice());
+            if (Array.isArray(res.peelContacts)) contacts.push(...res.peelContacts);
+          }
+        }
+        mergeSupportMeshes(chunks, contacts);
+        refreshList();
+        setSimpleProgress(64, 'running');
+        setSimpleStatus('Simulating peel forces and print confidence...');
+        const peelRes = await peelUI.run({});
+        if (!alive()) return null;
+        const mcRes = await mcUI.run({ trialCount: 120 });
+        if (!alive()) return null;
+        await waitForSliceIdle();
+        if (!alive()) return null;
+        const targetConf = Number(optTarget() && optTarget().value) || 0.9;
+        const pct = Math.round(mcRes?.successPct ?? ((mcRes?.successProbability || 0) * 100));
+        const verdict = peelRes?.verdict || 'PASS';
+        const gate = generated.result?.gate?.verdict || 'PASS';
+        const islandsAbove = state.slice && state.slice.summary ? Number(state.slice.summary.islandsAbovePlate) || 0 : 0;
+        summary = { completed: true, ready: pct >= Math.round(targetConf * 100) && verdict === 'PASS' && gate !== 'STOP' && islandsAbove === 0, confidencePct: pct, peelVerdict: verdict, gateVerdict: gate, islandsAbovePlate: islandsAbove, multi: true };
+        autoRunLastSummary = summary;
+      }
+      if (!alive()) return null;
+      if (!summary) {
+        setSimpleRunning(false);
+        setSimpleProgress(simplePct, 'warn');
+        setSimpleStatus('Solve stopped before finishing.');
+        return null;
+      }
+      const tips = supportTipCount();
+      const secs = ((performance.now() - t0) / 1000).toFixed(1);
+      const ready = summary.ready;
+      setSimpleProgress(100, ready ? 'done' : 'warn');
+      const bits = ['Solved: ' + summary.confidencePct + '% confidence'];
+      if (tips !== null) bits.push(tips + (tips === 1 ? ' tip' : ' tips'));
+      if (!ready) bits.push(summary.islandsAbovePlate > 0 ? summary.islandsAbovePlate + (summary.islandsAbovePlate === 1 ? ' island to review' : ' islands to review') : 'needs review');
+      setSimpleStatus(bits.join(', ') + '.');
+      $('sfStatus').title = 'Peel ' + summary.peelVerdict + ', support gate ' + summary.gateVerdict + ', ' + secs + ' s';
+      simpleSolved = true;
+      $('sfExportRow').hidden = false;
+      updateReadinessUI();
+      if (typeof renderReadyChip === 'function') { try { renderReadyChip(); } catch {} }
+      return summary;
+    } catch (e) {
+      if (alive()) {
+        setSimpleProgress(simplePct, 'err');
+        setSimpleStatus('Solve failed: ' + String((e && e.message) || e));
+      }
+      return null;
+    } finally {
+      if (alive()) setSimpleRunning(false);
+    }
+  }
+  function cancelSimpleSolve() {
+    simpleSolveId++;
+    cancelAutoRun(true);
+    try { supportUI.cancel(); } catch {}
+    setSimpleRunning(false);
+    setSimpleProgress(0, 'idle');
+    setSimpleStatus('Solve canceled.');
+  }
+  $('sfSolveBtn').addEventListener('click', () => runSimpleSolve());
+  $('sfCancelBtn').addEventListener('click', () => cancelSimpleSolve());
+  $('sfExportStlBtn').addEventListener('click', () => exportSTL());
+  $('sfExport3mfBtn').addEventListener('click', () => export3MF());
+
+  // Model changes after a solve make the result stale.
+  {
+    const origChanged = onObjectsChanged;
+    onObjectsChanged = function () {
+      const r = origChanged.apply(this, arguments);
+      if (!simpleRunning && simpleSolved && !(generated.support && state.objects.includes(generated.support))) resetSimpleSolve();
+      return r;
+    };
+  }
+
+  // Readiness rows that point at a detailed tab open Advanced settings on that tab.
+  // (Handled by wrapping setTab calls from the readiness popover only.)
+
+  syncSlidersFromAdvanced();
+  refreshSimpleModels();
+  setSimpleProgress(0, 'idle');
+
+  Object.assign(window.SupportStudio, {
+    simple: {
+      get advanced() { return toggle.checked; },
+      setAdvanced,
+      solve: () => runSimpleSolve(),
+      cancel: () => cancelSimpleSolve(),
+      get running() { return simpleRunning; },
+      get solved() { return simpleSolved; },
+      status: () => $('sfStatus').textContent,
+      progress: () => simplePct,
+      parse3MF,
+    },
+  });
+}
+
+initSimpleWorkflow();

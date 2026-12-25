@@ -131,6 +131,7 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
           '<input type="range" data-el="rem" min="0" max="1.5" step="0.05" value="0.75"></label>' +
         '<div class="grid2 supsizes">' +
           '<label>Target margin (x)<input type="number" data-el="targetMargin" value="2.0" min="0.5" max="10" step="0.1"></label>' +
+          '<label>Tip spacing (mm)<input type="number" data-el="tipSpacing" placeholder="Auto" min="2" max="12" step="0.1"></label>' +
         "</div>" +
         '<label class="chk"><input type="checkbox" data-el="n1" checked> Hard N-1 redundancy</label>' +
       "</div>" +
@@ -323,6 +324,9 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
     // The clearance input drives the gate threshold and the generator's routing clearance.
     // Routing clearance keeps the generator default (0.85 mm) unless the user asks for more.
     if (o.gateClearanceMm) o.minClearanceMm = Math.max(0.85, o.gateClearanceMm);
+    // Optional tip spacing override (blank = engine or style default).
+    const ts = el.tipSpacing ? parseFloat(el.tipSpacing.value) : NaN;
+    if (Number.isFinite(ts) && ts > 0) o.tipSpacingMm = ts;
     return o;
   }
 

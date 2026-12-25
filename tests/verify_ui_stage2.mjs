@@ -38,6 +38,7 @@ const dirClose = (d, e) => d.every((x, i) => Math.abs(x - e[i]) < 0.03);
 
 try {
   await page.goto(base + 'index.html');
+  await page.evaluate(() => { const t = document.getElementById('advancedSettingsToggle'); if (t && !t.checked) { t.checked = true; t.dispatchEvent(new Event('change', { bubbles: true })); } }); // advanced tabs live behind Advanced settings now
   await page.waitForFunction(() => document.body.dataset.ready === '1', null, { timeout: 15000 }).catch(() => {});
   await page.click('#sampleBtn');
   await page.waitForFunction(() => document.querySelectorAll('#objList li[data-id]').length >= 2, null, { timeout: 15000 });

@@ -645,3 +645,54 @@ body.studio .topbar{z-index:35}
   .appmenu .mobilemenuswitch button{flex:1;justify-content:center;padding:5px 4px;font-size:12px;color:var(--muted);border-radius:6px}
   .appmenu .mobilemenuswitch button[aria-selected="true"]{background:#fff;color:var(--ink);box-shadow:0 1px 2px rgba(0,0,0,.1)}
 }
+
+/* Simple workflow: minimal 3-step right inspector, advanced tabs behind a checkbox */
+body.studio.simple-mode .side > .tabs,body.studio.simple-mode .side > .tabpane,body.studio.simple-mode .side > .autorun-banner{display:none!important}
+body.studio:not(.simple-mode) .simpleflow{display:none}
+.advbar{display:flex;justify-content:flex-end;padding:6px 0 2px}
+.advchk{display:inline-flex;flex-direction:row;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer;user-select:none}
+.advchk input{margin:0;accent-color:var(--blue);width:14px;height:14px}
+.simpleflow{display:flex;flex-direction:column;gap:0;padding-top:2px}
+.sfstep{padding:14px 0 16px;border-bottom:1px solid var(--hair)}
+.sfstep:last-child{border-bottom:0}
+.sfhead{display:flex;align-items:baseline;justify-content:space-between;margin:0 0 10px}
+.sfhead h2{margin:0;font-size:13px;font-weight:600;letter-spacing:-.005em;color:var(--ink)}
+.sflink{border:0;background:none;padding:0;font-size:12px;color:var(--blue);cursor:pointer}
+.sflink:hover{text-decoration:underline}
+.sfadd{display:flex;align-items:center;justify-content:center;min-height:34px;border-radius:9px;background:#ececf0;color:var(--ink);font-size:13px;font-weight:500;cursor:pointer;position:relative}
+.sfadd:hover{background:#e4e4e9}
+.sfadd input{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%}
+.sfadd:focus-within{box-shadow:0 0 0 3px rgba(0,113,227,.25)}
+.sflist{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column;gap:2px}
+.sflist:empty{display:none}
+.sflist li{display:flex;align-items:center;gap:6px;padding:4px 4px 4px 8px;border-radius:8px;cursor:pointer;font-size:13px;min-height:30px}
+.sflist li:hover{background:#f0f0f3}
+.sflist li.sel{background:#e8f1fc}
+.sflist li.hiddenobj .nm{color:var(--muted)}
+.sflist .dot{width:8px;height:8px;border-radius:50%;flex:none}
+.sflist .nm{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sflist .role{font-size:11px;color:var(--muted);flex:none}
+.sflist button{border:0;background:none;padding:3px;border-radius:6px;color:var(--muted);cursor:pointer;display:inline-flex;flex:none}
+.sflist button:hover{background:rgba(0,0,0,.06);color:var(--ink)}
+.sflist button svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.sfsample[hidden]{display:none}
+.sfslider{display:grid;grid-template-columns:1fr auto;align-items:center;row-gap:4px;margin:0 0 12px;font-size:13px}
+.sfslider:last-child{margin-bottom:0}
+.sflabel{color:var(--ink)}
+.sfval{color:var(--muted);font-size:12px;text-align:right}
+.sfslider input[type=range]{grid-column:1 / span 2;width:100%;margin:0;accent-color:var(--blue);height:20px}
+.sfsolvebtns{display:flex;gap:8px}
+.sfsolvebtns .btn.primary{flex:1 1 auto;min-height:36px;font-weight:600;border-radius:9px}
+.sfsolvebtns .btn.secondary{flex:none}
+.sfprogress{height:8px;border-radius:999px;background:#d6d6dc;overflow:hidden;margin:12px 0 6px}
+.sffill{height:100%;width:0%;background:var(--blue);border-radius:999px;transition:width .25s ease}
+.sfprogress[data-state="done"] .sffill{background:#1d7a38}
+.sfprogress[data-state="warn"] .sffill{background:#b46810}
+.sfprogress[data-state="err"] .sffill{background:#c92a2a}
+.sfprogressread{display:block;font-size:12px;line-height:1.4}
+.sfstatus{color:var(--ink);min-width:0}
+.sfstatus.muted{color:var(--muted)}
+.sfpct{color:var(--muted);flex:none;font-variant-numeric:tabular-nums}
+.sfexport{display:flex;gap:8px;margin-top:12px}
+.sfexport .btn{flex:1 1 0}
+.sfexport[hidden]{display:none}

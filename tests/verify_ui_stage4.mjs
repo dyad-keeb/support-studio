@@ -34,6 +34,7 @@ const shotDir = '/workspace/ui_audit';
 try {
   mkdirSync(shotDir, { recursive: true });
   await page.goto(base + 'index.html');
+  await page.evaluate(() => { const t = document.getElementById('advancedSettingsToggle'); if (t && !t.checked) { t.checked = true; t.dispatchEvent(new Event('change', { bubbles: true })); } }); // advanced tabs live behind Advanced settings now
   await page.waitForFunction(() => document.body.dataset.ready === '1', null, { timeout: 15000 }).catch(() => {});
   await page.waitForTimeout(500);
 
