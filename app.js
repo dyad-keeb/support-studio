@@ -643,7 +643,7 @@ async function runSliceInner() {
   hooks.onSlice.forEach((fn) => { try { fn(res); } catch (e) { console.error(e); } });
 }
 
-function setStatus(msg, err = false) { const s = $('sliceStatus'); s.textContent = msg; s.classList.toggle('err', err); }
+function setStatus(msg, err = false) { const s = $('sliceStatus'); s.textContent = msg; s.classList.toggle('err', err); if (err) { const sf = $('sfStatus'); if (sf) { sf.textContent = msg; sf.classList.remove('muted'); } } }
 
 function layerZ(i) { const s = state.slice; return s.zBase + (i + 0.5) * s.layerHeight; }
 
@@ -1446,7 +1446,7 @@ function toggleRole(id) {
   scheduleSave();
   requestRender();
 }
-$('fileIn').addEventListener('change', (e) => { loadFiles([...e.target.files], { triggerAutoRun: 'file' }); e.target.value = ''; });
+$('fileIn').addEventListener('change', async (e) => { const fs = [...e.target.files]; try { if (fs.length) await loadFiles(fs, { triggerAutoRun: 'file' }); } finally { e.target.value = ''; } });
 $('sampleBtn').onclick = () => loadSample();
 $('exportBtn').onclick = () => exportSTL();
 $('clearBtn').onclick = () => clearAll();
@@ -5488,7 +5488,7 @@ function initSimpleWorkflow() {
     syncStudioChrome();
   }
   $('sfClearBtn').addEventListener('click', () => { clearAll(); resetSimpleSolve(); });
-  $('sfFileIn').addEventListener('change', (e) => { const fs = [...e.target.files]; e.target.value = ''; if (fs.length) { resetSimpleSolve(true); loadFiles(fs, { triggerAutoRun: false }); } });
+  $('sfFileIn').addEventListener('change', async (e) => { const fs = [...e.target.files]; try { if (fs.length) { resetSimpleSolve(true); await loadFiles(fs, { triggerAutoRun: false }); } } finally { e.target.value = ''; } });
 
   // ---- step 2: solver sliders, two-way synced with the advanced controls
   function syncSlidersFromAdvanced() {

@@ -661,7 +661,7 @@ body.studio:not(.simple-mode) .simpleflow{display:none}
 .sflink:hover{text-decoration:underline}
 .sfadd{display:flex;align-items:center;justify-content:center;min-height:34px;border-radius:9px;background:#ececf0;color:var(--ink);font-size:13px;font-weight:500;cursor:pointer;position:relative}
 .sfadd:hover{background:#e4e4e9}
-.sfadd input{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%}
+.sfadd input{display:none}
 .sfadd:focus-within{box-shadow:0 0 0 3px rgba(0,113,227,.25)}
 .sflist{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column;gap:2px}
 .sflist:empty{display:none}

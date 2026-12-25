@@ -23,7 +23,7 @@
     <label class="sel"><span class="sr-only">Printer</span>
       <select id="printerSel" aria-label="Printer"></select>
     </label>
-    <label class="btn secondary file">Open<input type="file" id="fileIn" accept=".stl,.obj,.3mf" multiple></label>
+    <label class="btn secondary file">Open<input type="file" id="fileIn" multiple></label>
     <button class="btn secondary" id="sampleBtn">Sample</button>
     <button class="btn primary" id="exportBtn" disabled>Export</button>
     <span class="topsep" aria-hidden="true"></span>
@@ -166,7 +166,7 @@
     <div class="simpleflow" id="simpleFlow">
       <section class="sfstep" id="sfModels">
         <div class="sfhead"><h2>1. Models</h2><button type="button" class="sflink" id="sfClearBtn" hidden>Clear all</button></div>
-        <label class="sfadd" id="sfAddLabel">+ Add models<input type="file" id="sfFileIn" accept=".stl,.obj,.3mf" multiple aria-label="Add models"></label>
+        <label class="sfadd" id="sfAddLabel">+ Add models<input type="file" id="sfFileIn" multiple aria-label="Add models"></label>
         <ul class="sflist" id="sfModelList" aria-label="Loaded models"></ul>
       </section>
       <section class="sfstep" id="sfSolver">

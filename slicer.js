@@ -22,9 +22,9 @@ export function parseSTL(buffer) {
   }
   // ASCII
   const text = new TextDecoder().decode(bytes);
-  if (!/^\s*solid/.test(text) || !/facet/.test(text)) throw new Error('Not an STL file');
+  if (!/^\s*solid/i.test(text) || !/facet/i.test(text)) throw new Error('Not an STL file');
   const vals = [];
-  const re = /vertex\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)/g;
+  const re = /vertex\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)/gi;
   let m;
   while ((m = re.exec(text))) vals.push(parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]));
   const n = Math.floor(vals.length / 9);
