@@ -52,8 +52,9 @@ function createPlateWorker() {
  * @param {HTMLElement} o.containerEl
  * @param {Function} o.getInput        () => { parts: [{ id, name, positions }], vatConfig, calibration } | null
  * @param {Function} o.onApplyOffsets  (offsets) => void
+ * @param {Function} o.onExport3MF     () => export the arranged plate as one multi-object .3mf
  */
-export function createPlateLayoutUI({ containerEl, getInput, onApplyOffsets } = {}) {
+export function createPlateLayoutUI({ containerEl, getInput, onApplyOffsets, onExport3MF } = {}) {
   const sec = document.createElement("section");
   sec.className = "platesec";
   sec.id = "plateLayoutSection";
@@ -66,7 +67,8 @@ export function createPlateLayoutUI({ containerEl, getInput, onApplyOffsets } = 
       '<div><dt>Worst part margin</dt><dd data-el="margin">-</dd></div>' +
     '</dl>' +
     '<button type="button" class="btn secondary wide platebtn" data-act="balance" disabled>Balance plate</button>' +
-    '<p class="status" data-el="status"></p>';
+    '<p class="status" data-el="status"></p>' +
+    '<button type="button" class="btn secondary wide platebtn" data-act="export3mf" disabled>Export plate .3MF</button>';
   containerEl.appendChild(sec);
 
   const el = {};
@@ -108,6 +110,7 @@ export function createPlateLayoutUI({ containerEl, getInput, onApplyOffsets } = 
     const inp = getInput ? getInput() : null;
     const parts = inp && Array.isArray(inp.parts) ? inp.parts : [];
     balBtn.disabled = busy || parts.length < 2;
+    expBtn.disabled = !parts.length;
     el.count.textContent = String(parts.length);
 
     if (!parts.length) {
@@ -183,6 +186,8 @@ export function createPlateLayoutUI({ containerEl, getInput, onApplyOffsets } = 
     }
   }
 
+  const expBtn = sec.querySelector('[data-act="export3mf"]');
+  expBtn.addEventListener("click", () => { if (onExport3MF) onExport3MF(); });
   balBtn.addEventListener("click", balance);
   refresh();
 

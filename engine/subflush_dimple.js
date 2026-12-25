@@ -148,7 +148,58 @@ function measureLocalThicknessMm(positions, hash, ox, oy, oz, dx, dy, dz, maxPro
   return Number.isFinite(bestT) ? (bestT + startEps) : Infinity;
 }
 
-// Distance from point to nearest non-mating triangle vertex (edge guard), via the spatial hash.
+// Squared distance from point p to triangle abc (Ericson, Real-Time Collision Detection).
+function pointTriDist2(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz) {
+  const abx = bx - ax, aby = by - ay, abz = bz - az;
+  const acx = cx - ax, acy = cy - ay, acz = cz - az;
+  const apx = px - ax, apy = py - ay, apz = pz - az;
+  const d1 = abx * apx + aby * apy + abz * apz;
+  const d2 = acx * apx + acy * apy + acz * apz;
+  let qx, qy, qz;
+  if (d1 <= 0 && d2 <= 0) {
+    qx = ax; qy = ay; qz = az;
+  } else {
+    const bpx = px - bx, bpy = py - by, bpz = pz - bz;
+    const d3 = abx * bpx + aby * bpy + abz * bpz;
+    const d4 = acx * bpx + acy * bpy + acz * bpz;
+    if (d3 >= 0 && d4 <= d3) {
+      qx = bx; qy = by; qz = bz;
+    } else {
+      const vc = d1 * d4 - d3 * d2;
+      if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+        const w = d1 / (d1 - d3);
+        qx = ax + w * abx; qy = ay + w * aby; qz = az + w * abz;
+      } else {
+        const cpx = px - cx, cpy = py - cy, cpz = pz - cz;
+        const d5 = abx * cpx + aby * cpy + abz * cpz;
+        const d6 = acx * cpx + acy * cpy + acz * cpz;
+        if (d6 >= 0 && d5 <= d6) {
+          qx = cx; qy = cy; qz = cz;
+        } else {
+          const vb = d5 * d2 - d1 * d6;
+          if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+            const w = d2 / (d2 - d6);
+            qx = ax + w * acx; qy = ay + w * acy; qz = az + w * acz;
+          } else {
+            const va = d3 * d6 - d5 * d4;
+            if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
+              const w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+              qx = bx + w * (cx - bx); qy = by + w * (cy - by); qz = bz + w * (cz - bz);
+            } else {
+              const denom = va + vb + vc;
+              const vv = vb / denom, ww = vc / denom;
+              qx = ax + abx * vv + acx * ww; qy = ay + aby * vv + acy * ww; qz = az + abz * vv + acz * ww;
+            }
+          }
+        }
+      }
+    }
+  }
+  const dx = px - qx, dy = py - qy, dz = pz - qz;
+  return dx * dx + dy * dy + dz * dz;
+}
+
+// Distance from point to nearest non-mating triangle (side-wall guard), via the spatial hash.
 function minDistToNonMating(positions, tags, hash, x, y, z, maxR = 2.0) {
   if (!tags) return Infinity;
   const maxR2 = maxR * maxR;
@@ -171,13 +222,13 @@ function minDistToNonMating(positions, tags, hash, x, y, z, maxR = 2.0) {
           hash.stamp[t] = sid;
           if (tags[t] === CLASS_DIMPLE_ALLOWED_VAL) continue;
           const o = t * 9;
-          for (let k = 0; k < 3; k++) {
-            const ddx = positions[o + k * 3] - x;
-            const ddy = positions[o + k * 3 + 1] - y;
-            const ddz = positions[o + k * 3 + 2] - z;
-            const d2 = ddx * ddx + ddy * ddy + ddz * ddz;
-            if (d2 < best2) best2 = d2;
-          }
+          const d2 = pointTriDist2(
+            x, y, z,
+            positions[o], positions[o + 1], positions[o + 2],
+            positions[o + 3], positions[o + 4], positions[o + 5],
+            positions[o + 6], positions[o + 7], positions[o + 8],
+          );
+          if (d2 < best2) best2 = d2;
         }
       }
     }
@@ -548,6 +599,92 @@ function localPatchIsClosedWithDimples(origTrisFlat, newTrisFlat) {
   return true;
 }
 
+// Build the re-triangulated coplanar patch for one connected mating-face component with the
+// given dimple holes bridged in. Returns { newTris, holeRings } or null when bridging,
+// ear clipping, or the local closed-patch check fails.
+function buildDimpledPatchTris(localDimples, outerPoly, nx, ny, nz, ox, oy, oz, u, v, origFlat) {
+  const ordered = localDimples.slice();
+  ordered.sort((a, b) => (b.cu + b.rm) - (a.cu + a.rm));
+
+  let nextVid = outerPoly.length;
+  let merged = outerPoly.slice();
+  const holeRings = [];
+  let bridgeOk = true;
+
+  for (let hi = 0; hi < ordered.length; hi++) {
+    const hd = ordered[hi];
+    const dm = hd.dm;
+    const sides = Math.max(10, Math.min(24, Number(dm.sides || 16)));
+    const holePts = [];
+    const floorPts = [];
+    const dep = Number(dm.depthMm);
+    for (let s = 0; s < sides; s++) {
+      const ang = -(s * 2 * Math.PI) / sides;
+      const ca = Math.cos(ang), sa = Math.sin(ang);
+      const mu = hd.cu + hd.rm * ca;
+      const mv = hd.cv + hd.rm * sa;
+      const mx = ox + u[0] * mu + v[0] * mv;
+      const my = oy + u[1] * mu + v[1] * mv;
+      const mz = oz + u[2] * mu + v[2] * mv;
+      holePts.push({ vid: nextVid++, u: mu, v: mv, x: mx, y: my, z: mz });
+
+      const fu = hd.cu + hd.rb * ca;
+      const fv = hd.cv + hd.rb * sa;
+      const fx = ox + u[0] * fu + v[0] * fv - nx * dep;
+      const fy = oy + u[1] * fu + v[1] * fv - ny * dep;
+      const fz = oz + u[2] * fu + v[2] * fv - nz * dep;
+      floorPts.push({ x: fx, y: fy, z: fz });
+    }
+    const nextMerged = bridgeHoleIntoOuter(merged, holePts);
+    if (!nextMerged) { bridgeOk = false; break; }
+    merged = nextMerged;
+    holeRings.push({
+      hd,
+      holePts,
+      floorPts,
+      floorCenter: [
+        ox + u[0] * hd.cu + v[0] * hd.cv - nx * dep,
+        oy + u[1] * hd.cu + v[1] * hd.cv - ny * dep,
+        oz + u[2] * hd.cu + v[2] * hd.cv - nz * dep,
+      ],
+    });
+  }
+  if (!bridgeOk) return null;
+
+  const patchTris = earClipCCW(merged);
+  if (!patchTris || !patchTris.length) return null;
+
+  const newTris = [];
+  const pushTri = (a, b, c) => {
+    newTris.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+  };
+
+  for (let ti = 0; ti < patchTris.length; ti++) {
+    const [a, b, c] = patchTris[ti];
+    const e1x = b.x - a.x, e1y = b.y - a.y, e1z = b.z - a.z;
+    const e2x = c.x - a.x, e2y = c.y - a.y, e2z = c.z - a.z;
+    const dot = (e1y * e2z - e1z * e2y) * nx + (e1z * e2x - e1x * e2z) * ny + (e1x * e2y - e1y * e2x) * nz;
+    if (dot >= 0) pushTri([a.x, a.y, a.z], [b.x, b.y, b.z], [c.x, c.y, c.z]);
+    else pushTri([a.x, a.y, a.z], [c.x, c.y, c.z], [b.x, b.y, b.z]);
+  }
+
+  for (let hi = 0; hi < holeRings.length; hi++) {
+    const { holePts, floorPts, floorCenter } = holeRings[hi];
+    const sides = holePts.length;
+    for (let s = 0; s < sides; s++) {
+      const j = (s + 1) % sides;
+      const mA = holePts[s], mB = holePts[j];
+      const fA = floorPts[s], fB = floorPts[j];
+      pushTri([mB.x, mB.y, mB.z], [mA.x, mA.y, mA.z], [fA.x, fA.y, fA.z]);
+      pushTri([mB.x, mB.y, mB.z], [fA.x, fA.y, fA.z], [fB.x, fB.y, fB.z]);
+      pushTri(floorCenter, [fB.x, fB.y, fB.z], [fA.x, fA.y, fA.z]);
+    }
+  }
+
+  if (!localPatchIsClosedWithDimples(origFlat, newTris)) return null;
+  return { newTris, holeRings };
+}
+
 /**
  * Carve exact watertight countersunk subflush dimples into a triangle mesh.
  * Leaves all non-dimpled triangles untouched. Guarantees 0 open boundary edges.
@@ -711,7 +848,7 @@ export function carveSubflushDimples(partPositions, dimples = [], tags = null) {
         if (assignedDimples.has(dm.id)) continue;
         const rm = Number(dm.mouthRadiusMm || dm.radiusMm);
         const uv = to2D(dm.x, dm.y, dm.z);
-        if (!circleStrictlyInsidePoly(uv.u, uv.v, rm, outerPoly, 0.04)) continue;
+        if (!circleStrictlyInsidePoly(uv.u, uv.v, rm, outerPoly, 0.45)) continue;
         let overlap = false;
         for (let k = 0; k < localDimples.length; k++) {
           const prev = localDimples[k];
@@ -722,84 +859,27 @@ export function carveSubflushDimples(partPositions, dimples = [], tags = null) {
       }
       if (!localDimples.length) continue;
 
-      localDimples.sort((a, b) => (b.cu + b.rm) - (a.cu + a.rm));
-
-      let nextVid = outerPoly.length;
-      let merged = outerPoly.slice();
-      const holeRings = [];
-      let bridgeOk = true;
-
-      for (let hi = 0; hi < localDimples.length; hi++) {
-        const hd = localDimples[hi];
-        const dm = hd.dm;
-        const sides = Math.max(10, Math.min(24, Number(dm.sides || 16)));
-        const holePts = [];
-        const floorPts = [];
-        const dep = Number(dm.depthMm);
-        for (let s = 0; s < sides; s++) {
-          const ang = -(s * 2 * Math.PI) / sides;
-          const ca = Math.cos(ang), sa = Math.sin(ang);
-          const mu = hd.cu + hd.rm * ca;
-          const mv = hd.cv + hd.rm * sa;
-          const mx = ox + u[0] * mu + v[0] * mv;
-          const my = oy + u[1] * mu + v[1] * mv;
-          const mz = oz + u[2] * mu + v[2] * mv;
-          holePts.push({ vid: nextVid++, u: mu, v: mv, x: mx, y: my, z: mz });
-
-          const fu = hd.cu + hd.rb * ca;
-          const fv = hd.cv + hd.rb * sa;
-          const fx = ox + u[0] * fu + v[0] * fv - nx * dep;
-          const fy = oy + u[1] * fu + v[1] * fv - ny * dep;
-          const fz = oz + u[2] * fu + v[2] * fv - nz * dep;
-          floorPts.push({ x: fx, y: fy, z: fz });
+      const patchGeom = [outerPoly, nx, ny, nz, ox, oy, oz, u, v, origFlat];
+      let built = buildDimpledPatchTris(localDimples, ...patchGeom);
+      if (!built && localDimples.length > 1) {
+        // Multi-hole bridging can fail for some hole layouts (for example several holes whose
+        // bridge rays line up on the same outer vertex). Keep the largest greedy subset that
+        // carves cleanly instead of dropping every dimple on the patch.
+        let keptLocal = [];
+        for (let li = 0; li < localDimples.length; li++) {
+          const trial = keptLocal.concat([localDimples[li]]);
+          const b = buildDimpledPatchTris(trial, ...patchGeom);
+          if (b) { keptLocal = trial; built = b; }
         }
-        const nextMerged = bridgeHoleIntoOuter(merged, holePts);
-        if (!nextMerged) { bridgeOk = false; break; }
-        merged = nextMerged;
-        holeRings.push({
-          hd,
-          holePts,
-          floorPts,
-          floorCenter: [
-            ox + u[0] * hd.cu + v[0] * hd.cv - nx * dep,
-            oy + u[1] * hd.cu + v[1] * hd.cv - ny * dep,
-            oz + u[2] * hd.cu + v[2] * hd.cv - nz * dep,
-          ],
-        });
-      }
-      if (!bridgeOk) continue;
-
-      const patchTris = earClipCCW(merged);
-      if (!patchTris || !patchTris.length) continue;
-
-      const newTris = [];
-      const pushTri = (a, b, c) => {
-        newTris.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
-      };
-
-      for (let ti = 0; ti < patchTris.length; ti++) {
-        const [a, b, c] = patchTris[ti];
-        const e1x = b.x - a.x, e1y = b.y - a.y, e1z = b.z - a.z;
-        const e2x = c.x - a.x, e2y = c.y - a.y, e2z = c.z - a.z;
-        const dot = (e1y * e2z - e1z * e2y) * nx + (e1z * e2x - e1x * e2z) * ny + (e1x * e2y - e1y * e2x) * nz;
-        if (dot >= 0) pushTri([a.x, a.y, a.z], [b.x, b.y, b.z], [c.x, c.y, c.z]);
-        else pushTri([a.x, a.y, a.z], [c.x, c.y, c.z], [b.x, b.y, b.z]);
-      }
-
-      for (let hi = 0; hi < holeRings.length; hi++) {
-        const { holePts, floorPts, floorCenter } = holeRings[hi];
-        const sides = holePts.length;
-        for (let s = 0; s < sides; s++) {
-          const j = (s + 1) % sides;
-          const mA = holePts[s], mB = holePts[j];
-          const fA = floorPts[s], fB = floorPts[j];
-          pushTri([mB.x, mB.y, mB.z], [mA.x, mA.y, mA.z], [fA.x, fA.y, fA.z]);
-          pushTri([mB.x, mB.y, mB.z], [fA.x, fA.y, fA.z], [fB.x, fB.y, fB.z]);
-          pushTri(floorCenter, [fB.x, fB.y, fB.z], [fA.x, fA.y, fA.z]);
+        if (!built) {
+          for (let li = 0; li < localDimples.length && !built; li++) {
+            const b = buildDimpledPatchTris([localDimples[li]], ...patchGeom);
+            if (b) built = b;
+          }
         }
       }
-
-      if (!localPatchIsClosedWithDimples(origFlat, newTris)) continue;
+      if (!built) continue;
+      const { newTris, holeRings } = built;
 
       for (let i = 0; i < comp.length; i++) removeSet.add(comp[i]);
       for (let i = 0; i < newTris.length; i++) appended.push(newTris[i]);

@@ -9,11 +9,15 @@ import { buildSelectionMesh, rleEncodeTags, rleDecodeTags } from './selection_en
 import { createSelectionUI, applyTagColorsToGeometry } from './selection_ui.js';
 import { createPeelUI, MARGIN_COLORS } from './peel_ui.js';
 import { createSupportUI } from './support_ui.js';
+import { build3MF, buildReadinessSummary } from './engine/threemf_exporter.js';
 import { carveSubflushDimples } from './engine/subflush_dimple.js';
+import { createTouchupSession, deleteTip, addTip, cycleTipGrade, undoTouchup, resetTouchup, touchupStatusText } from './engine/support_touchup.js';
 import { calibrationStore } from './calibration_store.js';
+import { toPeelSimParams } from './engine/calibration_profile.js';
 import { createAutoPoseUI } from './autopose_ui.js';
 import { createPlateLayoutUI } from './plate_ui.js';
 import { createMonteCarloUI } from './mc_ui.js';
+import { selfHealZBands } from './engine/confidence_optimizer.js';
 import { subsampleForAnalysis, subsamplePairForAnalysis } from './engine/mesh_subsample.js';
 
 const $ = (id) => document.getElementById(id);
@@ -478,7 +482,7 @@ function refreshList() {
   else ul.innerHTML = state.objects.map((o) => '<li data-id="' + o.id + '" class="' + (o.id === state.selected ? 'sel' : '') + '"><span class="dot" style="background:' + (o.role === 'support' ? '#e8863a' : '#d9d8d3') + '"></span><span class="nm" title="' + escapeHtml(o.name) + '">' + escapeHtml(o.name) + '</span><span class="tri">' + o.triangles.toLocaleString('en-US') + ' tri</span><button type="button" class="rolebtn' + (o.role === 'support' ? ' support' : '') + '" data-role-id="' + o.id + '" title="Switch between part and support" aria-label="' + escapeHtml(o.name) + ' is a ' + (o.role === 'support' ? 'support' : 'part') + '. Click to switch.">' + (o.role === 'support' ? 'Support' : 'Part') + '</button></li>').join('');
   const has = state.objects.length > 0, sel = !!selected();
   for (const id of ['dupBtn', 'delBtn']) $(id).disabled = !sel;
-  for (const id of ['clearBtn', 'exportBtn', 'dropBtn', 'centerBtn', 'resetBtn']) $(id).disabled = !has;
+  for (const id of ['clearBtn', 'exportBtn', 'export3mfBtn', 'dropBtn', 'centerBtn', 'resetBtn']) $(id).disabled = !has;
   requestRender();
 }
 
@@ -790,6 +794,76 @@ function exportSTL() {
   return buf;
 }
 
+// Visible plate objects as separate named 3MF objects, world transforms baked in.
+// The supported part uses its dimpled geometry when dimples were carved.
+function plateExportObjects() {
+  const showSup = $('showSupports').checked;
+  const objs = state.objects.filter((o) => !(o.role === 'support' && !showSup));
+  const parts = objs.filter((o) => o.role !== 'support');
+  const out = [];
+  let pi = 0, si = 0;
+  const supCount = objs.length - parts.length;
+  for (const o of objs) {
+    const positions = effectivePartWorldPositions(o);
+    if (!positions || !positions.length) continue;
+    if (o.role === 'support') {
+      si++;
+      out.push({ name: supCount > 1 ? 'Supports ' + si : 'Supports', role: 'support', positions });
+    } else {
+      pi++;
+      const base = String(o.name || '').replace(/\.stl$/i, '').trim();
+      out.push({ name: base || (parts.length > 1 ? 'Part ' + pi : 'Part'), role: 'part', positions });
+    }
+  }
+  return out;
+}
+
+function downloadBytes(bytes, name, type) {
+  const blob = new Blob([bytes], { type });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+function export3MF() {
+  const objects = plateExportObjects();
+  if (!objects.length) return null;
+  const out = build3MF(objects, { title: 'Support Studio plate' });
+  downloadBytes(out.bytes, 'support_studio_plate.3mf', 'model/3mf');
+  return out;
+}
+
+function currentPlateBounds() {
+  const d = plateDims(state.printer);
+  return { minX: 0, maxX: d.lcdLong, minY: 0, maxY: d.lcdShort };
+}
+
+function currentStiffnessReport() {
+  const ok = generated.result && generated.support && state.objects.includes(generated.support);
+  if (!ok) return null;
+  return generated.result.stiffnessReport || generated.result.stiffnessRefinement || generated.result.stats || null;
+}
+
+function readinessSummary() {
+  if (!state.objects.length) return null;
+  const objects = plateExportObjects();
+  if (!objects.length) return null;
+  const peel = typeof peelUI !== 'undefined' && peelUI && peelUI.result ? peelUI.result : null;
+  return buildReadinessSummary({ objects, peelResult: peel, stiffnessReport: currentStiffnessReport(), plateBounds: currentPlateBounds() });
+}
+
+function updateReadinessUI() {
+  const sum = readinessSummary();
+  const el = $('exportReady');
+  if (el) {
+    el.hidden = !sum;
+    el.textContent = sum ? sum.line + (sum.clearanceIssues.length ? ' (' + sum.clearanceIssues[0] + ')' : '') : '';
+  }
+  if (supportUI && supportUI.updateReadiness) supportUI.updateReadiness();
+}
+
 
 // ---------------------------------------------------------------- session checkpoint (IndexedDB)
 let saveTimer = null, restoring = false, saveCount = 0;
@@ -911,6 +985,58 @@ const dimpleGroup = new THREE.Group();
 scene.add(dimpleGroup);
 const dimpleMat = new THREE.MeshStandardMaterial({ color: 0x5b7fa6, roughness: 0.5 });
 
+// Flagged part stiffness-jump Z-bands: subtle translucent amber slabs around the part bounds.
+const stiffnessJumpGroup = new THREE.Group();
+stiffnessJumpGroup.name = 'stiffnessJumps';
+scene.add(stiffnessJumpGroup);
+let showStiffnessJumps = true;
+function clearStiffnessJumpOverlay() {
+  for (const c of stiffnessJumpGroup.children.slice()) {
+    stiffnessJumpGroup.remove(c);
+    c.traverse((n) => {
+      if (n.geometry) n.geometry.dispose();
+      if (n.material) n.material.dispose();
+    });
+  }
+}
+function stiffnessJumpBandsOf(res) {
+  const rep = res && (res.stiffnessReport || res.stiffnessRefinement);
+  const bands = rep && Array.isArray(rep.partDiscontinuities) ? rep.partDiscontinuities : [];
+  return bands.filter((b) => b && Number.isFinite(b.zLoMm) && Number.isFinite(b.zHiMm));
+}
+function updateStiffnessJumpOverlay() {
+  clearStiffnessJumpOverlay();
+  const part = generated.part;
+  if (!showStiffnessJumps || !generated.result || !part || !state.objects.includes(part)) return 0;
+  if (generated.support && !state.objects.includes(generated.support)) return 0;
+  const bands = stiffnessJumpBandsOf(generated.result);
+  if (!bands.length) return 0;
+  const b = worldBounds(part);
+  const pad = 1.5;
+  const sx = Math.max(1, b.max[0] - b.min[0]) + pad * 2;
+  const sy = Math.max(1, b.max[1] - b.min[1]) + pad * 2;
+  const cx = (b.min[0] + b.max[0]) / 2, cy = (b.min[1] + b.max[1]) / 2;
+  for (const band of bands) {
+    const zLo = Math.min(band.zLoMm, band.zHiMm), zHi = Math.max(band.zLoMm, band.zHiMm);
+    const h = Math.max(0.3, zHi - zLo);
+    const zMid = (zLo + zHi) / 2;
+    const color = band.severity === 'high' ? 0xd98c7a : 0xd9a866;
+    const slab = new THREE.Mesh(
+      new THREE.BoxGeometry(sx, sy, h),
+      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.14, depthWrite: false, side: THREE.DoubleSide }),
+    );
+    slab.position.set(cx, cy, zMid);
+    slab.renderOrder = 2;
+    const edges = new THREE.LineSegments(
+      new THREE.EdgesGeometry(slab.geometry),
+      new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.55, depthWrite: false }),
+    );
+    slab.add(edges);
+    stiffnessJumpGroup.add(slab);
+  }
+  return bands.length;
+}
+
 function poseKeyOf(o) {
   return Array.from(worldMatrix(o).elements).map((v) => v.toFixed(4)).join(',');
 }
@@ -988,9 +1114,132 @@ function installGeneratedSupports(res, inp) {
   $('showSupports').checked = true;
   applyTransform(sup);
   showDimpleMarkers(supportUI && supportUI.elements.dimChk.checked);
+  updateStiffnessJumpOverlay();
   scheduleSlice();
   scheduleSave();
   applyOverlay();
+  beginTouchupSession(res);
+}
+
+// ---------------------------------------------------------------- Stage 5: surgical support touch-up
+let touchupSession = null;
+let touchupMode = 'off';
+const touchupMarkerGroup = new THREE.Group();
+touchupMarkerGroup.name = 'touchupMarkers';
+scene.add(touchupMarkerGroup);
+const touchupMats = {
+  light: new THREE.MeshBasicMaterial({ color: 0xd7c4a3, depthTest: false, transparent: true, opacity: 0.92 }),
+  medium: new THREE.MeshBasicMaterial({ color: 0xc9844a, depthTest: false, transparent: true, opacity: 0.92 }),
+  heavy: new THREE.MeshBasicMaterial({ color: 0xa85a3a, depthTest: false, transparent: true, opacity: 0.92 }),
+};
+
+function clearTouchupMarkers() {
+  for (const c of touchupMarkerGroup.children.slice()) {
+    touchupMarkerGroup.remove(c);
+    c.geometry.dispose();
+  }
+}
+
+function supportWorldPoint(tip) {
+  const p = new THREE.Vector3(tip.contactX ?? tip.x, tip.contactY ?? tip.y, tip.contactZ ?? tip.z);
+  const sup = generated.support;
+  if (sup && sup.mesh) p.applyMatrix4(sup.mesh.matrixWorld);
+  return p;
+}
+
+function refreshTouchupMarkers() {
+  clearTouchupMarkers();
+  const active = touchupMode !== 'off' && touchupSession && generated.support && state.objects.includes(generated.support);
+  if (!active) { requestRender(); return; }
+  const tips = touchupSession.current.tips || [];
+  tips.forEach((tip, index) => {
+    const grade = tip.tipGrade === 'light' || tip.tipGrade === 'heavy' ? tip.tipGrade : 'medium';
+    const m = new THREE.Mesh(new THREE.SphereGeometry(0.72, 12, 8), touchupMats[grade]);
+    m.position.copy(supportWorldPoint(tip));
+    m.renderOrder = 5;
+    m.userData.tipIndex = index;
+    touchupMarkerGroup.add(m);
+  });
+  requestRender();
+}
+
+function beginTouchupSession(res) {
+  touchupSession = null;
+  if (res && res.touchupSnapshot && generated.part) {
+    try { touchupSession = createTouchupSession({ positions: worldPositions(generated.part) }, res); }
+    catch (err) { touchupSession = null; }
+  }
+  if (supportUI && supportUI.setTouchupStatus) supportUI.setTouchupStatus(touchupSession ? touchupStatusText(touchupSession) : '+0 added, -0 deleted, 0 regraded');
+  refreshTouchupMarkers();
+}
+
+function applyTouchupResult(res) {
+  if (!res || !generated.support || !state.objects.includes(generated.support)) return;
+  const sup = generated.support;
+  sup.positions = res.positions;
+  sup.triangles = res.positions.length / 9;
+  sup.mesh.geometry.dispose();
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(res.positions.slice(), 3));
+  geo.computeVertexNormals();
+  sup.mesh.geometry = geo;
+  if (generated.result) {
+    generated.result.positions = res.positions;
+    generated.result.peelContacts = res.peelContacts;
+    generated.result.triCount = res.triCount;
+    generated.result.stats = { ...(generated.result.stats || {}), ...(res.stats || {}) };
+  }
+  state.generatedPeelContacts = res.peelContacts;
+  if (supportUI && supportUI.setTouchupStatus && touchupSession) supportUI.setTouchupStatus(touchupStatusText(touchupSession));
+  refreshTouchupMarkers();
+  refreshList();
+  scheduleSlice();
+  scheduleSave();
+  updateReadinessUI();
+  requestRender();
+}
+
+function setTouchupMode(mode) {
+  touchupMode = mode || 'off';
+  renderer.domElement.style.cursor = touchupMode === 'off' ? '' : 'crosshair';
+  refreshTouchupMarkers();
+}
+
+function nearestTipMarker(ndc, rect) {
+  if (!touchupMarkerGroup.children.length) return null;
+  const hits = ray.intersectObjects(touchupMarkerGroup.children, false);
+  if (hits.length) return hits[0].object.userData.tipIndex;
+  let best = null, bestPx = 16;
+  const v = new THREE.Vector3();
+  for (const m of touchupMarkerGroup.children) {
+    v.copy(m.position).project(camera);
+    const px = (v.x - ndc.x) * 0.5 * rect.width;
+    const py = (v.y - ndc.y) * 0.5 * rect.height;
+    const d = Math.hypot(px, py);
+    if (v.z < 1 && d < bestPx) { bestPx = d; best = m.userData.tipIndex; }
+  }
+  return best;
+}
+
+function handleTouchupClick(e, ndc, rect) {
+  if (!touchupSession || touchupMode === 'off') return false;
+  if (touchupMode === 'delete' || touchupMode === 'grade') {
+    const idx = nearestTipMarker(ndc, rect);
+    if (idx == null) return true;
+    const res = touchupMode === 'delete' ? deleteTip(touchupSession, idx) : cycleTipGrade(touchupSession, idx);
+    applyTouchupResult(res);
+    return true;
+  }
+  if (touchupMode === 'add') {
+    const parts = state.objects.filter((o) => o.role !== 'support' && o.mesh.visible).map((o) => o.mesh);
+    const hit = ray.intersectObjects(parts, false)[0];
+    if (!hit || !hit.face) return true;
+    const n = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
+    addTip(touchupSession, { x: hit.point.x, y: hit.point.y, z: hit.point.z, nx: n.x, ny: n.y, nz: n.z });
+    applyTouchupResult(touchupSession.current);
+    return true;
+  }
+  return false;
 }
 
 function exportMeshes() {
@@ -1021,7 +1270,12 @@ supportUI = createSupportUI({
   onRunPeel: runPeelOnGenerated,
   getExportMeshes: exportMeshes,
   onDimplePreview: showDimpleMarkers,
+  onStiffnessJumpsToggle: (on) => { showStiffnessJumps = Boolean(on); updateStiffnessJumpOverlay(); requestRender(); },
   getCalibration: () => calibrationStore.get(),
+  getReadiness: () => readinessSummary(),
+  onTouchupMode: (mode) => setTouchupMode(mode),
+  onTouchupUndo: () => { if (touchupSession) applyTouchupResult(undoTouchup(touchupSession)); },
+  onTouchupReset: () => { if (touchupSession) applyTouchupResult(resetTouchup(touchupSession)); },
 });
 
 // ---------------------------------------------------------------- Phase 4: shared calibration + Auto-Pose
@@ -1037,6 +1291,7 @@ function autoPoseInput() {
     part: o,
     // Auto-Pose works from the loaded (base) orientation, so its rotation and offset map straight onto the Pose inputs.
     ...analysisCopy(baseFramePositions(o), tags && tags.length === o.triangles ? tags : null),
+    // Surface intent tags (Aesthetic, No-Touch / No-Support, Dimple allowed) drive Auto-Pose cosmetic protection.
     plateBounds: { minX: 0, maxX: d.lcdLong, minY: 0, maxY: d.lcdShort },
   };
 }
@@ -1072,9 +1327,10 @@ function applyAutoPose(rec) {
   const oldSups = state.objects.filter((q) => q.role === 'support');
   for (const q of oldSups) { modelGroup.remove(q.mesh); q.mesh.geometry.dispose(); }
   if (oldSups.length) state.objects = state.objects.filter((q) => q.role !== 'support');
-  generated.part = null; generated.result = null; generated.poseKey = null; generated.support = null; generated.dimpledWorld = null; generated.dimpleCarveInfo = null;
+  generated.part = null; generated.result = null; generated.poseKey = null; generated.support = null; touchupSession = null; touchupMode = "off"; clearTouchupMarkers(); generated.dimpledWorld = null; generated.dimpleCarveInfo = null;
   state.generatedPeelContacts = null;
   clearDimpleMarkers();
+  updateStiffnessJumpOverlay();
   select(o.id);
   syncTransformInputs();
   refreshList();
@@ -1126,6 +1382,7 @@ function fillPrinters() {
   sel.onchange = () => {
     state.printer = PRINTERS.find((p) => p.id === sel.value) || state.printer;
     buildPlate(); defaultCamera(); drawSlice2D(); requestRender(); scheduleSave();
+    updateReadinessUI();
   };
 }
 
@@ -1142,7 +1399,7 @@ function toggleRole(id) {
   if (!o) return;
   o.role = o.role === 'support' ? 'part' : 'support';
   if (generated.support === o || generated.part === o) {
-    generated.part = null; generated.result = null; generated.poseKey = null; generated.support = null;
+    generated.part = null; generated.result = null; generated.poseKey = null; generated.support = null; touchupSession = null; touchupMode = "off"; clearTouchupMarkers();
     state.generatedPeelContacts = null;
   }
   if (o.role === 'support' && taggedPart === o) taggedPart = null;
@@ -1174,7 +1431,7 @@ for (const id of ['rotX', 'rotY', 'rotZ', 'posX', 'posY', 'posZ']) $(id).addEven
 $('layerH').addEventListener('change', () => { state.layerHeight = Math.max(0.01, parseFloat($('layerH').value) || 0.05); scheduleSlice(); scheduleSave(); });
 $('overhangAng').addEventListener('change', () => { state.overhangAngleDeg = Math.min(89, Math.max(1, parseFloat($('overhangAng').value) || 45)); scheduleSlice(); scheduleSave(); });
 $('showOverhang').onchange = () => { applyOverlay(); scheduleSave(); };
-$('showSupports').onchange = () => { for (const o of state.objects) applyTransform(o); scheduleSlice(); scheduleSave(); };
+$('showSupports').onchange = () => { for (const o of state.objects) applyTransform(o); scheduleSlice(); scheduleSave(); updateReadinessUI(); };
 $('layerSlider').addEventListener('input', () => { state.sliceLayer = +$('layerSlider').value; updateSliceUI(); scheduleSave(); });
 
 // drag and drop
@@ -1198,6 +1455,7 @@ renderer.domElement.addEventListener('pointerup', (e) => {
   const r = renderer.domElement.getBoundingClientRect();
   const ndc = new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
   ray.setFromCamera(ndc, camera);
+  if (touchupMode !== 'off' && handleTouchupClick(e, ndc, r)) return;
   const hit = ray.intersectObjects(modelGroup.children.filter((m) => m.visible), false)[0];
   if (hit) select(hit.object.userData.objectId);
 });
@@ -1296,7 +1554,9 @@ function syncTagTarget() {
   const lbl = $('tagTarget');
   if (lbl) lbl.textContent = o ? 'Tagging ' + o.name + ' (' + o.triangles.toLocaleString('en-US') + ' faces).' : 'Load a part to tag its surfaces.';
   for (const id of ['saveProjBtn', 'loadProjBtn']) $(id).disabled = !o;
-  $('exportBtn2').disabled = !state.objects.length;
+    $('exportBtn2').disabled = !state.objects.length;
+  $('export3mfBtn').disabled = !state.objects.length;
+  updateReadinessUI();
   updateExportTagInfo();
   if (selectionUI && wantAdj) { selectionUI.refresh(); applyPendingTags(); }
   if (currentTab === 'tag') applyOverlay();
@@ -1345,6 +1605,7 @@ selectionUI = createSelectionUI({
 $('saveProjBtn').onclick = () => { syncTagTarget(); selectionUI.saveProject(); };
 $('loadProjBtn').onclick = () => { $('tagHost').querySelector('[data-el="file"]').click(); };
 $('exportBtn2').onclick = () => exportSTL();
+$('export3mfBtn').onclick = () => export3MF();
 
 // Viewport picking for tagging. The part is raycast in world space; the hit point goes back to the part frame.
 const tagRay = new THREE.Raycaster();
@@ -1400,7 +1661,16 @@ canvasEl.addEventListener('contextmenu', (e) => { if (taggingActive()) e.prevent
 $('tagHost').addEventListener('click', () => { canvasEl.style.cursor = taggingActive() ? 'crosshair' : ''; });
 
 // ---------------------------------------------------------------- Phase 2: peel risk
+function currentGeneratedPeelContacts() {
+  const ok = generated.support && state.objects.includes(generated.support) && generated.part && state.objects.includes(generated.part)
+    && poseKeyOf(generated.part) === generated.poseKey && generated.result && Array.isArray(generated.result.peelContacts) && generated.result.peelContacts.length;
+  return ok ? generated.result.peelContacts : null;
+}
+
 peelUI = createPeelUI({
+  // Use the generated support plan contacts (exact tip/neck sizes, directional arm sections, transition K_t)
+  // whenever the generated supports still match the current pose; imported raw support STLs fall back to mesh extraction.
+  getPlanContacts: () => currentGeneratedPeelContacts(),
   containerEl: $('peelHost'),
   timelineEl: $('peelTimelineHost'),
   scene,
@@ -1429,6 +1699,7 @@ peelUI = createPeelUI({
     overlay.peelZ = res.worstLayerZMm;
     peelUI.setActiveZ(res.worstLayerZMm);
     state.lastPeelMs = res.totalMs;
+    updateReadinessUI();
     if (currentTab === 'peel') setOverlayMode(peelUI.elements.heatChk.checked ? 'peel' : 'plain');
   },
   requestRender: () => {
@@ -1455,8 +1726,10 @@ function confidenceOverlayActive() {
 function onObjectsChanged() {
   if (overlay.peel && !state.objects.length) overlay.peel = null;
   if (!state.objects.some((o) => o.generated)) clearDimpleMarkers();
+  updateStiffnessJumpOverlay();
   if (supportUI) supportUI.refresh();
   if (typeof autoPoseUI !== 'undefined' && autoPoseUI) autoPoseUI.refresh();
+  updateReadinessUI();
   if (typeof plateUI !== 'undefined' && plateUI) plateUI.refresh();
   syncTagTarget();
   applyOverlay();
@@ -1475,6 +1748,7 @@ const plateUI = createPlateLayoutUI({
       calibration: calibrationStore.get(),
     };
   },
+  onExport3MF: () => export3MF(),
   onApplyOffsets: (offsets) => {
     for (const off of offsets || []) {
       const o = state.objects.find((q) => q.id === off.id);
@@ -1576,7 +1850,7 @@ const mcUI = createMonteCarloUI({
       partPositions: analysisPositions(worldPositions(target)),
       supportPositions: supPos,
       neighborPositions,
-      contacts: state.generatedPeelContacts || null,
+      contacts: currentGeneratedPeelContacts(),
       printability: generated.result?.printability || null,
       supportGate: generated.result?.gate || null,
       calibration: calibrationStore.get(),
@@ -1673,7 +1947,7 @@ async function runAutoWorkflow(partObj, runIdOverride = null) {
   try {
     // 1. Orient
     setAutoRunBanner({
-      visible: true, title: 'Auto workflow (1/4)',
+      visible: true, title: 'Auto workflow (1/5)',
       detail: 'Orienting ' + part.name + '...', pct: 12, btnText: 'Cancel',
     });
     const apRes = await autoPoseUI.find({ signal });
@@ -1685,7 +1959,7 @@ async function runAutoWorkflow(partObj, runIdOverride = null) {
 
     // 2. Generate printable supports
     setAutoRunBanner({
-      visible: true, title: 'Auto workflow (2/4)',
+      visible: true, title: 'Auto workflow (2/5)',
       detail: 'Generating printable supports (>= 45 deg braces and branches)...', pct: 38, btnText: 'Cancel',
     });
     supportUI.setMode('topo');
@@ -1694,7 +1968,7 @@ async function runAutoWorkflow(partObj, runIdOverride = null) {
 
     // 3. Simulate peel & print confidence
     setAutoRunBanner({
-      visible: true, title: 'Auto workflow (3/4)',
+      visible: true, title: 'Auto workflow (3/5)',
       detail: 'Simulating peel forces and print confidence...', pct: 62, btnText: 'Cancel',
     });
     const peelRes = await peelUI.run({ signal });
@@ -1711,11 +1985,52 @@ async function runAutoWorkflow(partObj, runIdOverride = null) {
     let finalPeel = peelRes;
     let finalMc = mcRes;
     let optRes = null;
+    let healRes = null;
+
+    // 3b. Z-band support self-healing: reinforce only the failing or low-margin Z-bands and re-verify.
+    const initMargin = peelRes && Number.isFinite(Number(peelRes.minMargin)) ? Number(peelRes.minMargin) : null;
+    if (!initPassed && generated.result && generated.part === part) {
+      setAutoRunBanner({
+        visible: true, title: 'Auto workflow (4/5)',
+        detail: 'Self-healing weak support Z-bands (min margin ' + (initMargin !== null ? initMargin.toFixed(2) + 'x' : '-') + ')...', pct: 70, btnText: 'Cancel',
+      });
+      try {
+        const sinp = supportInput();
+        if (sinp && sinp.part === part) {
+          const healOpts = supportUI && typeof supportUI.readOptions === 'function' ? supportUI.readOptions() : {};
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          healRes = selfHealZBands({
+            positions: sinp.positions,
+            tags: sinp.tags,
+            options: { ...healOpts, plateBounds: sinp.plateBounds, overhangAngleDeg: sinp.overhangAngleDeg },
+            targetMargin: 1.0,
+            maxPasses: 3,
+            trialCount: 40,
+            // Same calibrated vat and resin the Peel and Monte Carlo tabs use.
+            ...(() => { try { const cp = toPeelSimParams(calibrationStore.get()); return { vat: cp.vat, resin: cp.resin }; } catch { return {}; } })(),
+          });
+          if (!alive()) return null;
+          if (healRes && healRes.improved && healRes.supports) {
+            installGeneratedSupports(healRes.supports, sinp);
+            finalPeel = (await peelUI.run({ signal })) || finalPeel;
+            if (!alive()) return null;
+            finalMc = (await mcUI.run({ trialCount: 120, signal })) || finalMc;
+            if (!alive()) return null;
+          }
+        }
+      } catch (healErr) {
+        healRes = null;
+      }
+    }
+    const healedProb = finalMc ? Number(finalMc.successProbability || 0) : 0;
+    const healedGate = generated.result?.gate?.verdict || 'PASS';
+    const healedPrintable = generated.result?.printability ? generated.result.printability.printable : true;
+    const healedPassed = Boolean(healRes && healRes.improved) && healedProb >= targetConf && finalPeel && finalPeel.verdict === 'PASS' && healedGate !== 'STOP' && healedPrintable;
 
     // 4. Iterate orientation & supports until target confidence + printable gate pass
-    if (!initPassed) {
+    if (!initPassed && !healedPassed) {
       setAutoRunBanner({
-        visible: true, title: 'Auto workflow (4/4)',
+        visible: true, title: 'Auto workflow (5/5)',
         detail: 'Iterating orientation and supports toward ' + Math.round(targetConf * 100) + '% confidence...', pct: 76, btnText: 'Cancel',
       });
       optRes = await mcUI.optimize({
@@ -1727,7 +2042,7 @@ async function runAutoWorkflow(partObj, runIdOverride = null) {
           if (!alive()) return;
           const p = 74 + Math.round(((info?.pct || 0) / 100) * 24);
           setAutoRunBanner({
-            visible: true, title: 'Auto workflow (4/4)',
+            visible: true, title: 'Auto workflow (5/5)',
             detail: info?.detail || 'Optimizing to target confidence...', pct: p, btnText: 'Cancel',
           });
         },
@@ -1755,6 +2070,20 @@ async function runAutoWorkflow(partObj, runIdOverride = null) {
     const islandsAbove = state.slice && state.slice.summary ? Number(state.slice.summary.islandsAbovePlate) || 0 : 0;
     const ready = finalPct >= Math.round(targetConf * 100) && finalVerdict === 'PASS' && finalGate !== 'STOP' && islandsAbove === 0;
 
+    const healSummary = healRes ? {
+      passes: healRes.healingPasses,
+      beforeMinMargin: healRes.baseline.minMargin,
+      afterMinMargin: healRes.healed.minMargin,
+      beforePassRate: healRes.baseline.passRate,
+      afterPassRate: healRes.healed.passRate,
+      resinDeltaPct: healRes.improved ? healRes.resinDeltaPct : 0,
+      improved: healRes.improved,
+      stopReason: healRes.stopReason,
+    } : null;
+    const healText = healSummary
+      ? ' | Z-band heal ' + healSummary.passes + (healSummary.passes === 1 ? ' pass' : ' passes') + ': min margin ' + healSummary.beforeMinMargin.toFixed(2) + 'x -> ' + healSummary.afterMinMargin.toFixed(2) + 'x, resin ' + (healSummary.resinDeltaPct >= 0 ? '+' : '') + healSummary.resinDeltaPct.toFixed(1) + '%'
+      : '';
+
     autoRunLastSummary = {
       completed: true,
       ready,
@@ -1762,6 +2091,7 @@ async function runAutoWorkflow(partObj, runIdOverride = null) {
       peelVerdict: finalVerdict,
       gateVerdict: finalGate,
       optimized: Boolean(optRes),
+      zBandHeal: healSummary,
       islandsAbovePlate: islandsAbove,
     };
 
@@ -1769,7 +2099,7 @@ async function runAutoWorkflow(partObj, runIdOverride = null) {
       visible: true,
       tone: ready ? 'done' : 'warn',
       title: ready ? 'Ready to print' : 'Auto workflow complete',
-      detail: 'Confidence ' + finalPct + '% | Peel ' + finalVerdict + ' | Support gate ' + finalGate + (islandsAbove > 0 ? ' | ' + islandsAbove + (islandsAbove === 1 ? ' island' : ' islands') : ''),
+      detail: 'Confidence ' + finalPct + '% | Peel ' + finalVerdict + ' | Support gate ' + finalGate + (islandsAbove > 0 ? ' | ' + islandsAbove + (islandsAbove === 1 ? ' island' : ' islands') : '') + healText,
       pct: 100,
       btnText: 'Dismiss',
     });
@@ -1790,7 +2120,7 @@ async function runAutoWorkflow(partObj, runIdOverride = null) {
 // Test and Phase 2 interface
 window.SupportStudio = {
   state, hooks,
-  loadSample, loadFiles, exportSTL, runSlice, duplicateSelected,
+  loadSample, loadFiles, exportSTL, export3MF, plateExportObjects, readinessSummary, runSlice, duplicateSelected,
   dropToPlate: () => { for (const o of state.objects) dropToPlate(o); syncTransformInputs(); scheduleSlice(); },
   centerSelected: () => { const o = selected(); if (o) { centerOnPlate(o); syncTransformInputs(); scheduleSlice(); } },
   setLayer(i) { state.sliceLayer = Math.max(0, Math.min(i, (state.slice?.nLayers || 1) - 1)); $('layerSlider').value = state.sliceLayer; updateSliceUI(); },

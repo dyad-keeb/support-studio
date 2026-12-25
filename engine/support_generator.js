@@ -1256,7 +1256,7 @@ function detectContactsAndLowestEdges(grid, opts, precomputedBladeRuns = null) {
     updatePoolNN(tp.x, tp.y, tp.z, tp.spacing);
   }
 
-  return { tips, bladeEdges, sliceMeta };
+  return { tips, bladeEdges, sliceMeta, reinforcementCandidates: pool.map((item) => item.c) };
 }
 
 // ------------------------------------------------------------------ Window Cutout Tie Detection
@@ -1337,6 +1337,213 @@ function detectWindowTies(grid, opts) {
 }
 
 // ------------------------------------------------------------------ Main Support Generator
+// ------------------------------------------------------------------ Z-band self-healing helpers
+function normalizeReinforceZBands(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const b of raw) {
+    if (!b) continue;
+    const z0 = Number(b.zMinMm), z1 = Number(b.zMaxMm);
+    if (!Number.isFinite(z0) || !Number.isFinite(z1)) continue;
+    out.push({
+      zMinMm: Math.min(z0, z1),
+      zMaxMm: Math.max(z0, z1),
+      gradeBoost: Math.max(0, Math.min(2, Math.round(Number(b.gradeBoost ?? 1)))),
+      densityScale: Math.max(1, Math.min(2.5, Number(b.densityScale ?? 1.35))),
+    });
+  }
+  return out;
+}
+
+function spacingForCandLocal(c, opts) {
+  return c.tag === CLASS_CRITICAL_EDGE ? opts.criticalSpacingMm :
+    c.tag === CLASS_AESTHETIC ? opts.aestheticSpacingMm :
+    c.tag === CLASS_DIMPLE_ALLOWED ? opts.matingSpacingMm :
+    opts.tipSpacingMm;
+}
+
+function makeTipObjLocal(id, c, spacing, opts) {
+  return {
+    id,
+    x: c.mx, y: c.my, z: c.mz,
+    nx: c.nx, ny: c.ny, nz: c.nz,
+    tag: c.tag,
+    isIsland: Boolean(c.isIsland),
+    source: c.source || "surface_overhang",
+    sliceIndex: c.sliceIndex !== undefined ? c.sliceIndex : -1,
+    tipDiameterMm:
+      c.tag === CLASS_AESTHETIC ? opts.aestheticTipDiameterMm :
+      c.tag === CLASS_CRITICAL_EDGE ? opts.criticalTipDiameterMm :
+      c.tag === CLASS_DIMPLE_ALLOWED ? opts.dimpleTipDiameterMm :
+      opts.tipDiameterMm,
+    spacing,
+    faceIndex: c.t,
+    trunkIds: [],
+  };
+}
+
+/** Upgrade tip grade (light -> medium -> heavy) for tips inside reinforced Z-bands. */
+function applyZBandGradeBoost(tips, bands, opts) {
+  const heavyD = Number(opts.heavyTipDiameterMm ?? 0.55);
+  const mediumD = Number(opts.mediumTipDiameterMm ?? opts.tipDiameterMm ?? 0.45);
+  let upgraded = 0;
+  for (const tp of tips) {
+    let boost = 0;
+    for (const b of bands) if (tp.z >= b.zMinMm && tp.z <= b.zMaxMm) boost = Math.max(boost, b.gradeBoost);
+    if (!boost) continue;
+    if (tp.tag === CLASS_AESTHETIC || tp.tag === CLASS_DIMPLE_ALLOWED) continue;
+    const before = tp.tipGrade || "medium";
+    let g = before;
+    for (let k = 0; k < boost; k++) g = g === "light" ? "medium" : "heavy";
+    if (g === before) continue;
+    tp.tipGrade = g;
+    const target = g === "heavy" ? heavyD : mediumD;
+    tp.tipDiameterMm = Math.max(Number(tp.tipDiameterMm) || 0, target);
+    tp.zBandReinforced = true;
+    upgraded++;
+  }
+  return upgraded;
+}
+
+// ------------------------------------------------------------------ Cosmetic-face avoidance
+// Strict rule: no normal overhang / grid tip on CLASS_AESTHETIC or CLASS_NO_TOUCH faces.
+// Island anchors on aesthetic faces move to the nearest non-cosmetic downward triangle of the
+// same connected downward-surface patch when one exists. Only when that whole patch is
+// cosmetic-tagged does a true island keep ONE minimal light fallback tip (cosmeticFallback).
+function buildDownwardPatchIndex(grid) {
+  const { positions, tags, nTris } = grid;
+  const nzOf = new Float32Array(nTris);
+  const down = new Uint8Array(nTris);
+  for (let t = 0; t < nTris; t++) {
+    const b = t * 9;
+    const ux = positions[b + 3] - positions[b], uy = positions[b + 4] - positions[b + 1], uz = positions[b + 5] - positions[b + 2];
+    const vx = positions[b + 6] - positions[b], vy = positions[b + 7] - positions[b + 1], vz = positions[b + 8] - positions[b + 2];
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const len = Math.hypot(nx, ny, nz);
+    nzOf[t] = len > 1e-9 ? nz / len : 0;
+    down[t] = nzOf[t] <= -0.15 ? 1 : 0;
+  }
+  const edgeMap = new Map();
+  const vk = (o) => Math.round(positions[o] * 200) + "," + Math.round(positions[o + 1] * 200) + "," + Math.round(positions[o + 2] * 200);
+  for (let t = 0; t < nTris; t++) {
+    if (!down[t]) continue;
+    const b = t * 9;
+    const k = [vk(b), vk(b + 3), vk(b + 6)];
+    for (let e = 0; e < 3; e++) {
+      const a = k[e], c = k[(e + 1) % 3];
+      const key = a < c ? a + "|" + c : c + "|" + a;
+      let arr = edgeMap.get(key);
+      if (!arr) { arr = []; edgeMap.set(key, arr); }
+      arr.push(t);
+    }
+  }
+  const patch = new Int32Array(nTris).fill(-1);
+  let nPatch = 0;
+  for (let t = 0; t < nTris; t++) {
+    if (!down[t] || patch[t] >= 0) continue;
+    const id = nPatch++;
+    const stack = [t];
+    patch[t] = id;
+    while (stack.length) {
+      const cur = stack.pop();
+      const b = cur * 9;
+      const k = [vk(b), vk(b + 3), vk(b + 6)];
+      for (let e = 0; e < 3; e++) {
+        const a = k[e], c = k[(e + 1) % 3];
+        const key = a < c ? a + "|" + c : c + "|" + a;
+        for (const nb of edgeMap.get(key) || []) {
+          if (patch[nb] < 0) { patch[nb] = id; stack.push(nb); }
+        }
+      }
+    }
+  }
+  return { patch, nzOf, down, nPatch };
+}
+
+function applyCosmeticAvoidance(tips, grid, opts) {
+  const tags = grid.tags;
+  const out = { tips, avoided: 0, fallback: 0, relocated: 0 };
+  if (!tags) return out;
+  const tagOf = (tp) => (tp.faceIndex >= 0 && tp.faceIndex < tags.length ? tags[tp.faceIndex] : tp.tag);
+  const isCosmetic = (tg) => tg === CLASS_AESTHETIC || tg === CLASS_NO_TOUCH;
+  const kept = [];
+  const islandCosmetic = [];
+  for (const tp of tips) {
+    const tg = tagOf(tp);
+    if (!isCosmetic(tg) && !isCosmetic(tp.tag)) { kept.push(tp); continue; }
+    const island = Boolean(tp.isIsland) || tp.source === "mesh_minima" || tp.source === "slice_island";
+    if (tg === CLASS_NO_TOUCH || tp.tag === CLASS_NO_TOUCH || !island) {
+      out.avoided++;
+      continue;
+    }
+    islandCosmetic.push(tp);
+  }
+  if (!islandCosmetic.length) {
+    out.tips = kept;
+    return out;
+  }
+  const idx = buildDownwardPatchIndex(grid);
+  const { positions, nTris } = grid;
+  const patchHasNonCosmetic = new Uint8Array(idx.nPatch);
+  for (let t = 0; t < nTris; t++) {
+    const p = idx.patch[t];
+    if (p < 0) continue;
+    if (!isCosmetic(tags[t])) patchHasNonCosmetic[p] = 1;
+  }
+  const fallbackByPatch = new Map();
+  for (const tp of islandCosmetic) {
+    const fi = tp.faceIndex;
+    const p = fi >= 0 && fi < nTris ? idx.patch[fi] : -1;
+    if (p >= 0 && patchHasNonCosmetic[p]) {
+      // Relocate to the nearest non-cosmetic downward triangle in the same patch.
+      let best = -1, bestD = Infinity;
+      for (let t = 0; t < nTris; t++) {
+        if (idx.patch[t] !== p || isCosmetic(tags[t])) continue;
+        const b = t * 9;
+        const mx = (positions[b] + positions[b + 3] + positions[b + 6]) / 3;
+        const my = (positions[b + 1] + positions[b + 4] + positions[b + 7]) / 3;
+        const mz = (positions[b + 2] + positions[b + 5] + positions[b + 8]) / 3;
+        const d = Math.hypot(mx - tp.x, my - tp.y, mz - tp.z);
+        if (d < bestD) { bestD = d; best = t; }
+      }
+      if (best >= 0) {
+        const b = best * 9;
+        const nx = (positions[b] + positions[b + 3] + positions[b + 6]) / 3;
+        const ny = (positions[b + 1] + positions[b + 4] + positions[b + 7]) / 3;
+        const nzp = (positions[b + 2] + positions[b + 5] + positions[b + 8]) / 3;
+        const clash = kept.some((k) => Math.hypot(k.x - nx, k.y - ny, (k.z - nzp) * 0.7) < 1.0);
+        out.avoided++;
+        if (clash) continue;
+        tp.x = nx; tp.y = ny; tp.z = nzp;
+        tp.faceIndex = best;
+        tp.tag = tags[best];
+        tp.nz = idx.nzOf[best];
+        tp.cosmeticRelocated = true;
+        out.relocated++;
+        kept.push(tp);
+        continue;
+      }
+    }
+    const key = p >= 0 ? "p" + p : "t" + tp.id;
+    const prev = fallbackByPatch.get(key);
+    if (prev) { out.avoided++; continue; }
+    fallbackByPatch.set(key, tp);
+  }
+  for (const tp of fallbackByPatch.values()) {
+    tp.cosmeticFallback = true;
+    tp.tipGrade = "light";
+    tp.tipDiameterMm = Number(opts.aestheticTipDiameterMm ?? 0.30);
+    out.fallback++;
+    kept.push(tp);
+  }
+  out.tips = kept;
+  return out;
+}
+
+export function createSupportMeshBuilder(initialTris = 4096) {
+  return new MeshBuilder(initialTris);
+}
+
 export function generateSupports(partMesh, userOptions = {}) {
   const t0 = now();
   const positions = partMesh instanceof Float32Array ? partMesh : (partMesh.positions || partMesh.verts);
@@ -1383,10 +1590,60 @@ export function generateSupports(partMesh, userOptions = {}) {
   const pb = opts.plateBounds;
 
   // 1. Detect candidate contacts and lowest-edge dashed blades
-  const { tips, bladeEdges, sliceMeta } = detectContactsAndLowestEdges(grid, opts, precomputedBladeRuns);
+  const { tips, bladeEdges, sliceMeta, reinforcementCandidates } = detectContactsAndLowestEdges(grid, opts, precomputedBladeRuns);
+
+  // 1a-heal. Optional Z-band self-healing: add local redundant tip density (tighter pitch) only
+  // inside the requested failing Z-bands, reusing overhang candidates the base spacing skipped.
+  const reinforceZBands = normalizeReinforceZBands(opts.reinforceZBands);
+  const zBandReinforcement = { bands: reinforceZBands, addedTips: 0, upgradedTips: 0, addedByBand: [] };
+  if (reinforceZBands.length && Array.isArray(reinforcementCandidates)) {
+    for (const band of reinforceZBands) {
+      let added = 0;
+      if (!(band.densityScale > 1.0001)) { zBandReinforcement.addedByBand.push(0); continue; }
+      const inBand = reinforcementCandidates
+        .filter((c) => c.mz >= band.zMinMm && c.mz <= band.zMaxMm)
+        .sort((a, b) => (b.score - a.score) || (a.mz - b.mz) || (a.mx - b.mx) || (a.my - b.my));
+      const baseInBand = tips.filter((t) => t.z >= band.zMinMm && t.z <= band.zMaxMm).length;
+      const addCap = Math.max(2, Math.ceil(baseInBand * (band.densityScale - 1) * 1.5));
+      for (const c of inBand) {
+        if (added >= addCap || tips.length >= opts.maxTips + 80) break;
+        if (c.tag === CLASS_AESTHETIC) continue;
+        const tight = Math.max(1.4, spacingForCandLocal(c, opts) / band.densityScale);
+        let tooClose = false;
+        for (let j = 0; j < tips.length; j++) {
+          const tp = tips[j];
+          const d = Math.hypot(c.mx - tp.x, c.my - tp.y, (c.mz - tp.z) * 0.7);
+          if (d < tight) { tooClose = true; break; }
+        }
+        if (tooClose) continue;
+        const tp = makeTipObjLocal(tips.length, c, tight, opts);
+        tp.zBandReinforced = true;
+        tips.push(tp);
+        added++;
+      }
+      zBandReinforcement.addedTips += added;
+      zBandReinforcement.addedByBand.push(added);
+    }
+  }
+
+  // 1a-cosmetic. Strict cosmetic-face avoidance (aesthetic / no-touch), with a single minimal
+  // light fallback only for a true island whose whole downward patch is cosmetic-tagged.
+  const cosmetic = applyCosmeticAvoidance(tips, grid, opts);
+  if (cosmetic.tips !== tips) {
+    tips.length = 0;
+    for (const tp of cosmetic.tips) tips.push(tp);
+  }
 
   // 1b. Grade tips (heavy/medium/light), align row/column order, and assign non-overlapping local bays
   const tipGradeCounts = gradeAndAlignTips(tips, grid.bounds, opts);
+  if (reinforceZBands.length) {
+    zBandReinforcement.upgradedTips = applyZBandGradeBoost(tips, reinforceZBands, opts);
+  }
+  for (const tp of tips) {
+    if (!tp.cosmeticFallback) continue;
+    tp.tipGrade = "light";
+    tp.tipDiameterMm = Number(opts.aestheticTipDiameterMm ?? 0.30);
+  }
   tips.sort((a, b) => (a.rowIndex - b.rowIndex) || (a.colIndex - b.colIndex) || (a.z - b.z) || (a.x - b.x) || (a.y - b.y));
   for (let i = 0; i < tips.length; i++) tips[i].id = i;
   const globalLattice = createGlobalLattice(grid.bounds, opts);
@@ -2247,7 +2504,20 @@ export function generateSupports(partMesh, userOptions = {}) {
   // 8. Tessellate all 5 support families into a single watertight, outward-oriented Float32Array
   const mb = new MeshBuilder(Math.max(4096, trunks.length * 120 + branches.length * 60 + tips.length * 60));
   const sides = opts.cylinderSides;
+  // Touch-up chunk index: triangle ranges tagged by owner so later edits can drop or replace
+  // one tip without re-slicing the part. Every emitted triangle belongs to exactly one chunk.
+  const touchupChunks = [];
+  let chunkKind = "shared";
+  let chunkTip = -1;
+  let chunkStart = 0;
+  const beginChunk = (kind, tipId = -1) => {
+    if (mb.triCount > chunkStart) touchupChunks.push({ kind: chunkKind, tipId: chunkTip, start: chunkStart, end: mb.triCount });
+    chunkKind = kind;
+    chunkTip = tipId;
+    chunkStart = mb.triCount;
+  };
 
+  beginChunk("shared", -1);
   for (let i = 0; i < rafts.length; i++) {
     const rf = rafts[i];
     if (rf.contoured && rf.positions) {
@@ -2333,6 +2603,7 @@ export function generateSupports(partMesh, userOptions = {}) {
     };
   }
 
+  beginChunk("shared", -1);
   for (let i = 0; i < trunks.length; i++) {
     const tr = trunks[i];
     const rBase = tr.diameterMm * 0.55;
@@ -2375,6 +2646,7 @@ export function generateSupports(partMesh, userOptions = {}) {
       }
       continue;
     }
+    beginChunk("tip", br.tipId !== undefined ? br.tipId : -1);
     if (br.refined && br.armKey !== undefined) {
       // Refined arm: mesh all consecutive sub-segments sharing armKey as one continuous tube.
       let j = i;
@@ -2401,13 +2673,18 @@ export function generateSupports(partMesh, userOptions = {}) {
 
   if (flow) {
     for (const rt of flow.routes) {
+      beginChunk("tip", rt.tipId);
       if (rt.aspect) mb.addSweptEllipse(rt.pts, rt.radii, rt.aspect, flow.sides);
       else mb.addSweptTube(rt.pts, rt.radii, flow.sides);
     }
-    if (flow.sharedNecks) for (const nk of flow.sharedNecks) mb.addSweptTube(nk.pts, nk.radii, flow.sides);
+    if (flow.sharedNecks) for (const nk of flow.sharedNecks) {
+      beginChunk("tip", nk.tipId !== undefined ? nk.tipId : -1);
+      mb.addSweptTube(nk.pts, nk.radii, flow.sides);
+    }
     if (opts.supportCrotch !== false) {
       flow.gussets = buildCrotchFillets(flow, opts);
       for (const g of flow.gussets) {
+        beginChunk("tip", g.tipId !== undefined ? g.tipId : -1);
         if (opts.crotchMode === "sphere") { if (g.sphere) mb.addJointSphere(g.sphere.p[0], g.sphere.p[1], g.sphere.p[2], g.sphere.r); }
         else mb.addSweptTube(g.pts, g.radii, 12);
       }
@@ -2417,6 +2694,7 @@ export function generateSupports(partMesh, userOptions = {}) {
   for (let i = 0; i < tips.length; i++) {
     const tp = tips[i];
     if (tp.trunkIds.length === 0) continue;
+    beginChunk("tip", tp.id);
     if (flow && flow.tipsRouted.has(tp.id)) {
       // Routes already carry the late taper to the exact contact; keep the contact sphere.
       mb.addJointSphere(tp.contactX, tp.contactY, tp.contactZ, tp.tipDiameterMm * 0.5);
@@ -2467,6 +2745,7 @@ export function generateSupports(partMesh, userOptions = {}) {
 
   // (Refined swept arms are continuous tubes; no intermediate joint spheres are meshed.)
 
+  beginChunk("shared", -1);
   for (let i = 0; i < bladeEdges.length; i++) {
     emitNotchedBladeMesh(mb, bladeEdges[i]);
   }
@@ -2482,6 +2761,7 @@ export function generateSupports(partMesh, userOptions = {}) {
     mb.addFrustum(wt.x0, wt.y0, wt.z0, wt.x1, wt.y1, wt.z1, r, r, 8);
   }
 
+  beginChunk("shared", -1);
   const supportPositions = mb.toFloat32Array();
   const connectedTips = tips.filter(tp => tp.trunkIds.length > 0);
   const redundantTips = connectedTips.filter(tp => tp.trunkIds.length >= 2);
@@ -2588,7 +2868,20 @@ export function generateSupports(partMesh, userOptions = {}) {
 
   return {
     positions: supportPositions,
+    touchupSnapshot: buildTouchupSnapshot({
+      positions: supportPositions,
+      chunks: touchupChunks,
+      tips: connectedTips,
+      trunks,
+      roots,
+      peelContacts,
+      flow,
+      options: opts,
+      statsTipCount: connectedTips.length,
+      triCount: mb.triCount,
+    }),
     stiffnessRefinement,
+    stiffnessReport: stiffnessRefinement,
     flowRoutes: flow ? flow.routes : null,
     printability,
     bladeAudit,
@@ -2641,6 +2934,7 @@ export function generateSupports(partMesh, userOptions = {}) {
         light: connectedTips.filter((t) => t.tipGrade === "light").length,
       },
       candidateTipGrades: tipGradeCounts,
+      zBandReinforcement: reinforceZBands.length ? zBandReinforcement : null,
       sliceCount: sliceMeta ? sliceMeta.sliceCount : 0,
       sliceIslandCount: sliceMeta ? sliceMeta.islandComponentCount : 0,
       sliceOverhangTipCount: connectedTips.filter((t) => t.source === "slice_overhang").length,
@@ -2673,6 +2967,9 @@ export function generateSupports(partMesh, userOptions = {}) {
       raftCount: rafts.length,
       dimpleCount: activeDimples.length,
       dimpleSkippedCount: skippedDimples.length,
+      cosmeticAvoidedCount: cosmetic.avoided,
+      cosmeticFallbackCount: cosmetic.fallback,
+      cosmeticRelocatedCount: cosmetic.relocated,
       minBraceAngleDeg: printability.minBraceAngleDeg,
       horizontalBraceCount: printability.horizontalBraceCount,
       minBranchAngleDeg: printability.minBranchAngleDeg,
@@ -2750,4 +3047,67 @@ function mergeCloseRafts(rafts, hullFn, gapMm = 1.5) {
   }
   list.forEach((r, i) => { r.id = i; });
   return list;
+}
+
+
+function buildTouchupSnapshot(src) {
+  const opts = src.options || {};
+  const tips = (src.tips || []).map((tp, index) => ({
+    id: tp.id,
+    index,
+    x: tp.x, y: tp.y, z: tp.z,
+    nx: tp.nx, ny: tp.ny, nz: tp.nz,
+    tipGrade: tp.tipGrade || "medium",
+    tipDiameterMm: tp.tipDiameterMm,
+    trunkIds: Array.isArray(tp.trunkIds) ? tp.trunkIds.slice() : [],
+    contactX: tp.contactX ?? tp.x,
+    contactY: tp.contactY ?? tp.y,
+    contactZ: tp.contactZ ?? tp.z,
+    neckX: tp.neckX, neckY: tp.neckY, neckZ: tp.neckZ,
+    bayId: tp.bayId,
+  }));
+  const trunks = (src.trunks || []).map((tr) => ({
+    id: tr.id,
+    bayId: tr.bayId,
+    rootX: tr.rootX, rootY: tr.rootY,
+    hubX: tr.hubX, hubY: tr.hubY, hubZ: tr.hubZ,
+    diameterMm: tr.diameterMm,
+    z0: tr.segments && tr.segments.length ? tr.segments[0].z0 : 0.55,
+  }));
+  const routes = src.flow && src.flow.routes ? src.flow.routes.map((rt) => ({
+    tipId: rt.tipId,
+    trunkId: rt.trunkId,
+    pts: rt.pts.map((p) => [p[0], p[1], p[2]]),
+    radii: rt.radii.slice(),
+    aspect: rt.aspect ? rt.aspect.slice() : null,
+    neck: rt.neck ? [rt.neck[0], rt.neck[1], rt.neck[2]] : null,
+  })) : [];
+  const tipPeel = [];
+  const bladePeel = [];
+  for (const c of src.peelContacts || []) {
+    if (c && c.kind === "tip") tipPeel.push(c);
+    else bladePeel.push(c);
+  }
+  return {
+    chunks: src.chunks,
+    flowSides: src.flow && src.flow.sides ? src.flow.sides : 16,
+    tips,
+    trunks,
+    routes,
+    tipPeelContacts: tipPeel,
+    bladePeelContacts: bladePeel,
+    grades: {
+      light: Number(opts.lightTipDiameterMm ?? 0.30),
+      medium: Number(opts.mediumTipDiameterMm ?? opts.tipDiameterMm ?? 0.45),
+      heavy: Number(opts.heavyTipDiameterMm ?? 0.58),
+    },
+    neckDiameterMm: Number(opts.neckDiameterMm ?? 0.78),
+    branchDiameterMm: Number(opts.branchDiameterMm ?? 0.96),
+    trunkDiameterMm: Number(opts.trunkDiameterMm ?? 1.40),
+    bayReachMm: Math.max(6.8, Number(opts.maxBranchLateralMm ?? 6.8)),
+    armSectionAspect: Number(opts.armSectionAspect ?? 1.4),
+    raftThicknessMm: opts.enableSplitRafts === false ? 0 : Number(opts.raftThicknessMm ?? 0.8),
+    cylinderSides: Number(opts.cylinderSides ?? 10),
+    triCount: src.triCount,
+  };
 }

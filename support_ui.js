@@ -2,6 +2,7 @@
 // Runs generation and the clearance gate in support_worker.js (module Web Worker), with a main-thread fallback.
 
 import { encodeBinarySTL } from "./engine/support_generator.js";
+import { build3MF, singlePartObjects } from "./engine/threemf_exporter.js";
 import { getStyleLabel } from "./engine/support_style.js";
 import { runSupportJob } from "./support_worker.js";
 import { createPhase4Runner } from "./autopose_ui.js";
@@ -81,8 +82,8 @@ export function createSupportRunner(workerUrl = new URL("./support_worker.js", i
   };
 }
 
-function download(buf, name) {
-  const blob = new Blob([buf], { type: "model/stl" });
+export function download(buf, name, type = "model/stl") {
+  const blob = new Blob([buf], { type });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = name;
@@ -99,7 +100,7 @@ function download(buf, name) {
  * @param {Function} o.getExportMeshes () => { supports: Float32Array|null, parts: Float32Array[] }
  * @param {Function} o.onDimplePreview (visible) => void
  */
-export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel, getExportMeshes, onDimplePreview, getCalibration } = {}) {
+export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel, getExportMeshes, onDimplePreview, onStiffnessJumpsToggle, getCalibration, getReadiness, onTouchupMode, onTouchupUndo, onTouchupReset } = {}) {
   const root = document.createElement("div");
   root.className = "supui";
   root.innerHTML =
@@ -161,7 +162,22 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
         '<button type="button" class="btn secondary" data-act="peel">Run peel check</button>' +
         '<button type="button" class="btn secondary" data-act="exportSup">Export supports STL</button>' +
         '<button type="button" class="btn secondary supspan" data-act="exportAll">Export combined STL</button>' +
+        '<button type="button" class="btn secondary supspan" data-act="export3mf">Export .3MF</button>' +
       "</div>" +
+      '<p class="hint supready" data-el="ready" hidden></p>' +
+      '<div class="suptouch" data-el="touchBar" hidden>' +
+        '<div class="suptouchhead"><span>Touch-up</span><span class="suptouchcount" data-el="touchCount">+0 added, -0 deleted, 0 regraded</span></div>' +
+        '<div class="seg suptouchmodes" role="group" aria-label="Touch-up mode">' +
+          '<button type="button" data-touch="off" aria-pressed="true">Off</button>' +
+          '<button type="button" data-touch="add" aria-pressed="false">Add</button>' +
+          '<button type="button" data-touch="delete" aria-pressed="false">Delete</button>' +
+          '<button type="button" data-touch="grade" aria-pressed="false">Grade</button>' +
+        '</div>' +
+        '<div class="suptouchacts">' +
+          '<button type="button" class="btn secondary" data-act="touchUndo">Undo</button>' +
+          '<button type="button" class="btn secondary" data-act="touchReset">Reset</button>' +
+        '</div>' +
+      '</div>' +
     "</section>" +
     '<section class="supsec" data-el="gateSec" hidden>' +
       '<div class="supgatehead"><h2>Clearance gate</h2><span class="supbadge" data-el="badge">-</span></div>' +
@@ -178,6 +194,7 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
       '<dl class="kv supstats" data-el="stats"></dl>' +
       '<label class="chk supdimchk" data-el="dimRow" hidden><input type="checkbox" data-el="dimChk"> Show dimple markers</label>' +
       '<p class="hint supdimnote" data-el="dimNote" hidden>Exported part STL includes recessed dimples on tagged mating faces.</p>' +
+      '<label class="chk supjumpchk" data-el="jumpRow" hidden><input type="checkbox" data-el="jumpChk" checked> Show stiffness jumps</label>' +
     "</section>";
   containerEl.appendChild(root);
 
@@ -325,6 +342,16 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
     }
     const has = Boolean(result) && Boolean(inp && inp.hasGeneratedSupports);
     el.after.hidden = !has;
+    if (el.touchBar) el.touchBar.hidden = !(has && result && result.touchupSnapshot);
+    updateReadiness();
+  }
+
+  function updateReadiness() {
+    if (!el.ready) return;
+    const sum = getReadiness ? getReadiness() : null;
+    el.ready.hidden = !sum;
+    el.ready.textContent = sum ? sum.line + (sum.clearanceIssues && sum.clearanceIssues.length ? " (" + sum.clearanceIssues[0] + ")" : "") : "";
+    el.ready.classList.toggle("err", Boolean(sum && (!sum.fitsPlate || sum.peelVerdict === "STOP")));
   }
 
   function showGate(gate) {
@@ -368,6 +395,7 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
     ];
     el.stats.innerHTML = rows.map(([k, v]) => "<div><dt>" + esc(k) + "</dt><dd>" + esc(v) + "</dd></div>").join("");
     el.dimRow.hidden = !(s.dimpleCount > 0);
+    if (el.jumpRow) el.jumpRow.hidden = !(s.partDiscontinuityCount > 0);
     if (el.dimNote) el.dimNote.hidden = !(s.dimpleCount > 0);
     void wallMs;
   }
@@ -451,7 +479,39 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
     return buf;
   };
 
+  q('[data-act="export3mf"]').onclick = () => {
+    const m = getExportMeshes ? getExportMeshes() : null;
+    if (!m) return null;
+    // Part (dimpled geometry when dimples were carved) and supports stay separate named objects.
+    const parts = (m.parts || []).filter((p) => p && p.length);
+    const objects = [];
+    parts.forEach((p, i) => objects.push(...singlePartObjects({ partPositions: p, partName: parts.length > 1 ? "Part " + (i + 1) : "Part" })));
+    if (m.supports && m.supports.length) objects.push({ name: "Supports", role: "support", positions: m.supports });
+    if (!objects.length) return null;
+    const out = build3MF(objects, { title: "Support Studio part and supports" });
+    download(out.bytes, "support_studio_part_supports.3mf", "model/3mf");
+    return out;
+  };
+
+  let touchMode = "off";
+  function setTouchMode(mode) {
+    if (!["off", "add", "delete", "grade"].includes(mode)) return touchMode;
+    touchMode = mode;
+    for (const b of root.querySelectorAll("[data-touch]")) b.setAttribute("aria-pressed", String(b.dataset.touch === touchMode));
+    if (onTouchupMode) onTouchupMode(touchMode);
+    return touchMode;
+  }
+  root.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-touch]");
+    if (b) setTouchMode(b.dataset.touch);
+  });
+  const undoBtn = root.querySelector('[data-act="touchUndo"]');
+  const resetBtn = root.querySelector('[data-act="touchReset"]');
+  if (undoBtn) undoBtn.onclick = () => { if (onTouchupUndo) onTouchupUndo(); };
+  if (resetBtn) resetBtn.onclick = () => { if (onTouchupReset) onTouchupReset(); };
+
   el.dimChk.onchange = () => { if (onDimplePreview) onDimplePreview(el.dimChk.checked); };
+  if (el.jumpChk) el.jumpChk.onchange = () => { if (onStiffnessJumpsToggle) onStiffnessJumpsToggle(el.jumpChk.checked); };
 
   return {
     root,
@@ -462,12 +522,20 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
     setMode,
     get mode() { return mode; },
     refresh,
+    updateReadiness,
     readOptions,
     get result() { return result; },
     get busy() { return busy; },
-    elements: { genBtn, status: el.status, badge: el.badge, dimChk: el.dimChk, bladeMode: el.bladeMode, partType: el.partType },
+    elements: { genBtn, status: el.status, badge: el.badge, dimChk: el.dimChk, jumpChk: el.jumpChk, bladeMode: el.bladeMode, partType: el.partType },
+    setTouchupStatus(text) {
+      if (el.touchCount) el.touchCount.textContent = text || "+0 added, -0 deleted, 0 regraded";
+    },
+    setTouchMode,
+    get touchMode() { return touchMode; },
     clear() {
       result = null; generatedFor = null;
+      setTouchMode("off");
+      if (el.touchBar) el.touchBar.hidden = true;
       el.after.hidden = true; el.gateSec.hidden = true; el.statsSec.hidden = true; el.optSec.hidden = true;
       setStatus("");
       refresh();

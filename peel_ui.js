@@ -418,7 +418,7 @@ const fmt = (v, d = 2) => (Number.isFinite(Number(v)) ? Number(v).toFixed(d) : "
  * @param {Function}    [o.onResult]   optional callback with each result
  * @param {Function}    [o.requestRender] optional callback after overlay changes
  */
-export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelectZ, hooks, onResult, requestRender, calibration } = {}) {
+export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelectZ, hooks, onResult, requestRender, calibration, getPlanContacts } = {}) {
   if (!containerEl) throw new Error("createPeelUI needs containerEl.");
   const doc = containerEl.ownerDocument;
   ensureStyle(doc);
@@ -790,7 +790,8 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
         part: overrides.part || meshes.part,
         supports: overrides.supports || meshes.supports,
         neighbors: overrides.neighbors || meshes.neighbors,
-        contacts: overrides.contacts,
+        contacts: overrides.contacts || (typeof getPlanContacts === "function" ? (getPlanContacts() || undefined) : undefined),
+        plan: overrides.plan,
         pose: overrides.pose,
         vat: { ...readVat(), ...(overrides.vat || {}) },
         resin: { ...readResin(), ...(overrides.resin || {}) },

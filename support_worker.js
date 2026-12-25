@@ -73,6 +73,7 @@ export function runSupportJob(req) {
     dimples: sup.dimples,
     skippedDimples: sup.skippedDimples || [],
     tips: sup.tips.map((t) => ({ x: t.x, y: t.y, z: t.z, tag: t.tag, trunkCount: t.trunkIds.length })),
+    touchupSnapshot: sup.touchupSnapshot || null,
     roots: sup.roots.map((r) => ({ x: r.x ?? r.rootX, y: r.y ?? r.rootY })),
     requestedStyle: sup.requestedStyle || "bay_lattice",
     resolvedStyle: sup.resolvedStyle || "bay_lattice",

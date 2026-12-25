@@ -9,6 +9,7 @@ import { generateSupports, DEFAULT_SUPPORT_OPTIONS } from "./support_generator.j
 import { runClearanceGate } from "./clearance_gate.js";
 import { sliceMesh } from "../slicer.js";
 import { runMonteCarloSim, failureModeLabel } from "./monte_carlo.js";
+import { runPeelJob } from "../peel_worker.js";
 import { mergeCalibration, toPeelSimParams } from "./calibration_profile.js";
 
 const DEG = Math.PI / 180;
@@ -773,5 +774,199 @@ export function optimizeToTargetConfidence(input = {}) {
     maxIterations,
     bottleneck,
     elapsedMs,
+  };
+}
+
+// ---------------------------------------------------------------- Z-band support self-healing
+/** Support mesh volume in mm^3 (signed tetrahedron sum). */
+export function supportMeshVolumeMm3(positions) {
+  if (!positions || positions.length < 9) return 0;
+  let v = 0;
+  for (let i = 0; i < positions.length; i += 9) {
+    const ax = positions[i], ay = positions[i + 1], az = positions[i + 2];
+    const bx = positions[i + 3], by = positions[i + 4], bz = positions[i + 5];
+    const cx = positions[i + 6], cy = positions[i + 7], cz = positions[i + 8];
+    v += ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx);
+  }
+  return Math.abs(v) / 6;
+}
+
+function bandKey(z0, z1) {
+  return z0.toFixed(2) + "/" + z1.toFixed(2);
+}
+
+/**
+ * Find failing or low-margin Z-bands from a unified Peel result timeline.
+ * Layers under targetMargin are grouped into contiguous bands (each sampled layer +/- half step),
+ * then expanded to cover contacts that are active at those layers.
+ */
+export function findWeakZBands(peel, targetMargin = 1.0, opts = {}) {
+  const tl = Array.isArray(peel?.timeline) ? peel.timeline.slice().sort((a, b) => a.zMm - b.zMm) : [];
+  if (!tl.length) return [];
+  const step = tl.length > 1 ? Math.max(0.5, tl[1].zMm - tl[0].zMm) : 4;
+  // Local bands: each weak sampled layer covers contacts born within about one and a half
+  // sample steps below it (contacts stay active above their birth height). Overlapping windows
+  // merge only when they are close, so reinforcement stays local to the failing band.
+  const weak = tl.filter((l) => Number(l.minMargin) < targetMargin).sort((a, b) => a.minMargin - b.minMargin);
+  const bands = [];
+  for (const l of weak) {
+    const z0 = Math.max(0, l.zMm - 1.5 * step);
+    const z1 = l.zMm + 0.5 * step;
+    const hit = bands.find((b) => z0 <= b.zMaxMm + 1e-6 && z1 >= b.zMinMm - 1e-6 && (Math.max(b.zMaxMm, z1) - Math.min(b.zMinMm, z0)) <= 2.5 * step);
+    if (hit) {
+      hit.zMinMm = Math.min(hit.zMinMm, z0);
+      hit.zMaxMm = Math.max(hit.zMaxMm, z1);
+    } else if (!bands.some((b) => z0 <= b.zMaxMm && z1 >= b.zMinMm)) {
+      bands.push({ zMinMm: z0, zMaxMm: z1, minMargin: Number(l.minMargin), dominantMode: l.dominantMode });
+    }
+  }
+  // Worst bands first, capped.
+  bands.sort((a, b) => a.minMargin - b.minMargin);
+  return bands.slice(0, Math.max(1, Number(opts.maxBands ?? 3)));
+}
+
+/**
+ * Closed-loop Z-band support self-healing.
+ * Generate -> unified Peel (plan contacts) + Monte Carlo -> find weak Z-bands -> reinforce only those
+ * bands (tip grade upgrade + local redundant tip density) -> re-verify. Stops on pass, plateau, or
+ * maxPasses. Keeps the best candidate (never returns a worse margin than the baseline).
+ *
+ * input: { positions, tags, options, vat, resin, targetMargin = 1.0, maxPasses = 4, trialCount = 40,
+ *          seed, preset, passRateTarget = null, onProgress }
+ */
+export function selfHealZBands(input = {}) {
+  const t0 = now();
+  const positions = input.positions instanceof Float32Array ? input.positions : Float32Array.from(input.positions || []);
+  if (positions.length < 9) throw new Error("selfHealZBands requires a non-empty part mesh.");
+  const tags = input.tags || null;
+  const targetMargin = Math.max(0.1, Number(input.targetMargin ?? 1.0));
+  const maxPasses = Math.max(1, Math.min(4, Math.round(Number(input.maxPasses ?? 4))));
+  const trialCount = Math.max(10, Math.min(200, Math.round(Number(input.trialCount ?? 40))));
+  const seed = Number(input.seed ?? 20261221);
+  const preset = input.preset || "typical";
+  const baseOptions = { ...(input.options || {}) };
+  const onProgress = typeof input.onProgress === "function" ? input.onProgress : null;
+
+  const evaluate = (sup) => {
+    const peel = runPeelJob({
+      part: positions,
+      supports: sup.positions,
+      contacts: sup.peelContacts,
+      vat: input.vat || {},
+      resin: input.resin || {},
+      options: { includeFields: false },
+    });
+    const mc = runMonteCarloSim({
+      partPositions: positions,
+      supportPositions: sup.positions,
+      contacts: sup.peelContacts,
+      vat: input.vat || undefined,
+      resin: input.resin || undefined,
+      trialCount,
+      seed,
+      preset,
+    });
+    return {
+      sup,
+      peel,
+      mc,
+      minMargin: Number(peel.minMargin),
+      worstZMm: peel.worstLayerZMm,
+      verdict: peel.verdict,
+      passRate: Number(mc.successProbability ?? 0),
+      volumeMm3: supportMeshVolumeMm3(sup.positions),
+    };
+  };
+
+  const bands = [];
+  let bestBands = [];
+  const tried = new Set();
+  let current = evaluate(generateSupports({ positions, tags }, baseOptions));
+  const baseline = current;
+  let best = current;
+  const passes = [];
+  let stopReason = "max passes reached";
+  let noImprove = 0;
+
+  const snapshot = (ev, pass, action, bandList) => ({
+    pass,
+    action,
+    minMargin: Number(ev.minMargin.toFixed(3)),
+    worstZMm: ev.worstZMm,
+    verdict: ev.verdict,
+    passRate: Number(ev.passRate.toFixed(4)),
+    mcNominalMinMargin: ev.mc.nominalMinMargin ?? null,
+    supportVolumeMm3: Number(ev.volumeMm3.toFixed(1)),
+    tipCount: ev.sup.stats?.tipCount ?? null,
+    bands: (bandList || []).map((b) => ({ ...b, zMinMm: Number(b.zMinMm.toFixed(2)), zMaxMm: Number(b.zMaxMm.toFixed(2)) })),
+    reinforcement: ev.sup.stats?.zBandReinforcement || null,
+  });
+  passes.push(snapshot(current, 0, "Baseline supports", []));
+
+  const meets = (ev) => ev.minMargin >= targetMargin && (input.passRateTarget == null || ev.passRate >= Number(input.passRateTarget));
+
+  for (let pass = 1; pass <= maxPasses; pass++) {
+    if (meets(best)) { stopReason = "target margin reached"; break; }
+    const weak = findWeakZBands(best.peel, targetMargin, { maxBands: 2 });
+    if (!weak.length) { stopReason = "no weak Z-band"; break; }
+    // Escalate reinforcement on bands already tried; add new weak bands.
+    for (const w of weak) {
+      const zMinMm = Number(Math.max(0, w.zMinMm).toFixed(2));
+      const zMaxMm = Number(w.zMaxMm.toFixed(2));
+      const existing = bands.find((b) => Math.abs(b.zMinMm - zMinMm) < 0.01 && Math.abs(b.zMaxMm - zMaxMm) < 0.01);
+      if (existing) {
+        existing.densityScale = Math.min(2.5, Number((existing.densityScale + 0.4).toFixed(2)));
+        existing.gradeBoost = Math.min(2, existing.gradeBoost + 1);
+      } else {
+        bands.push({ zMinMm, zMaxMm, gradeBoost: 1, densityScale: 1.8 });
+      }
+    }
+    const key = JSON.stringify(bands);
+    if (tried.has(key)) { stopReason = "reinforcement plateau (no new band action)"; break; }
+    tried.add(key);
+    if (onProgress) onProgress({ pass, detail: "Z-band self-heal pass " + pass + "/" + maxPasses });
+    const cand = evaluate(generateSupports({ positions, tags }, { ...baseOptions, reinforceZBands: bands.map((b) => ({ ...b })) }));
+    const improved = cand.minMargin > best.minMargin + 0.005 || (Math.abs(cand.minMargin - best.minMargin) <= 0.005 && cand.passRate > best.passRate + 0.01);
+    passes.push(snapshot(cand, pass, improved ? "Reinforced weak Z-band(s)" : "Reinforced weak Z-band(s), no gain", bands));
+    current = cand;
+    if (improved) {
+      best = cand;
+      bestBands = bands.map((b) => ({ ...b }));
+      noImprove = 0;
+    } else {
+      noImprove++;
+      if (noImprove >= 2) { stopReason = "plateau: 2 passes without margin gain"; break; }
+    }
+  }
+  if (meets(best) && stopReason === "max passes reached") stopReason = "target margin reached";
+
+  return {
+    baseline: {
+      minMargin: Number(baseline.minMargin.toFixed(3)),
+      worstZMm: baseline.worstZMm,
+      verdict: baseline.verdict,
+      passRate: Number(baseline.passRate.toFixed(4)),
+      supportVolumeMm3: Number(baseline.volumeMm3.toFixed(1)),
+    },
+    healed: {
+      minMargin: Number(best.minMargin.toFixed(3)),
+      worstZMm: best.worstZMm,
+      verdict: best.verdict,
+      passRate: Number(best.passRate.toFixed(4)),
+      supportVolumeMm3: Number(best.volumeMm3.toFixed(1)),
+    },
+    marginGain: Number((best.minMargin - baseline.minMargin).toFixed(3)),
+    resinDeltaPct: Number((baseline.volumeMm3 > 0 ? ((best.volumeMm3 - baseline.volumeMm3) / baseline.volumeMm3) * 100 : 0).toFixed(2)),
+    healingPasses: passes.length - 1,
+    improved: best !== baseline,
+    targetMargin,
+    targetMet: meets(best),
+    stopReason,
+    passes,
+    reinforceZBands: best === baseline ? [] : bestBands,
+    supports: best.sup,
+    peel: best.peel,
+    monteCarlo: best.mc,
+    elapsedMs: Number((now() - t0).toFixed(1)),
   };
 }

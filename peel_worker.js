@@ -34,6 +34,8 @@ import {
   DEFAULT_RESIN_PARAMS,
 } from "./engine/index.js";
 
+import { summarizeTransitionFracture } from "./engine/support_mechanics.js";
+
 const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 
 // ---------------------------------------------------------------- mesh input
@@ -276,6 +278,62 @@ function contactFromBlob(c, arch) {
   };
 }
 
+// ---------------------------------------------------------------- plan contacts
+/**
+ * Known contacts from the support generator plan. Accepts req.contacts, req.peelContacts, or
+ * req.plan.peelContacts. Returns null when none are present (raw imported support STL path).
+ */
+export function resolvePlanContacts(req = {}) {
+  if (Array.isArray(req.contacts) && req.contacts.length) return { contacts: req.contacts, source: "plan" };
+  if (Array.isArray(req.peelContacts) && req.peelContacts.length) return { contacts: req.peelContacts, source: "plan" };
+  const pc = req.plan && Array.isArray(req.plan.peelContacts) ? req.plan.peelContacts : null;
+  if (pc && pc.length) return { contacts: pc, source: "plan" };
+  return null;
+}
+
+/** Apply the same pose convention as applyPose() to contact points (longMm, shortMm, zMm). */
+export function applyPoseToContacts(contacts, pose, bounds) {
+  if (!pose || !contacts || !contacts.length) return contacts;
+  let M = null;
+  if (Array.isArray(pose) || ArrayBuffer.isView(pose)) M = Array.from(pose);
+  else if (pose.matrix) M = Array.from(pose.matrix.elements || pose.matrix);
+  const out = contacts.map((c) => ({ ...c }));
+  if (M && M.length === 16) {
+    for (const c of out) {
+      const x = Number(c.longMm ?? c.u ?? 0), y = Number(c.shortMm ?? c.v ?? 0), z = Number(c.zMm ?? c.z ?? 0);
+      c.longMm = M[0] * x + M[4] * y + M[8] * z + M[12];
+      c.shortMm = M[1] * x + M[5] * y + M[9] * z + M[13];
+      c.zMm = M[2] * x + M[6] * y + M[10] * z + M[14];
+      if (c.heightMm !== undefined) c.heightMm = c.zMm;
+    }
+    return out;
+  }
+  const rot = pose.rotDeg || [0, 0, 0];
+  const off = pose.offsetMm || [0, 0, 0];
+  if (rot.every((d) => !Number(d)) && off.every((d) => !Number(d))) return out;
+  const b = bounds || { longMin: 0, longMax: 0, shortMin: 0, shortMax: 0, zMin: 0, zMax: 0 };
+  const ctr = pose.center || [0.5 * (b.longMin + b.longMax), 0.5 * (b.shortMin + b.shortMax), 0.5 * (b.zMin + b.zMax)];
+  const [ax, ay, az] = rot.map((d) => (Number(d) || 0) * Math.PI / 180);
+  const cx = Math.cos(ax), sx = Math.sin(ax), cy = Math.cos(ay), sy = Math.sin(ay), cz = Math.cos(az), sz = Math.sin(az);
+  for (const c of out) {
+    let x = Number(c.longMm ?? c.u ?? 0) - ctr[0], y = Number(c.shortMm ?? c.v ?? 0) - ctr[1], z = Number(c.zMm ?? c.z ?? 0) - ctr[2];
+    const x1 = cz * x - sz * y, y1 = sz * x + cz * y, z1 = z;
+    const x2 = cy * x1 + sy * z1, y2 = y1, z2 = -sy * x1 + cy * z1;
+    const x3 = x2, y3 = cx * y2 - sx * z2, z3 = sx * y2 + cx * z2;
+    c.longMm = x3 + ctr[0] + (Number(off[0]) || 0);
+    c.shortMm = y3 + ctr[1] + (Number(off[1]) || 0);
+    c.zMm = z3 + ctr[2] + (Number(off[2]) || 0);
+    if (c.heightMm !== undefined) c.heightMm = c.zMm;
+  }
+  return out;
+}
+
+/** Z band label shared by Peel and Monte Carlo (8 mm bands). */
+export function zBandLabel(zMm) {
+  const z0 = Math.floor(Number(zMm) / 8) * 8;
+  return "z = " + z0 + "-" + (z0 + 8) + " mm";
+}
+
 // ---------------------------------------------------------------- resin
 /**
  * Map UI resin inputs onto engine resin params. lateralBleedMm (lateral overcure) grows the
@@ -315,8 +373,15 @@ export function runPeelJob(req) {
 
   const built = buildLayersAndContacts(partMesh, supMesh, neighbors, opt);
   const resin = normalizeUiResin(req.resin || {});
-  // Optional known contacts (for example from the support generator). Default: contacts extracted from slices.
-  const known = Array.isArray(req.contacts) && req.contacts.length ? req.contacts.map((c) => ({ ...c })) : null;
+  // Known contacts from the support generator plan (exact tip/neck diameters, trunk redundancy,
+  // directional 1.4:1 arm sections, transition K_t). Default: contacts extracted from slices.
+  const planKnown = resolvePlanContacts(req);
+  let known = planKnown ? planKnown.contacts.map((c) => ({ ...c })) : null;
+  if (known && req.contactsInPlanFrame) {
+    // Contacts are in the unposed plan frame: apply the supports pose (or the shared pose).
+    known = applyPoseToContacts(known, groupPose("supports"), supMesh ? supMesh.bounds : partMesh.bounds);
+  }
+  const contactSource = known ? "plan" : "mesh";
   const contacts = applyBleed(known || built.contacts, resin.lateralBleedMm);
 
   const vatIn = { ...(req.vat || {}) };
@@ -339,6 +404,15 @@ export function runPeelJob(req) {
     totalMs: Number((t1 - t0).toFixed(2)),
     prepMs: Number((t1 - t0 - sim.runtimeMs).toFixed(2)),
     architecture: built.architecture,
+    contactSource,
+    nominalMinMargin: Number(Number(sim.minMargin).toFixed(3)),
+    nominalWorstZMm: sim.worstLayerZMm,
+    worstZBand: zBandLabel(sim.worstLayerZMm),
+    directionalContactCount: contacts.filter((c) => c.armSectionDirectional).length,
+    transitionFracture: summarizeTransitionFracture(contacts, sim.contacts && sim.contacts.margin ? Array.from(sim.contacts.margin) : null, {
+      weibullModulus: (req.resin && req.resin.weibullModulus) || undefined,
+      fallbackMargin: sim.minMargin,
+    }),
     contacts: {
       ...sim.contacts,
       longMm: Float32Array.from(contacts, (c) => c.longMm),
@@ -350,6 +424,7 @@ export function runPeelJob(req) {
       layersEvaluated: built.layers.length,
       zHeightsMm: built.layers.map((l) => l.zMm),
       contactsExtracted: contacts.length,
+      contactSource,
       partTriangles: partMesh.triCount,
       supportTriangles: supMesh ? supMesh.triCount : 0,
       neighborMeshes: neighbors.length,

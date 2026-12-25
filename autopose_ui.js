@@ -96,6 +96,13 @@ export function createAutoPoseUI({ containerEl, getInput, getCalibration, onAppl
     else if (inp && !busy && !result && !el.status.textContent) setStatus("");
   }
 
+  function supportLine(r) {
+    const s = r && r.supportability;
+    if (!s) return "";
+    return '<span class="apsupp">Cosmetic down ' + f0(s.cosmeticDownwardAreaMm2) + ' mm2, blade runs ' + f0(s.bladeRunLengthMm) +
+      ' mm, peel proxy ' + f2(s.peelMarginProxy) + ', suction ' + f1(s.suctionCupScore) + '</span>';
+  }
+
   function cardHtml(r) {
     const rot = r.rotationDeg, off = r.offsetMm;
     const disp = formatRotation ? formatRotation(rot) : [rot.rx, rot.ry, rot.rz];
@@ -115,6 +122,7 @@ export function createAutoPoseUI({ containerEl, getInput, getCalibration, onAppl
         '<span>Height ' + f1(r.heightMm) + " mm</span>" +
         '<span>No-Touch overhang ' + f1(r.noTouchOverhangMm2) + " mm2</span>" +
         '<span>' + (Number.isFinite(Number(r.successPct)) ? 'Success ' + Math.round(Number(r.successPct)) + '%' : esc(r.verdict || '')) + '</span>' +
+        supportLine(r) +
       "</span></button>";
   }
 
@@ -141,13 +149,15 @@ export function createAutoPoseUI({ containerEl, getInput, getCalibration, onAppl
       const res = await runner.run({
         op: "autopose",
         positions: inp.positions,
-        tags: inp.tags,
+        tags: inp.tags || inp.faceTags || null,
+        faceTags: inp.faceTags || inp.tags || null,
         options: {
           calibration: getCalibration ? getCalibration() : null,
           topK: 3,
           allowOffCenter: el.offCenter.checked,
           allowYawSearch: el.yaw.checked,
           plateBounds: inp.plateBounds || null,
+          faceTags: inp.faceTags || inp.tags || null,
         },
       });
       if (signal && signal.aborted) { setStatus("Auto-Pose cancelled."); return null; }

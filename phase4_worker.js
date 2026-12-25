@@ -33,7 +33,7 @@ export function runPhase4Job(req) {
   const t0 = now();
   const op = req.op || "autopose";
   const positions = req.positions;
-  const tags = req.tags || null;
+  const tags = req.tags || req.faceTags || (req.options && req.options.faceTags) || null;
   const options = { ...(req.options || {}) };
   delete options.onProgress;
 

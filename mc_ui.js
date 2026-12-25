@@ -1,6 +1,6 @@
 // mc_ui.js - Phase 5 Parallel Web Worker Monte Carlo Print Confidence + Collapsible Remote Offload UI.
 
-import { aggregateMonteCarloTrials, prepareMonteCarloModel, runMonteCarloBatch } from "./engine/monte_carlo.js";
+import { aggregateMonteCarloTrials, prepareMonteCarloModel, runMonteCarloBatch, computeWeibullTransitionStats } from "./engine/monte_carlo.js";
 import { optimizeToTargetConfidence } from "./engine/confidence_optimizer.js";
 import {
   saveJobResult,
@@ -322,6 +322,10 @@ export function createMonteCarloUI({ containerEl, getInput, getOptimizeInput, on
       printability: inp.printability || null,
       supportGate: inp.supportGate || null,
       source: "local-workers",
+      // Unified physics: nominal margin on the Peel-tab layers with the same plan contacts,
+      // plus brittle-resin Weibull transition-fracture stats.
+      unifiedNominal: prep.unifiedNominal || null,
+      weibullTransition: computeWeibullTransitionStats(prep, allTrials, seed, preset),
     });
   }
 

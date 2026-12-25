@@ -411,6 +411,7 @@ function buildMinimaCloud(positions, origBounds) {
   };
 }
 
+const STAGE3_CUP_OPTIONS = Object.freeze({ pixelMm: 2.5, layerStepMm: 3.0, maxSlices: 20 });
 const FIRST_LAYER_BAND_MM = 0.45;
 const EARLY_RAMP_TOP_MM = 3.0;
 
@@ -589,7 +590,7 @@ function analyzeBottomEnvelope(cloud, R) {
 /**
  * Evaluate one orientation on sampled faces (Stage 1).
  */
-function scoreOrientationFast(sample, rx, ry, rz, cosOverhang, maxX, maxY, maxZ) {
+function scoreOrientationFast(sample, rx, ry, rz, cosOverhang, maxX, maxY, maxZ, skipMinima = false) {
   const [r00, r01, r02, r10, r11, r12, r20, r21, r22] = buildRotMatrixXYZ(rx, ry, rz);
   const { count, px, py, pz, nx, ny, nz, area, tags } = sample;
 
@@ -655,7 +656,7 @@ function scoreOrientationFast(sample, rx, ry, rz, cosOverhang, maxX, maxY, maxZ)
   // Unsupported local minima / island starts + first-layer start footprint and early area ramp
   let unsupportedMinima = 0;
   let firstLayerStart = null;
-  if (sample.minimaCloud) {
+  if (sample.minimaCloud && !skipMinima) {
     const Rm = sample.minimaCloud.rot;
     Rm[0] = r00; Rm[1] = r01; Rm[2] = r02; Rm[3] = r10; Rm[4] = r11; Rm[5] = r12; Rm[6] = r20; Rm[7] = r21; Rm[8] = r22;
     const env = analyzeBottomEnvelope(sample.minimaCloud, Rm);
@@ -675,9 +676,19 @@ function scoreOrientationFast(sample, rx, ry, rz, cosOverhang, maxX, maxY, maxZ)
     unsupportedMinima * MINIMA_PENALTY_PER_COUNT +
     flPenalty;
 
+  // Supportability terms (fine 1 deg refinement and later stages only; coarse sweep stays cheap).
+  let supportTerms = null;
+  let penaltyOut = penalty;
+  if (sample.supportActive && sample.support && !skipMinima) {
+    const R = [r00, r01, r02, r10, r11, r12, r20, r21, r22];
+    supportTerms = evaluateSupportability(sample, R, cosOverhang);
+    penaltyOut = penalty + supportTerms.penalty;
+  }
+
   return {
     rx, ry, rz,
     sizeX, sizeY, heightMm,
+    supportTerms,
     overhangAreaMm2,
     noTouchOverhangMm2,
     aestheticOverhangMm2,
@@ -979,7 +990,18 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
   const peelMargin = peel.minMargin;
   const firstLayerStart = measureFirstLayerStartMesh(mesh, Math.min(opts.stage3PixelMm, 1.0));
   const supportEstimate = estimateSupportCost(contacts, mesh.bounds.zMin, cand.unsupportedMinima ?? 0);
-  const cupInfo = detectSuctionCups(mesh);
+  const cupInfo = detectSuctionCups(mesh, STAGE3_CUP_OPTIONS);
+  const supportModel = opts._supportModel || null;
+  let supportEval = null;
+  if (supportModel) {
+    const R = buildRotMatrixXYZ(cand.rx, cand.ry, cand.rz);
+    const smp = supportModel.sample;
+    supportEval = evaluateSupportability(smp, R, cosOverhang);
+    const exact = measureCosmetic(supportModel.tagged, R, cosOverhang);
+    supportEval.cosmeticDownwardAreaMm2 = exact.cosmeticDown;
+    supportEval.dimpleDownwardAreaMm2 = exact.dimpleDown;
+  }
+  const suctionCupScore = suctionScoreFromCups(cupInfo);
 
   // First-layer start penalty: penalizes long abrupt edge/face starts relative to clean corner starts.
   // Tall parts resting on a flat base (self-supporting) take a lighter face penalty than thin flat plates.
@@ -1039,6 +1061,10 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
     cand.noTouchOverhangMm2 * 0.14 +
     cand.aestheticOverhangMm2 * 0.025 +
     peakAreaMm2 * 0.012 +
+    (supportEval ? supportEval.cosmeticDownwardAreaMm2 * 0.6 : 0) +
+    (supportEval && supportModel.tagged && supportModel.tagged.dimpleAreaMm2 > 0 ? -Math.min(6, supportEval.dimpleDownwardAreaMm2 * 0.01) : 0) +
+    (supportEval ? -Math.min(14, supportEval.bladeRunScore * 0.08) : 0) +
+    (supportEval ? -Math.min(3, supportEval.peelMarginProxy) * 3.0 : 0) +
     heightMm * 0.18 +
     flPenalty +
     minimaPenalty +
@@ -1115,6 +1141,14 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
     cupCount: cupInfo.cupCount,
     maxCupVolumeMm3: cupInfo.maxCupVolumeMm3,
     maxCupAreaMm2: cupInfo.maxCupAreaMm2,
+    supportability: supportEval ? {
+      cosmeticDownwardAreaMm2: Number(supportEval.cosmeticDownwardAreaMm2.toFixed(2)),
+      bladeRunLengthMm: Number(supportEval.bladeRunLengthMm.toFixed(1)),
+      bladeRunCount: supportEval.bladeRunCount,
+      peelMarginProxy: Number(supportEval.peelMarginProxy.toFixed(3)),
+      suctionCupScore: Number(suctionCupScore.toFixed(2)),
+      dimpleDownwardAreaMm2: Number(supportEval.dimpleDownwardAreaMm2.toFixed(2)),
+    } : null,
     score,
     rationale: rationaleParts.join("; "),
     _mcData: { layers, contacts },
@@ -1338,6 +1372,373 @@ function compareBladeEdgeVsCornerStart(positions, faceTags, origBounds, evaluate
   return { comparison, bestBlade, cornerCand };
 }
 
+
+// ---------------------------------------------------------------------------
+// Stage 3 workflow: supportability scoring (cosmetic-face protection, notched-blade
+// edge potential, fast directional peel-margin proxy, suction cups).
+// ---------------------------------------------------------------------------
+const CLASS_NO_SUPPORT = CLASS_NO_TOUCH;
+
+function isCosmeticTag(tg) {
+  return tg === CLASS_AESTHETIC || tg === CLASS_NO_SUPPORT;
+}
+
+/** Full-resolution tagged face list (centered coords) for exact cosmetic metrics. */
+function buildTaggedFaces(positions, faceTags, origBounds) {
+  const triCount = Math.floor(positions.length / 9);
+  const idx = [];
+  let cosmeticArea = 0, dimpleArea = 0;
+  for (let t = 0; t < triCount; t++) {
+    const tg = faceTags[t];
+    if (!isCosmeticTag(tg) && tg !== CLASS_DIMPLE_ALLOWED) continue;
+    idx.push(t);
+  }
+  const n = idx.length;
+  const out = { count: n, nx: new Float32Array(n), ny: new Float32Array(n), nz: new Float32Array(n), area: new Float32Array(n), tag: new Uint8Array(n), cosmeticAreaMm2: 0, dimpleAreaMm2: 0 };
+  let k = 0;
+  for (const t of idx) {
+    const o = t * 9;
+    const ux = positions[o + 3] - positions[o], uy = positions[o + 4] - positions[o + 1], uz = positions[o + 5] - positions[o + 2];
+    const vx = positions[o + 6] - positions[o], vy = positions[o + 7] - positions[o + 1], vz = positions[o + 8] - positions[o + 2];
+    const cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
+    const len = Math.hypot(cx, cy, cz);
+    if (len < 1e-12) continue;
+    out.nx[k] = cx / len; out.ny[k] = cy / len; out.nz[k] = cz / len;
+    out.area[k] = 0.5 * len;
+    out.tag[k] = faceTags[t];
+    if (isCosmeticTag(faceTags[t])) cosmeticArea += 0.5 * len; else dimpleArea += 0.5 * len;
+    k++;
+  }
+  out.count = k;
+  out.cosmeticAreaMm2 = cosmeticArea;
+  out.dimpleAreaMm2 = dimpleArea;
+  return out;
+}
+
+function measureCosmetic(tagged, R, cosOverhang) {
+  let cosmeticDown = 0, dimpleDown = 0;
+  if (!tagged) return { cosmeticDown, dimpleDown };
+  for (let i = 0; i < tagged.count; i++) {
+    const rnz = R[6] * tagged.nx[i] + R[7] * tagged.ny[i] + R[8] * tagged.nz[i];
+    if (rnz < -cosOverhang) {
+      if (isCosmeticTag(tagged.tag[i])) cosmeticDown += -rnz * tagged.area[i];
+      else dimpleDown += -rnz * tagged.area[i];
+    }
+  }
+  return { cosmeticDown, dimpleDown };
+}
+
+/**
+ * Lightweight mirror of the notched-blade geometric edge extraction: sharp convex crease
+ * edges between triangles, with the normals of their adjacent faces and tags. Runs are
+ * chained later per pose because "downward facing" depends on orientation.
+ */
+function buildBladeEdgeModel(positions, faceTags, origBounds) {
+  const nTris = Math.floor(positions.length / 9);
+  if (nTris < 4) return null;
+  const normals = new Float32Array(nTris * 3);
+  const vid = new Map();
+  const corner = new Int32Array(nTris * 3);
+  let nv = 0;
+  const ox = origBounds.minX, oy = origBounds.minY, oz = origBounds.minZ;
+  for (let t = 0; t < nTris; t++) {
+    const b = t * 9;
+    const ux = positions[b + 3] - positions[b], uy = positions[b + 4] - positions[b + 1], uz = positions[b + 5] - positions[b + 2];
+    const vx = positions[b + 6] - positions[b], vy = positions[b + 7] - positions[b + 1], vz = positions[b + 8] - positions[b + 2];
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const l = Math.hypot(nx, ny, nz);
+    normals[t * 3] = l > 1e-12 ? nx / l : 0;
+    normals[t * 3 + 1] = l > 1e-12 ? ny / l : 0;
+    normals[t * 3 + 2] = l > 1e-12 ? nz / l : 0;
+    for (let e = 0; e < 3; e++) {
+      const i = b + e * 3;
+      const key = (Math.round((positions[i] - ox) * 1000) * 1048576 + Math.round((positions[i + 1] - oy) * 1000)) * 1048576 + Math.round((positions[i + 2] - oz) * 1000);
+      let id = vid.get(key);
+      if (id === undefined) { id = nv++; vid.set(key, id); }
+      corner[t * 3 + e] = id;
+    }
+  }
+  const em = new Map();
+  for (let t = 0; t < nTris; t++) {
+    for (let e = 0; e < 3; e++) {
+      const a = corner[t * 3 + e], c = corner[t * 3 + (e + 1) % 3];
+      if (a === c) continue;
+      const key = a < c ? a * nv + c : c * nv + a;
+      let arr = em.get(key);
+      if (!arr) { arr = []; em.set(key, arr); }
+      arr.push(t * 3 + e);
+    }
+  }
+  const cosCrease = Math.cos(25 * DEG);
+  const E = [];
+  const vpos = (c) => {
+    const t = Math.floor(c / 3), e = c % 3;
+    const i = t * 9 + e * 3;
+    return [positions[i] - origBounds.cx, positions[i + 1] - origBounds.cy, positions[i + 2] - origBounds.cz];
+  };
+  for (const arr of em.values()) {
+    if (arr.length < 2) continue;
+    const tris = [];
+    for (const v of arr) { const t = Math.floor(v / 3); if (!tris.includes(t)) tris.push(t); }
+    if (tris.length < 2) continue;
+    let sharp = false;
+    for (let i = 0; i < tris.length && !sharp; i++) {
+      for (let j = i + 1; j < tris.length; j++) {
+        const a = tris[i] * 3, b = tris[j] * 3;
+        if (normals[a] * normals[b] + normals[a + 1] * normals[b + 1] + normals[a + 2] * normals[b + 2] < cosCrease) { sharp = true; break; }
+      }
+    }
+    if (!sharp) continue;
+    const c0 = arr[0];
+    const t0 = Math.floor(c0 / 3), e0 = c0 % 3;
+    const p0 = vpos(t0 * 3 + e0), p1 = vpos(t0 * 3 + (e0 + 1) % 3);
+    const len = Math.hypot(p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]);
+    if (len < 1e-4) continue;
+    // convex: third vertex of one face lies behind the other face's outward plane
+    let convex = false;
+    for (let i = 0; i < tris.length && !convex; i++) {
+      const tv = vpos(tris[i] * 3 + (arr.find((v) => Math.floor(v / 3) === tris[i]) % 3 + 2) % 3);
+      for (let j = 0; j < tris.length; j++) {
+        if (i === j) continue;
+        const b = tris[j] * 3;
+        const sd = (tv[0] - p0[0]) * normals[b] + (tv[1] - p0[1]) * normals[b + 1] + (tv[2] - p0[2]) * normals[b + 2];
+        if (sd < -1e-6) { convex = true; break; }
+      }
+    }
+    if (!convex) continue;
+    let blocked = false;
+    if (faceTags) blocked = tris.some((t) => isCosmeticTag(faceTags[t]));
+    const a = tris[0] * 3, b = tris[1] * 3;
+    E.push({
+      p0, p1, len, v0: corner[t0 * 3 + e0], v1: corner[t0 * 3 + (e0 + 1) % 3], blocked,
+      nA: [normals[a], normals[a + 1], normals[a + 2]],
+      nB: [normals[b], normals[b + 1], normals[b + 2]],
+    });
+  }
+  vid.clear(); em.clear();
+  if (!E.length) return null;
+  // Cap edge count for very dense crease sets (keep deterministic stride).
+  const maxEdges = 6000;
+  const stride = Math.max(1, Math.ceil(E.length / maxEdges));
+  const edges = stride === 1 ? E : E.filter((_, i) => i % stride === 0);
+  // adjacency by vertex
+  const adj = new Map();
+  edges.forEach((e, i) => {
+    for (const v of [e.v0, e.v1]) {
+      let a = adj.get(v);
+      if (!a) { a = []; adj.set(v, a); }
+      a.push(i);
+    }
+  });
+  const n = edges.length;
+  const P0 = new Float64Array(n * 3), D = new Float64Array(n * 3), NA = new Float64Array(n * 3), NB = new Float64Array(n * 3);
+  const LEN = new Float64Array(n), V0 = new Int32Array(n), V1 = new Int32Array(n), BLK = new Uint8Array(n);
+  edges.forEach((e, i) => {
+    for (let k = 0; k < 3; k++) {
+      P0[i * 3 + k] = e.p0[k];
+      D[i * 3 + k] = e.p1[k] - e.p0[k];
+      NA[i * 3 + k] = e.nA[k];
+      NB[i * 3 + k] = e.nB[k];
+    }
+    LEN[i] = e.len; V0[i] = e.v0; V1[i] = e.v1; BLK[i] = e.blocked ? 1 : 0;
+  });
+  // adjacency as flat arrays
+  const adjStart = new Map();
+  return { edges, adj, stride, n, P0, D, NA, NB, LEN, V0, V1, BLK, cache: new Map(), adjStart,
+    scratch: { rz: new Float64Array(n), ok: new Uint8Array(n), used: new Uint8Array(n) } };
+}
+
+/**
+ * bladeRunScore for one orientation: qualifying edges are convex crease edges that are not
+ * steep (slope <= 62 deg), have a downward-facing adjacent face (nz < -0.25) that is not a
+ * flat suction slab (nz > -0.985), are not on cosmetic / no-support faces, and sit above the
+ * first-layer band. Qualifying edges are chained through shared vertices while the tangent
+ * stays within 20 deg; runs of at least 4 mm count, with extra credit for long runs.
+ */
+function bladeRunScore(model, R) {
+  if (!model) return { bladeRunLengthMm: 0, bladeRunScore: 0, bladeRunCount: 0 };
+  const key = R[6].toFixed(6) + "," + R[7].toFixed(6) + "," + R[8].toFixed(6) + "," + R[0].toFixed(6) + "," + R[4].toFixed(6);
+  const hit = model.cache.get(key);
+  if (hit) return hit;
+  const n = model.n;
+  const { P0, D, NA, NB, LEN, V0, V1, BLK, adj } = model;
+  const rz = model.scratch.rz, ok = model.scratch.ok, used = model.scratch.used;
+  let minZ = Infinity;
+  const tan62 = Math.tan(62 * DEG);
+  for (let i = 0; i < n; i++) {
+    const o = i * 3;
+    const z0 = R[6] * P0[o] + R[7] * P0[o + 1] + R[8] * P0[o + 2];
+    const dz = R[6] * D[o] + R[7] * D[o + 1] + R[8] * D[o + 2];
+    const z1 = z0 + dz;
+    rz[i] = 0.5 * (z0 + z1);
+    const lo = z0 < z1 ? z0 : z1;
+    if (lo < minZ) minZ = lo;
+    ok[i] = 0;
+    if (BLK[i]) continue;
+    const dx = R[0] * D[o] + R[1] * D[o + 1] + R[2] * D[o + 2];
+    const dy = R[3] * D[o] + R[4] * D[o + 1] + R[5] * D[o + 2];
+    if (Math.abs(dz) > tan62 * Math.hypot(dx, dy)) continue;
+    const a = R[6] * NA[o] + R[7] * NA[o + 1] + R[8] * NA[o + 2];
+    const b = R[6] * NB[o] + R[7] * NB[o + 1] + R[8] * NB[o + 2];
+    const downA = a < -0.25 && a > -0.985;
+    const downB = b < -0.25 && b > -0.985;
+    if (!downA && !downB) continue;
+    ok[i] = 1;
+  }
+  const band = minZ + 1.2;
+  for (let i = 0; i < n; i++) if (ok[i] && rz[i] < band) ok[i] = 0;
+  used.fill(0);
+  const cosChain = Math.cos(20 * DEG);
+  let total = 0, score = 0, runs = 0;
+  // direction of edge i pointing away from vertex fromV, in the part frame (angles are rotation invariant)
+  const dotAway = (i, fromV, dx, dy, dz) => {
+    const o = i * 3;
+    const sg = V0[i] === fromV ? 1 : -1;
+    return (D[o] * sg * dx + D[o + 1] * sg * dy + D[o + 2] * sg * dz) / LEN[i];
+  };
+  for (let i = 0; i < n; i++) {
+    if (!ok[i] || used[i]) continue;
+    used[i] = 1;
+    let len = LEN[i];
+    for (let side = 0; side < 2; side++) {
+      let endV = side ? V1[i] : V0[i];
+      let fromV = side ? V0[i] : V1[i];
+      let sg = V0[i] === fromV ? 1 : -1;
+      let ddx = (D[i * 3] * sg) / LEN[i], ddy = (D[i * 3 + 1] * sg) / LEN[i], ddz = (D[i * 3 + 2] * sg) / LEN[i];
+      for (let guard = 0; guard < 10000; guard++) {
+        let best = -1, bd = cosChain;
+        const nb = adj.get(endV);
+        if (!nb) break;
+        for (let q = 0; q < nb.length; q++) {
+          const j = nb[q];
+          if (!ok[j] || used[j]) continue;
+          const dd = dotAway(j, endV, ddx, ddy, ddz);
+          if (dd > bd) { bd = dd; best = j; }
+        }
+        if (best < 0) break;
+        used[best] = 1;
+        len += LEN[best];
+        const nfrom = endV;
+        const nto = V0[best] === endV ? V1[best] : V0[best];
+        const s2 = V0[best] === nfrom ? 1 : -1;
+        ddx = (D[best * 3] * s2) / LEN[best]; ddy = (D[best * 3 + 1] * s2) / LEN[best]; ddz = (D[best * 3 + 2] * s2) / LEN[best];
+        endV = nto;
+      }
+    }
+    len *= model.stride;
+    if (len >= 4.0) {
+      runs++;
+      total += len;
+      score += len * Math.min(2.0, 0.5 + len / 20.0);
+    }
+  }
+  const out = { bladeRunLengthMm: total, bladeRunScore: score, bladeRunCount: runs };
+  model.cache.set(key, out);
+  return out;
+}
+
+/**
+ * Fast directional peel-margin proxy for one orientation.
+ * Bins downward-facing projected area along Z (layer peel demand). Each bin's demand is
+ * compared with the support footprint that can hold it: downward overhang area at or above
+ * that bin (tips available there) plus the first-layer plate footprint. Steep demand spikes
+ * (bin demand well above its neighbors) and wide spans along the vat peel direction (short
+ * axis for a tilting vat) raise the demand. peelMarginProxy = min over bins of capacity/demand.
+ */
+function peelMarginProxy(sample, R, cosOverhang, vat, suctionCupScore) {
+  const { count, px, py, pz, nx, ny, nz, area } = sample;
+  const NB = 16;
+  let minZ = Infinity, maxZ = -Infinity;
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  const rzA = new Float64Array(count);
+  const zz = new Float64Array(count);
+  for (let i = 0; i < count; i++) {
+    const z = R[6] * px[i] + R[7] * py[i] + R[8] * pz[i];
+    const x = R[0] * px[i] + R[1] * py[i] + R[2] * pz[i];
+    const y = R[3] * px[i] + R[4] * py[i] + R[5] * pz[i];
+    zz[i] = z;
+    rzA[i] = R[6] * nx[i] + R[7] * ny[i] + R[8] * nz[i];
+    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+  }
+  const H = Math.max(1e-3, maxZ - minZ);
+  const demand = new Float64Array(NB);
+  const support = new Float64Array(NB);
+  let plateFoot = 0;
+  for (let i = 0; i < count; i++) {
+    const bi = Math.max(0, Math.min(NB - 1, Math.floor(((zz[i] - minZ) / H) * NB)));
+    const ar = area[i];
+    const r = rzA[i];
+    if (r < 0) demand[bi] += -r * ar;
+    if (r < -cosOverhang) support[bi] += -r * ar;
+    if (zz[i] <= minZ + 0.5 && r < -0.5) plateFoot += -r * ar;
+  }
+  const spanX = maxX - minX, spanY = maxY - minY;
+  const tilting = !vat || vat.vat_type === "tilting";
+  const peelSpan = tilting ? spanY : Math.max(spanX, spanY);
+  const otherSpan = tilting ? spanX : Math.min(spanX, spanY);
+  const dirFactor = 1 + 0.35 * Math.max(0, peelSpan / Math.max(otherSpan, 1e-3) - 1);
+  let mean = 0, cnt = 0;
+  for (let b = 0; b < NB; b++) { if (demand[b] > 0) { mean += demand[b]; cnt++; } }
+  mean = cnt ? mean / cnt : 0;
+  let above = 0;
+  let worst = Infinity;
+  for (let b = NB - 1; b >= 0; b--) {
+    above += support[b];
+    if (b === 0) continue;
+    if (demand[b] <= 1e-6) continue;
+    const nb = 0.5 * ((b > 0 ? demand[b - 1] : demand[b]) + (b < NB - 1 ? demand[b + 1] : demand[b]));
+    const spike = nb > 1e-6 ? Math.max(1, demand[b] / nb) : 1;
+    const load = demand[b] * dirFactor * Math.min(2.5, Math.sqrt(spike));
+    const cap = above + plateFoot * 0.5 + 0.15 * mean + 1.0;
+    const m = cap / load;
+    if (m < worst) worst = m;
+  }
+  if (!Number.isFinite(worst)) worst = 10;
+  worst = Math.min(worst, 10);
+  if (suctionCupScore > 0) worst *= 1 / (1 + 0.5 * suctionCupScore);
+  return worst;
+}
+
+function suctionScoreFromCups(cupInfo) {
+  if (!cupInfo || !(cupInfo.cupCount > 0)) return 0;
+  return cupInfo.cupCount + Math.min(5, (cupInfo.maxCupVolumeMm3 || 0) / 200);
+}
+
+
+/**
+ * Supportability evaluation for one orientation (rotation matrix R, rows r2* = world Z).
+ * Returns the structured metrics plus a penalty (lower is better) added to the fine-stage score.
+ */
+function evaluateSupportability(sample, R, cosOverhang) {
+  const sm = sample.support;
+  const cos = measureCosmetic(sm.tagged, R, cosOverhang);
+  const blade = bladeRunScore(sm.blade, R);
+  const peel = peelMarginProxy(sample, R, cosOverhang, sm.vat, 0);
+  const cosmeticArea = sm.tagged ? sm.tagged.cosmeticAreaMm2 : 0;
+  const dimpleArea = sm.tagged ? sm.tagged.dimpleAreaMm2 : 0;
+  // Cosmetic protection: strong penalty per downward cosmetic mm2 (projected).
+  const cosmeticPenalty = cos.cosmeticDown * 6.0;
+  // Dimple-allowed mating faces may face down (dimples hide the marks): small reward.
+  const dimpleReward = dimpleArea > 0 ? Math.min(40, cos.dimpleDown * 0.05) : 0;
+  // Blade runs: reward continuous qualifying runs, saturating so blades do not dominate peel.
+  const bladeReward = Math.min(90, blade.bladeRunScore * 0.6);
+  // Peel proxy: reward higher worst-bin capacity/demand, saturating at 3.
+  const peelReward = Math.min(3, peel) * 18.0;
+  const penalty = cosmeticPenalty - dimpleReward - bladeReward - peelReward;
+  return {
+    cosmeticDownwardAreaMm2: cos.cosmeticDown,
+    dimpleDownwardAreaMm2: cos.dimpleDown,
+    cosmeticTaggedAreaMm2: cosmeticArea,
+    bladeRunLengthMm: blade.bladeRunLengthMm,
+    bladeRunCount: blade.bladeRunCount,
+    bladeRunScore: blade.bladeRunScore,
+    peelMarginProxy: peel,
+    penalty,
+  };
+}
+
 /**
  * Coarse-to-fine Auto-Pose Search.
  *
@@ -1351,7 +1752,12 @@ export function searchAutoPose(partMesh, userOptions = {}) {
   if (!positions || positions.length < 9) {
     throw new Error("searchAutoPose requires a non-empty triangle mesh.");
   }
-  const faceTags = opts.faceTags || (partMesh instanceof Float32Array ? null : (partMesh.faceTags || partMesh.tags || null));
+  const nTriIn = Math.floor(positions.length / 9);
+  const tagCandidates = [opts.faceTags, partMesh instanceof Float32Array ? null : partMesh.faceTags, partMesh instanceof Float32Array ? null : partMesh.tags];
+  let faceTags = null;
+  for (const t of tagCandidates) {
+    if (t && t.length === nTriIn) { faceTags = t; break; }
+  }
 
   const cal = mergeCalibration(DEFAULT_CALIBRATION_PROFILE, opts.calibration || {});
   const simParams = toPeelSimParams(cal);
@@ -1405,16 +1811,39 @@ export function searchAutoPose(partMesh, userOptions = {}) {
     return sc;
   };
 
+  // Clean speedup: the global 6 deg sweep scores every orientation with the cheap terms only
+  // (no lower-envelope minima pass). The expensive minima / first-layer analysis then runs on a
+  // shortlist: the best cheap orientations plus the best cheap orientation in every 30 deg
+  // angle bucket, so every region of orientation space keeps a fully scored representative.
+  const cheapScores = [];
+  const cheapOf = (rx, ry, rz) => {
+    rx = wrap180(rx); ry = Math.round(ry); rz = wrap180(rz);
+    const sc = scoreOrientationFast(sweepSample, rx, ry, rz, cosOverhang, maxSpanX, maxSpanY, opts.maxHeightMm, true);
+    if (sc) cheapScores.push(sc);
+  };
   for (let rx = -180; rx < 180; rx += globalStep) {
     for (let ry = -90; ry <= 90; ry += globalStep) {
-      if (!opts.allowYawSearch) { addOrient(rx, ry, 0); continue; }
-      for (let rz = -180; rz < 180; rz += globalStep) addOrient(rx, ry, rz);
+      if (!opts.allowYawSearch) { cheapOf(rx, ry, 0); continue; }
+      for (let rz = -180; rz < 180; rz += globalStep) cheapOf(rx, ry, rz);
     }
   }
+  const globalCount = cheapScores.length + 1 + (opts.allowYawSearch ? 1 : 0);
+  cheapScores.sort((a, b) => a.stage1Penalty - b.stage1Penalty || a.rx - b.rx || a.ry - b.ry || a.rz - b.rz);
+  const poolN = Math.max(200, Math.round(Number(opts.coarseMinimaPool ?? 200)));
+  const pool = cheapScores.slice(0, poolN);
+  const poolSet = new Set(pool.map((c) => c.rx + "," + c.ry + "," + c.rz));
+  const bucketSeen = new Set();
+  for (const c of cheapScores) {
+    const bk = Math.round(c.rx / 45) + "," + Math.round(c.ry / 45) + "," + Math.round(c.rz / 45);
+    if (bucketSeen.has(bk)) continue;
+    bucketSeen.add(bk);
+    const k = c.rx + "," + c.ry + "," + c.rz;
+    if (!poolSet.has(k)) { poolSet.add(k); pool.push(c); }
+  }
+  for (const c of pool) addOrient(c.rx, c.ry, c.rz);
   // Anchor orientations (0/0/0 baseline and 90 deg yaw) are always scored
   addOrient(0, 0, 0);
   if (opts.allowYawSearch) addOrient(0, 0, 90);
-  const globalCount = orientScores.length;
 
   // Fallback if baseline somehow exceeded strict LCD bounds
   baselineOrient = orientScores.find(o => o.rx === 0 && o.ry === 0 && o.rz === 0) || null;
@@ -1453,6 +1882,21 @@ export function searchAutoPose(partMesh, userOptions = {}) {
   const better = (a, b) => a && (!b || a.stage1Penalty < b.stage1Penalty - 1e-9);
   let mediumCount = 0;
   let fineCount = 0;
+
+  // Supportability model for the fine stages (built once per search).
+  const tagsOk = faceTags && faceTags.length === Math.floor(positions.length / 9) ? faceTags : null;
+  const tSup0 = now();
+  const supportModel = {
+    tagged: tagsOk && tagsOk.some((v) => v === CLASS_AESTHETIC || v === CLASS_NO_TOUCH || v === CLASS_DIMPLE_ALLOWED) ? buildTaggedFaces(positions, tagsOk, origBounds) : null,
+    blade: buildBladeEdgeModel(positions, tagsOk, origBounds),
+    vat: opts.vatDims ? { ...vat, ...opts.vatDims } : vat,
+  };
+  const supportModelMs = now() - tSup0;
+  sweepSample.support = supportModel;
+  supportModel.sample = sweepSample;
+  opts._supportModel = supportModel;
+  sample.support = supportModel;
+  sweepSample.supportActive = true;
 
   // ---------------------------------------------------------- Stage 1b: 3 deg neighborhood sweep around each basin
   if (opts.onProgress) opts.onProgress({ stage: 1, pct: 20, detail: "Refining top orientations in 3 deg steps" });
@@ -1851,7 +2295,7 @@ export function searchAutoPose(partMesh, userOptions = {}) {
   }
 
   // Fast Monte Carlo print confidence pass on baseline + Top K recommendations
-  const mcTrials = Math.max(0, Math.round(Number(opts.mcTrials ?? 40)));
+  const mcTrials = Math.max(0, Math.round(Number(opts.mcTrials ?? 10)));
   const mcPreset = opts.mcPreset || "typical";
   const attachMc = (cand, seedOffset) => {
     if (!cand) return;
@@ -1875,6 +2319,26 @@ export function searchAutoPose(partMesh, userOptions = {}) {
     }
     delete cand._mcData;
   };
+  // Blade-edge promotions build their record separately; attach supportability there too.
+  const fillSupportability = (rec) => {
+    if (!rec || rec.supportability || !supportModel) return;
+    const rr = rec.rotationDeg || {};
+    const R = buildRotMatrixXYZ(Number(rr.rx) || 0, Number(rr.ry) || 0, Number(rr.rz) || 0);
+    const ev = evaluateSupportability(sweepSample, R, cosOverhang);
+    const exact = measureCosmetic(supportModel.tagged, R, cosOverhang);
+    const cups = suctionScoreFromCups({ cupCount: rec.cupCount || 0, maxCupVolumeMm3: rec.maxCupVolumeMm3 || 0 });
+    rec.supportability = {
+      cosmeticDownwardAreaMm2: Number(exact.cosmeticDown.toFixed(2)),
+      bladeRunLengthMm: Number(ev.bladeRunLengthMm.toFixed(1)),
+      bladeRunCount: ev.bladeRunCount,
+      peelMarginProxy: Number(ev.peelMarginProxy.toFixed(3)),
+      suctionCupScore: Number(cups.toFixed(2)),
+      dimpleDownwardAreaMm2: Number(exact.dimpleDown.toFixed(2)),
+    };
+  };
+  fillSupportability(baselineResult);
+  for (const rec of recommendations) fillSupportability(rec);
+
   attachMc(baselineResult, 0);
   for (let i = 0; i < recommendations.length; i++) attachMc(recommendations[i], i + 1);
   for (let i = 0; i < evaluated.length; i++) delete evaluated[i]._mcData;

@@ -111,7 +111,9 @@
     <section>
       <h2>Export</h2>
       <button class="btn primary wide" id="exportBtn2" disabled>Export STL</button>
-      <p class="hint">Writes one binary STL with every visible object in its current pose, in the printer frame.</p>
+      <button class="btn secondary wide" id="export3mfBtn" disabled>Export .3MF</button>
+      <p class="hint">STL writes every visible object into one binary file. .3MF keeps each part and the supports as separate named objects. Both use the current pose, in the printer frame.</p>
+      <p class="hint" id="exportReady" hidden></p>
     </section>
     <section>
       <h2>Surface tags</h2>

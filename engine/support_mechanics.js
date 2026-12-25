@@ -491,3 +491,96 @@ export function evaluateLayerMechanics(layer, membrane, grid, contacts, contactS
     contactMargin,
   };
 }
+
+
+// ---------------------------------------------------------------- brittle-resin Weibull transition fracture
+// Cured photopolymer fails as a brittle solid: the probability that a transition survives a peak
+// stress sigma follows a Weibull distribution P_s = exp(-(sigma / sigma_0)^m), with modulus
+// m ~ 6-10 for cured resin. The peak stress at a pillar/arm/neck transition is K_t times the
+// nominal section stress, so sharper transitions (higher K_t) lose survival odds as K_t^m.
+export const DEFAULT_WEIBULL_MODULUS = 8;
+/** Reference transition K_t: smooth seam-free flow-route circular arm (refined, ~2.3). */
+export const REFERENCE_TRANSITION_KT = 2.3;
+/** Sharp stepped circular pillar-to-arm transition baseline (~2.5-2.8). */
+export const SHARP_STEP_TRANSITION_KT = 2.65;
+/** Smooth flow-route circular arm transition (~2.2-2.4). */
+export const FLOW_ROUTE_TRANSITION_KT = 2.3;
+
+/**
+ * Effective transition stress concentration for one contact.
+ * - Explicit absolute K_t (contact.transitionKt or armSectionDirectional.transitionKt) is used
+ *   when it is on the absolute scale (>= 1.8).
+ * - Generated flow-route contacts carry a morph-slope proxy (~1.1-1.3); those map onto the
+ *   flow-route reference, scaled by the elliptical vertical section gain (S_v ratio) and the
+ *   morph K_t ratio.
+ * - Contacts without any transition metadata (mesh-extracted or sharp stepped) use the sharp-step baseline.
+ */
+export function effectiveTransitionKt(contact) {
+  if (!contact) return SHARP_STEP_TRANSITION_KT;
+  const dir = contact.armSectionDirectional || contact.directionalArmSection || null;
+  const explicit = Number(contact.transitionKt ?? (dir ? dir.transitionKt : NaN));
+  if (Number.isFinite(explicit) && explicit >= 1.8) {
+    // An absolute transition K_t still sees the vertical section-modulus gain of an elliptical arm.
+    const svAbs = dir ? Math.max(0.5, Number(dir.stressMarginRatio ?? 1)) : 1;
+    return explicit / svAbs;
+  }
+  if (dir && typeof dir === "object") {
+    const ratio = Math.max(0.5, Number(dir.transitionKtRatio ?? 1));
+    const sv = Math.max(0.5, Number(dir.stressMarginRatio ?? 1));
+    return (FLOW_ROUTE_TRANSITION_KT * ratio) / sv;
+  }
+  if (contact.flowRouteRefined) return FLOW_ROUTE_TRANSITION_KT;
+  return SHARP_STEP_TRANSITION_KT;
+}
+
+/** Weibull survival probability at utilization u = sigma_peak / strength. */
+export function weibullSurvival(u, m = DEFAULT_WEIBULL_MODULUS) {
+  if (!(u > 0)) return 1;
+  return Math.exp(-Math.pow(u, m));
+}
+
+/** Median-normalized Weibull strength scatter factor (median 1) from a uniform draw u in (0, 1). */
+export function weibullStrengthFactor(u, m = DEFAULT_WEIBULL_MODULUS) {
+  const uu = Math.min(1 - 1e-12, Math.max(1e-12, Number(u)));
+  return Math.pow(-Math.log(1 - uu), 1 / m) / Math.pow(Math.LN2, 1 / m);
+}
+
+/**
+ * Summarize brittle transition-fracture risk for a contact list.
+ * margins: optional per-contact nominal margin (strength / nominal stress); falls back to fallbackMargin.
+ * Returns effectiveKt (load-weighted by inverse margin), weibullTransitionRisk (worst contact failure
+ * probability), and meanTransitionRisk.
+ */
+export function summarizeTransitionFracture(contacts, margins = null, opts = {}) {
+  const m = Math.max(1, Number(opts.weibullModulus ?? DEFAULT_WEIBULL_MODULUS));
+  const ktRef = Math.max(0.5, Number(opts.referenceKt ?? REFERENCE_TRANSITION_KT));
+  const fallback = Number(opts.fallbackMargin ?? 1);
+  let worstRisk = 0, sumRisk = 0, n = 0, wSum = 0, ktW = 0, ktMax = 0;
+  const list = contacts || [];
+  for (let i = 0; i < list.length; i++) {
+    const c = list[i];
+    if (!c || c.kind === "blade") continue;
+    const kt = effectiveTransitionKt(c);
+    let mg = margins && margins[i] != null ? Number(margins[i]) : fallback;
+    if (!Number.isFinite(mg) || mg <= 0) mg = fallback;
+    mg = Math.min(mg, 99);
+    const u = (kt / ktRef) / Math.max(mg, 0.02);
+    const pf = 1 - weibullSurvival(u, m);
+    worstRisk = Math.max(worstRisk, pf);
+    sumRisk += pf;
+    n++;
+    const w = 1 / Math.max(mg, 0.02);
+    wSum += w;
+    ktW += w * kt;
+    ktMax = Math.max(ktMax, kt);
+  }
+  return {
+    weibullModulus: m,
+    referenceKt: ktRef,
+    effectiveKt: Number((wSum > 0 ? ktW / wSum : ktRef).toFixed(3)),
+    maxKt: Number(ktMax.toFixed(3)),
+    weibullTransitionRisk: Number(worstRisk.toFixed(5)),
+    meanTransitionRisk: Number((n ? sumRisk / n : 0).toFixed(5)),
+    contactsEvaluated: n,
+  };
+}

@@ -903,7 +903,8 @@ export function detectSliceTips(grid, opts = {}) {
             const smp = overhangSamples[i];
             const mapped = mapPointToDownSurface(smp.x, smp.y, z, s);
             if (!mapped) continue;
-            if (mapped.tag === CLASS_AESTHETIC && mapped.nz > -0.82) continue;
+            // Strict cosmetic avoidance: normal overhang / grid tips never land on aesthetic faces.
+            if (mapped.tag === CLASS_AESTHETIC) continue;
             const score =
               10 - mapped.nz * 10 - (mapped.mz - minZ) * 0.05 +
               (smp.isBoundary ? 2.0 : 0) +

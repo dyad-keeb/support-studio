@@ -25,6 +25,16 @@ import {
 } from "./calibration_profile.js";
 
 import {
+  summarizeTransitionFracture,
+  effectiveTransitionKt,
+  weibullStrengthFactor,
+  DEFAULT_WEIBULL_MODULUS,
+  REFERENCE_TRANSITION_KT,
+} from "./support_mechanics.js";
+
+import { runPeelJob, zBandLabel } from "../peel_worker.js";
+
+import {
   sliceMeshAtZ,
   extractMaskBlobs,
 } from "./stl_slice.js";
@@ -337,6 +347,8 @@ export function prepareMonteCarloModel(input = {}) {
     }
   }
 
+  const contactSource = contacts && contacts.length ? ((input.contacts && input.contacts.length) || (planContacts && planContacts.length) ? "plan" : "mesh") : "none";
+  const planContactsLcd = contacts && contacts.length && ((input.contacts && input.contacts.length) || (planContacts && planContacts.length)) ? contacts.map((c) => ({ ...c })) : null;
   const sampledLayers = selectRepresentativeLayers(layers || [], maxLayers);
   const normContacts = (contacts || []).map((rc) => {
     let longMm = Number(rc.longMm ?? rc.u ?? 0);
@@ -363,6 +375,94 @@ export function prepareMonteCarloModel(input = {}) {
     baseResin,
     isLcdOrigin,
     calibration: cal,
+    contactSource,
+    weibullModulus: Math.max(1, Number(input.weibullModulus ?? baseResin.weibullModulus ?? DEFAULT_WEIBULL_MODULUS)),
+    unifiedNominal: computeUnifiedNominal(input, planContactsLcd || contacts, contactSource, baseVat, baseResin),
+  };
+}
+
+/**
+ * Nominal (unscattered) evaluation on the exact Peel-tab layer sampling and the same contact
+ * list, so Monte Carlo reports the same nominal min margin and worst Z-band as the Peel tab.
+ */
+function computeUnifiedNominal(input, contacts, contactSource, baseVat, baseResin) {
+  if (input.unifiedNominal === false) return null;
+  if (!input.partPositions || input.partPositions.length < 9) return null;
+  try {
+    const peel = runPeelJob({
+      part: input.partPositions,
+      supports: input.supportPositions || null,
+      neighbors: input.neighborPositions || [],
+      contacts: contactSource === "plan" ? contacts : undefined,
+      vat: baseVat,
+      resin: baseResin,
+      options: { includeFields: false, ...(input.peelOptions || {}) },
+    });
+    const tf = peel.transitionFracture || null;
+    return {
+      minMargin: peel.minMargin,
+      worstLayerZMm: peel.worstLayerZMm,
+      worstZBand: zBandLabel(peel.worstLayerZMm),
+      verdict: peel.verdict,
+      dominantFailureMode: peel.dominantFailureMode,
+      contactSource,
+      contactCount: peel.input ? peel.input.contactsExtracted : (contacts || []).length,
+      directionalContactCount: peel.directionalContactCount || 0,
+      effectiveKt: tf ? tf.effectiveKt : null,
+      weibullTransitionRisk: tf ? tf.weibullTransitionRisk : null,
+      layerMargins: (peel.timeline || []).map((l) => ({ zMm: l.zMm, minMargin: l.minMargin })),
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+/** Brittle-resin Weibull transition-fracture statistics across trials (separate seeded stream). */
+export function computeWeibullTransitionStats(model, trials, seed = 20261221, preset = "typical") {
+  const contacts = model.contacts || [];
+  const m = Math.max(1, Number(model.weibullModulus ?? DEFAULT_WEIBULL_MODULUS));
+  const ktRef = REFERENCE_TRANSITION_KT;
+  const tips = [];
+  for (let i = 0; i < contacts.length; i++) {
+    if (contacts[i] && contacts[i].kind !== "blade") tips.push({ i, kt: effectiveTransitionKt(contacts[i]) });
+  }
+  const base = summarizeTransitionFracture(contacts, null, { weibullModulus: m, fallbackMargin: 99 });
+  if (!tips.length || !trials.length) {
+    return { ...base, weibullTransitionRisk: 0, trialTransitionFailureRate: 0, meanStrengthFactor: 1 };
+  }
+  const rng = createRng(((Number(seed) >>> 0) ^ 0x5bd1e995) >>> 0);
+  let failures = 0, sumPf = 0, sumS = 0, sumMeanPf = 0;
+  for (const t of trials) {
+    const sf = weibullStrengthFactor(rng(), m);
+    sumS += sf;
+    const cm = Array.isArray(t.contactMargin) ? t.contactMargin : null;
+    let trialPf = 0;
+    let tipPfSum = 0;
+    for (const tip of tips) {
+      let mg = cm && tip.i < cm.length && cm[tip.i] != null ? Number(cm[tip.i]) : Number(t.margin);
+      if (!Number.isFinite(mg) || mg <= 0) mg = Number(t.margin) || 0.02;
+      mg = Math.min(mg, 99);
+      const u = (tip.kt / ktRef) / (Math.max(mg, 0.02) * sf);
+      const pf = 1 - Math.exp(-Math.pow(u, m));
+      if (pf > trialPf) trialPf = pf;
+      tipPfSum += pf;
+    }
+    sumPf += trialPf;
+    sumMeanPf += tipPfSum / tips.length;
+    if (trialPf >= 0.5) failures++;
+  }
+  const n = trials.length;
+  return {
+    weibullModulus: m,
+    referenceKt: ktRef,
+    effectiveKt: base.effectiveKt,
+    maxKt: base.maxKt,
+    weibullTransitionRisk: Number((sumPf / n).toFixed(5)),
+    meanTransitionRisk: Number((sumMeanPf / n).toFixed(5)),
+    trialTransitionFailureRate: Number((failures / n).toFixed(4)),
+    meanStrengthFactor: Number((sumS / n).toFixed(4)),
+    contactsEvaluated: tips.length,
+    preset,
   };
 }
 
@@ -733,6 +833,7 @@ export function aggregateMonteCarloTrials(trials, meta = {}) {
       seed: meta.seed ?? 20261221,
       preset: meta.preset || "typical",
       source: meta.source || "local-workers",
+      ...unifiedFields(meta, trials, n),
     };
   }
 
@@ -869,6 +970,7 @@ export function aggregateMonteCarloTrials(trials, meta = {}) {
       seed: meta.seed ?? 20261221,
       preset: meta.preset || "typical",
       source: meta.source || "local-workers",
+      ...unifiedFields(meta, trials, n),
     };
   }
 
@@ -893,7 +995,28 @@ export function aggregateMonteCarloTrials(trials, meta = {}) {
     seed: meta.seed ?? 20261221,
     preset: meta.preset || "typical",
     source: meta.source || "local-workers",
+    ...unifiedFields(meta, trials, n),
   };
+}
+
+function unifiedFields(meta, trials, n) {
+  const u = meta.unifiedNominal || null;
+  const w = meta.weibullTransition || null;
+  const out = {};
+  if (u) {
+    out.nominalMinMargin = u.minMargin;
+    out.nominalWorstZMm = u.worstLayerZMm;
+    out.worstZBand = u.worstZBand;
+    out.nominalVerdict = u.verdict;
+    out.contactSource = u.contactSource;
+    out.unifiedNominal = u;
+  }
+  if (w) {
+    out.effectiveKt = w.effectiveKt;
+    out.weibullTransitionRisk = w.weibullTransitionRisk;
+    out.weibullTransition = w;
+  }
+  return out;
 }
 
 /**
@@ -929,6 +1052,8 @@ export function runMonteCarloSim(input = {}) {
   }
 
   return aggregateMonteCarloTrials(trials, {
+    unifiedNominal: model.unifiedNominal || null,
+    weibullTransition: computeWeibullTransitionStats(model, trials, seed, preset),
     workerCount,
     elapsedMs: now() - t0,
     seed,
