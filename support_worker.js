@@ -24,6 +24,16 @@ function plainStats(s) {
   return out;
 }
 
+function compactDiscontinuities(sup) {
+  const rep = sup && (sup.stiffnessReport || sup.stiffnessRefinement);
+  const bands = rep && Array.isArray(rep.partDiscontinuities) ? rep.partDiscontinuities : [];
+  return bands.map((b) => ({
+    zLoMm: Number(b.zLoMm), zHiMm: Number(b.zHiMm),
+    zMidMm: Number.isFinite(Number(b.zMidMm)) ? Number(b.zMidMm) : (Number(b.zLoMm) + Number(b.zHiMm)) / 2,
+    severity: b.severity || "low",
+  }));
+}
+
 export function runSupportJob(req) {
   const t0 = now();
   const op = req.op || "generate";
@@ -64,6 +74,8 @@ export function runSupportJob(req) {
     positions: sup.positions,
     triCount: sup.triCount,
     stats: plainStats(sup.stats),
+    // Compact part stiffness-jump bands (with severity) so the readiness chip and risk lists match the stats.
+    partDiscontinuities: compactDiscontinuities(sup),
     gate,
     peelContacts: sup.peelContacts,
     printability: sup.printability,

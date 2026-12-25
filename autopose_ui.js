@@ -93,7 +93,7 @@ export function createAutoPoseUI({ containerEl, getInput, getCalibration, onAppl
     const inp = getInput ? getInput() : null;
     findBtn.disabled = busy || !inp;
     if (!inp && !busy) setStatus("Load a part to search for poses.");
-    else if (inp && !busy && !result && !el.status.textContent) setStatus("");
+    else if (inp && !busy && !result && (!el.status.textContent || el.status.textContent === "Load a part to search for poses.")) setStatus("Ready to search for poses.");
   }
 
   function supportLine(r) {

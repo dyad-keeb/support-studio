@@ -66,6 +66,7 @@ export function createPlateLayoutUI({ containerEl, getInput, onApplyOffsets, onE
       '<div><dt>Load balance</dt><dd data-el="balance">-</dd></div>' +
       '<div><dt>Worst part margin</dt><dd data-el="margin">-</dd></div>' +
     '</dl>' +
+    '<label class="chk platelock"><input type="checkbox" data-el="lockRot"> Lock rotation</label>' +
     '<button type="button" class="btn secondary wide platebtn" data-act="balance" disabled>Balance plate</button>' +
     '<p class="status" data-el="status"></p>' +
     '<button type="button" class="btn secondary wide platebtn" data-act="export3mf" disabled>Export plate .3MF</button>';
@@ -195,6 +196,7 @@ export function createPlateLayoutUI({ containerEl, getInput, onApplyOffsets, onE
     el: sec,
     refresh,
     balance,
+    get lockRotation() { const c = el.lockRot; return Boolean(c && c.checked); },
     get result() { return lastResult; },
     dispose() { worker.dispose(); sec.remove(); },
   };

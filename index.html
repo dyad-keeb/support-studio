@@ -9,21 +9,159 @@
 { "imports": { "three": "./vendor/three/three.module.js" } }
 </script>
 </head>
-<body>
+<body class="studio">
 <header class="topbar">
-  <div class="brand"><span class="title">Support Studio</span><span class="phase">Local preview</span></div>
+  <div class="brand"><span class="title">Support Studio</span></div>
+  <nav class="menubar" id="menuBar" aria-label="Main menu">
+    <button type="button" class="menubtn" data-menu="file" aria-haspopup="menu" aria-expanded="false">File</button>
+    <button type="button" class="menubtn" data-menu="edit" aria-haspopup="menu" aria-expanded="false">Edit</button>
+    <button type="button" class="menubtn" data-menu="view" aria-haspopup="menu" aria-expanded="false">View</button>
+    <button type="button" class="menubtn" data-menu="help" aria-haspopup="menu" aria-expanded="false">Help</button>
+  </nav>
+  <button type="button" class="menubtn mobilemenubtn" id="mobileMenuBtn" aria-haspopup="menu" aria-expanded="false" aria-label="Menu">Menu</button>
   <div class="topactions">
-    <label class="sel">Printer
-      <select id="printerSel"></select>
+    <label class="sel"><span class="sr-only">Printer</span>
+      <select id="printerSel" aria-label="Printer"></select>
     </label>
-    <button class="btn secondary" id="sampleBtn">Load sample</button>
-    <label class="btn secondary file">Open STL<input type="file" id="fileIn" accept=".stl" multiple></label>
-    <button class="btn primary" id="exportBtn" disabled>Export STL</button>
+    <label class="btn secondary file">Open<input type="file" id="fileIn" accept=".stl,.obj" multiple></label>
+    <button class="btn secondary" id="sampleBtn">Sample</button>
+    <button class="btn primary" id="exportBtn" disabled>Export</button>
+    <span class="topsep" aria-hidden="true"></span>
+    <button type="button" class="iconbtn" id="undoBtn" title="Undo (Ctrl+Z)" aria-label="Undo" disabled><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7.5 4.5 3.5 8.5l4 4"/><path d="M3.5 8.5H12a4.5 4.5 0 0 1 0 9H8"/></svg></button>
+    <button type="button" class="iconbtn" id="redoBtn" title="Redo (Ctrl+Shift+Z)" aria-label="Redo" disabled><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M12.5 4.5l4 4-4 4"/><path d="M16.5 8.5H8a4.5 4.5 0 0 0 0 9h4"/></svg></button>
+    <span class="topsep" aria-hidden="true"></span>
+    <span class="readychipwrap"><button type="button" class="readychip" id="readyChip" data-state="none" aria-expanded="false" aria-haspopup="dialog" title="Print readiness"><i class="readydot" aria-hidden="true"></i><span id="readyChipText">No part</span></button>
+      <div class="readypop" id="readyPop" role="dialog" aria-label="Print readiness" hidden></div></span>
+    <button type="button" class="pillbtn" id="layersToggleBtn" aria-pressed="false" title="Layers and analysis (L)">Layers</button>
+    <button type="button" class="pillbtn" id="inspectorToggleBtn" aria-pressed="true" title="Inspector (Tab)">Inspector</button>
   </div>
 </header>
 
+<div class="optbar" id="optionsBar" data-tool="select" role="toolbar" aria-label="Tool options">
+  <span class="opttool" id="optToolName">Select</span>
+  <div class="optgroup" data-for="select">
+    <span class="optname" id="optSelName">No object selected</span>
+    <button type="button" class="btn secondary sm" data-cmd="drop" disabled>Drop</button>
+    <button type="button" class="btn secondary sm" data-cmd="center" disabled>Center</button>
+    <button type="button" class="btn secondary sm" data-cmd="dup" disabled>Duplicate</button>
+    <span class="arraywrap"><button type="button" class="btn secondary sm" id="arrayBtn" aria-expanded="false" disabled>Array</button>
+      <span class="arraypop" id="arrayPop" hidden>
+        <label class="optnum">Count<input type="number" id="arrayCount" min="1" max="50" step="1" value="2"></label>
+        <label class="optnum">Gap<input type="number" id="arrayGap" min="0" step="0.5" value="6"><span class="optunit">mm</span></label>
+        <button type="button" class="btn primary sm" id="arrayApply">Apply</button>
+      </span>
+    </span>
+    <button type="button" class="btn secondary sm" data-cmd="del" disabled>Delete</button>
+    <span class="optsep" aria-hidden="true"></span>
+    <span class="optlabel" title="Absolute plate coordinates: X and Y from the plate center, Z is the clearance above the plate">Plate</span>
+    <label class="optnum">X<input type="number" id="selPlateX" step="1" value="0" aria-label="Plate X"></label>
+    <label class="optnum">Y<input type="number" id="selPlateY" step="1" value="0" aria-label="Plate Y"></label>
+    <label class="optnum">Z<input type="number" id="selPlateZ" step="0.1" value="0" aria-label="Plate Z"><span class="optunit">mm</span></label>
+    <label class="chk optchk"><input type="checkbox" id="optAutoRunChk" checked> Auto-run</label>
+  </div>
+  <div class="optgroup" data-for="move" hidden>
+    <label class="optnum">X<input type="number" id="optPosX" step="1" value="0"></label>
+    <label class="optnum">Y<input type="number" id="optPosY" step="1" value="0"></label>
+    <label class="optnum">Z<input type="number" id="optPosZ" step="1" value="0"><span class="optunit">mm</span></label>
+    <span class="optsep" aria-hidden="true"></span>
+    <span class="optlabel" title="Absolute plate coordinates: X and Y from the plate center, Z is the clearance above the plate">Plate</span>
+    <label class="optnum">X<input type="number" id="platePosX" step="1" value="0" aria-label="Plate X"></label>
+    <label class="optnum">Y<input type="number" id="platePosY" step="1" value="0" aria-label="Plate Y"></label>
+    <label class="optnum">Z<input type="number" id="platePosZ" step="0.1" value="0" aria-label="Plate Z"><span class="optunit">mm</span></label>
+    <label class="chk optchk"><input type="checkbox" class="snapChk"> Snap</label>
+    <button type="button" class="btn secondary sm" data-cmd="drop" disabled>Drop to plate</button>
+    <button type="button" class="btn secondary sm" data-cmd="center" disabled>Center</button>
+    <button type="button" class="btn secondary sm layflatbtn" data-cmd="layflat" title="Lay flat: click a face to put it on the plate (B)">Lay Flat</button>
+    <label class="chk optchk"><input type="checkbox" class="keepLiftChk"> Keep lift</label>
+    <button type="button" class="btn secondary sm" data-cmd="reset" disabled>Reset</button>
+  </div>
+  <div class="optgroup" data-for="rotate" hidden>
+    <label class="optnum">RX<input type="number" id="optRotX" step="1" value="0"></label>
+    <label class="optnum">RY<input type="number" id="optRotY" step="1" value="0"></label>
+    <label class="optnum">RZ<input type="number" id="optRotZ" step="1" value="0"><span class="optunit">deg</span></label>
+    <span class="optlabel">Turn 90</span>
+    <button type="button" class="btn secondary sm" data-rot90="0" disabled>X</button>
+    <button type="button" class="btn secondary sm" data-rot90="1" disabled>Y</button>
+    <button type="button" class="btn secondary sm" data-rot90="2" disabled>Z</button>
+    <label class="chk optchk"><input type="checkbox" class="snapChk"> Snap</label>
+    <button type="button" class="btn secondary sm layflatbtn" data-cmd="layflat" title="Lay flat: click a face to put it on the plate (B)">Lay Flat</button>
+    <label class="chk optchk"><input type="checkbox" class="keepLiftChk"> Keep lift</label>
+    <button type="button" class="btn secondary sm" data-cmd="reset" disabled>Reset</button>
+  </div>
+  <div class="optgroup" data-for="tag" hidden>
+    <div class="optpills" id="optTagClasses" role="group" aria-label="Surface class">
+      <button type="button" class="optpill" data-optclass="0" aria-pressed="false">Support OK</button>
+      <button type="button" class="optpill" data-optclass="1" aria-pressed="true">No-Touch</button>
+      <button type="button" class="optpill" data-optclass="2" aria-pressed="false">Aesthetic</button>
+      <button type="button" class="optpill" data-optclass="3" aria-pressed="false">Mating</button>
+      <button type="button" class="optpill" data-optclass="4" aria-pressed="false">Critical</button>
+    </div>
+    <label class="optlabel" for="optTagTool">Mode</label>
+    <select id="optTagTool">
+      <option value="crease">Crease fill</option>
+      <option value="planar">Planar</option>
+      <option value="smooth">Smooth curve</option>
+      <option value="brush">Brush</option>
+      <option value="mating">Auto mating faces</option>
+    </select>
+    <button type="button" class="btn secondary sm" data-cmd="tagUndo">Undo tag</button>
+  </div>
+  <div class="optgroup" data-for="touch" hidden>
+    <span class="optlabel">Tip grade</span>
+    <div class="optpills" id="optGrades" role="group" aria-label="Tip grade">
+      <button type="button" class="optpill" data-grade="light" aria-pressed="false">Light</button>
+      <button type="button" class="optpill" data-grade="medium" aria-pressed="true">Medium</button>
+      <button type="button" class="optpill" data-grade="heavy" aria-pressed="false">Heavy</button>
+    </div>
+    <span class="optsep touchaddonly" aria-hidden="true"></span>
+    <button type="button" class="optpill touchaddonly" id="touchBrushBtn" aria-pressed="false" title="Brush: drag across the part to paint touchpoints">Brush</button>
+    <label class="optnum touchaddonly" for="touchBrushSpacing">Spacing<input type="number" id="touchBrushSpacing" min="0.5" max="20" step="0.5" value="3.0" aria-label="Brush spacing"><span class="optunit">mm</span></label>
+    <button type="button" class="btn secondary sm touchaddonly" id="supportAllMinimaBtn" title="Place a tip at every uncovered minimum">Support All Minima</button>
+    <span class="optnote touchaddonly" id="minimaNote"></span>
+    <button type="button" class="btn secondary sm" data-cmd="touchUndo">Undo</button>
+    <button type="button" class="btn secondary sm" data-cmd="touchReset">Reset</button>
+    <span class="optnote" id="optTouchCount">+0 added, -0 deleted, 0 regraded</span>
+  </div>
+  <div class="optgroup" data-for="scale" hidden>
+    <label class="optnum">Scale<input type="number" id="scalePct" step="1" min="1" value="100"><span class="optunit">%</span></label>
+    <label class="chk optchk"><input type="checkbox" id="scaleUniformChk" checked> Uniform</label>
+    <span class="optsep" aria-hidden="true"></span>
+    <span class="optlabel">Size</span>
+    <label class="optnum">X<input type="number" id="scaleSizeX" step="0.1" min="0.01" value="0"></label>
+    <label class="optnum">Y<input type="number" id="scaleSizeY" step="0.1" min="0.01" value="0"></label>
+    <label class="optnum">Z<input type="number" id="scaleSizeZ" step="0.1" min="0.01" value="0"><span class="optunit">mm</span></label>
+    <label class="chk optchk"><input type="checkbox" class="snapChk"> Snap</label>
+    <button type="button" class="btn secondary sm" id="scaleResetBtn" disabled>Reset Scale</button>
+  </div>
+  <div class="optgroup" data-for="mirror" hidden>
+    <span class="optlabel">Flip around center</span>
+    <button type="button" class="btn secondary sm" data-flip="0" disabled>Flip X</button>
+    <button type="button" class="btn secondary sm" data-flip="1" disabled>Flip Y</button>
+    <button type="button" class="btn secondary sm" data-flip="2" disabled>Flip Z</button>
+    <span class="optnote" id="mirrorNote"></span>
+  </div>
+</div>
+
 <main class="layout">
-  <aside class="panel side">
+  <nav class="toolrail" id="toolRail" aria-label="Tools">
+    <button type="button" class="railbtn" data-tool="select" aria-pressed="true" title="Select (V)" aria-label="Select (V)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3.5v12.2l3.1-3 2 4.3 2.1-1-2-4.2h4.3z"/></svg></button>
+    <button type="button" class="railbtn" data-tool="move" aria-pressed="false" title="Move (T)" aria-label="Move (T)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5v15M2.5 10h15M10 2.5 8 4.5M10 2.5l2 2M10 17.5l-2-2M10 17.5l2-2M2.5 10l2-2M2.5 10l2 2M17.5 10l-2-2M17.5 10l-2 2"/></svg></button>
+    <button type="button" class="railbtn" data-tool="rotate" aria-pressed="false" title="Rotate (R)" aria-label="Rotate (R)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15.8 8.2A6 6 0 1 0 16 12"/><path d="M16.2 3.8v4.4h-4.4"/></svg></button>
+    <button type="button" class="railbtn" data-tool="scale" aria-pressed="false" title="Scale (S)" aria-label="Scale (S)"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="8" width="9" height="9" rx="1.2"/><path d="M8.5 11.5 16.5 3.5M12 3.5h4.5V8"/></svg></button>
+    <button type="button" class="railbtn" data-tool="mirror" aria-pressed="false" title="Mirror (M)" aria-label="Mirror (M)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5v15" stroke-dasharray="2 2"/><path d="M7.5 5 3 15.5h4.5zM12.5 5 17 15.5h-4.5z"/></svg></button>
+    <button type="button" class="railbtn" data-tool="tag" aria-pressed="false" title="Tag Faces (G)" aria-label="Tag Faces (G)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 3.5h6.2l7.3 7.3-5.7 5.7L3.5 9.2z"/><circle cx="6.6" cy="7" r="1.2"/></svg></button>
+    <span class="railsep" aria-hidden="true"></span>
+    <button type="button" class="railbtn" data-tool="add" aria-pressed="false" title="Add Support (A)" aria-label="Add Support (A)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v8M6 7h8"/><path d="M10 11v4.5M6.5 17h7"/></svg></button>
+    <button type="button" class="railbtn" data-tool="delete" aria-pressed="false" title="Delete Support (D)" aria-label="Delete Support (D)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 7h8"/><path d="M10 11v4.5M6.5 17h7"/></svg></button>
+    <button type="button" class="railbtn" data-tool="grade" aria-pressed="false" title="Cycle Grade (C)" aria-label="Cycle Grade (C)"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="6" r="2.6"/><path d="M10 8.6v6.9M6.5 17h7"/><path d="M15.5 4.5a3 3 0 0 1 0 4"/></svg></button>
+    <span class="railspacer"></span>
+    <span class="railsep" aria-hidden="true"></span>
+    <button type="button" class="railbtn" id="railLayersBtn" aria-pressed="false" title="Layer Analysis (L)" aria-label="Layer Analysis (L)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3 3 6.5l7 3.5 7-3.5z"/><path d="m3 10 7 3.5 7-3.5M3 13.5 10 17l7-3.5"/></svg></button>
+    <button type="button" class="railbtn" id="railInspectorBtn" aria-pressed="true" title="Toggle Inspector (Tab)" aria-label="Toggle Inspector (Tab)"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="2"/><path d="M12.5 4v12"/></svg></button>
+  </nav>
+
+    <aside class="panel side">
+    <div class="insphead"><span>Inspector</span><button type="button" class="iconbtn sm" id="inspectorCloseBtn" title="Hide inspector (Tab)" aria-label="Hide inspector"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m8 5 5 5-5 5"/></svg></button></div>
     <div class="autorun-banner" id="autoRunBanner" hidden aria-live="polite">
       <div class="autorun-head">
         <span class="autorun-title" id="autoRunTitle">Auto workflow</span>
@@ -44,6 +182,12 @@
     <section>
       <h2>Objects</h2>
       <ul id="objList" class="objlist"><li class="empty">No model loaded. Drop an STL on the view, or use Load sample.</li></ul>
+      <div class="objmenu" id="objMenu" role="menu" hidden>
+        <button type="button" role="menuitem" data-objact="show">Show</button>
+        <button type="button" role="menuitem" data-objact="hide">Hide</button>
+        <button type="button" role="menuitem" data-objact="solo">Hide Others</button>
+        <button type="button" role="menuitem" data-objact="all">Show All</button>
+      </div>
       <div class="row3">
         <button class="btn secondary" id="dupBtn" disabled>Duplicate</button>
         <button class="btn secondary" id="delBtn" disabled>Remove</button>
@@ -73,6 +217,7 @@
     <div id="autoPoseAnchor"></div>
     <div id="plateLayoutAnchor"></div>
 
+    <details class="advdisc"><summary>Slice and plate</summary>
     <section>
       <h2>Slice</h2>
       <div class="grid2">
@@ -88,6 +233,7 @@
       <h2>Plate</h2>
       <dl class="kv" id="plateInfo"></dl>
     </section>
+    </details>
     </div>
 
     <div class="tabpane" id="tabTag" role="tabpanel" data-pane="tag" hidden>
@@ -97,12 +243,14 @@
 
     <div class="tabpane" id="tabSupports" role="tabpanel" data-pane="supports" hidden>
       <div id="supportHost"></div>
+      <div class="riskhost" id="supportRiskHost"></div>
     </div>
 
     <div class="tabpane" id="tabPeel" role="tabpanel" data-pane="peel" hidden>
     <section id="peelPanel" data-phase="2">
       <h2>Peel risk</h2>
       <div id="peelHost"></div>
+      <div class="riskhost" id="peelRiskHost"></div>
     </section>
     <div id="mcHost"></div>
     </div>
@@ -131,7 +279,7 @@
     </div>
   </aside>
 
-  <div class="splitter splitcol" id="splitSidebar" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" tabindex="0"></div>
+  <div class="splitter splitcol" id="splitSidebar" role="separator" aria-orientation="vertical" aria-label="Resize inspector" tabindex="0"></div>
 
   <section class="stage">
     <div class="viewport" id="viewport">
@@ -139,9 +287,71 @@
       <div class="dropmsg" id="dropMsg" hidden>Drop STL files to load</div>
       <div class="viewlabel" id="viewLabel"></div>
       <div class="overlaytag" id="overlayTag" hidden></div>
+
+      <div class="viewpill" id="viewPill">
+        <button type="button" class="viewpillbtn" id="viewMenuBtn" aria-haspopup="true" aria-expanded="false" aria-controls="viewMenu" title="View options"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 10s2.8-5 7.5-5 7.5 5 7.5 5-2.8 5-7.5 5-7.5-5-7.5-5z"/><circle cx="10" cy="10" r="2.2"/></svg><span>View</span></button>
+        <span class="viewpillsep" aria-hidden="true"></span>
+        <div class="viewseg" id="supportVisSeg" role="group" aria-label="Support visibility">
+          <button type="button" data-supvis="opaque" aria-pressed="true" title="Opaque supports">Opaque</button>
+          <button type="button" data-supvis="transparent" aria-pressed="false" title="Transparent supports">Transparent</button>
+          <button type="button" data-supvis="tips" aria-pressed="false" title="Tips only">Tips Only</button>
+        </div>
+        <label class="viewopacity" id="supportOpacityWrap" hidden title="Support opacity"><input type="range" id="supportOpacity" min="0.05" max="0.9" step="0.05" value="0.3" aria-label="Support opacity"></label>
+        <span class="viewpillsep" aria-hidden="true"></span>
+        <button type="button" class="viewpillbtn" id="xrayBtn" aria-pressed="false" title="X-ray part">X-Ray</button>
+      </div>
+      <div class="viewmenu" id="viewMenu" role="menu" aria-label="View" hidden>
+        <div class="viewmenuhead">Supports</div>
+        <div class="viewseg wide" id="supportVisSegMenu" role="group" aria-label="Support visibility">
+          <button type="button" data-supvis="opaque" aria-pressed="true">Opaque</button>
+          <button type="button" data-supvis="transparent" aria-pressed="false">Transparent</button>
+          <button type="button" data-supvis="tips" aria-pressed="false">Tips Only</button>
+        </div>
+        <label class="viewmenurow" id="supportOpacityMenuRow" hidden><span>Support opacity</span><input type="range" id="supportOpacityMenu" min="0.05" max="0.9" step="0.05" value="0.3" aria-label="Support opacity"></label>
+        <div class="viewmenusep"></div>
+        <label class="viewmenurow chk"><input type="checkbox" id="viewGridChk" checked> Build plate grid</label>
+        <label class="viewmenurow chk"><input type="checkbox" id="viewOverhangChk" checked> Overhang shading</label>
+        <label class="viewmenurow chk"><input type="checkbox" id="viewJumpsChk" checked> Stiffness jumps</label>
+        <label class="viewmenurow chk"><input type="checkbox" id="viewXrayChk"> X-ray part</label>
+        <label class="viewmenurow chk"><input type="checkbox" id="viewSectionChk"> Section cut</label>
+      </div>
+
+      <div class="viewcube-wrap" id="viewCubeWrap">
+        <canvas class="viewcube-scene" id="viewCube" width="144" height="144" role="group" aria-label="View cube" title="Click a face for a standard view"></canvas>
+        <div class="vcbtns" aria-hidden="false">
+          <button type="button" class="sr-only" data-view="front">Front (1)</button><button type="button" class="sr-only" data-view="back">Back (2)</button><button type="button" class="sr-only" data-view="left">Left (3)</button><button type="button" class="sr-only" data-view="right">Right (4)</button><button type="button" class="sr-only" data-view="top">Top (5)</button><button type="button" class="sr-only" data-view="bottom">Bottom (6)</button>
+        </div>
+        <div class="viewcube-row">
+          <button type="button" class="vmini" id="projToggle" aria-pressed="false" title="Perspective / Orthographic (0)">Persp</button>
+          <button type="button" class="vmini icon" id="fitViewBtn" title="Fit (F)" aria-label="Fit (F)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 7.5v-4h4M12.5 3.5h4v4M16.5 12.5v4h-4M7.5 16.5h-4v-4"/></svg></button>
+        </div>
+      </div>
+
+      <div class="sectiondock" id="sectionDock" role="group" aria-label="Section cut">
+        <div class="secaxes" role="group" aria-label="Section axis">
+          <button type="button" data-secaxis="x" aria-pressed="false" title="Section along X">X</button>
+          <button type="button" data-secaxis="y" aria-pressed="false" title="Section along Y">Y</button>
+          <button type="button" data-secaxis="z" aria-pressed="true" title="Section along Z">Z</button>
+        </div>
+        <div class="sectrack">
+          <input type="range" id="sectionSlider" min="0" max="1000" value="1000" orient="vertical" aria-label="Section position" aria-orientation="vertical">
+        </div>
+        <div class="secbtns">
+          <button type="button" class="secbtn" id="sectionFlipBtn" aria-pressed="false" title="Flip section direction" aria-label="Flip section direction"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 10h13" stroke-dasharray="2 2"/><path d="M7 6.5 10 3.5l3 3M7 13.5l3 3 3-3"/></svg></button>
+          <button type="button" class="secbtn" id="sectionEyeBtn" aria-pressed="false" title="Section cut on / off" aria-label="Section cut on / off"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 10s2.8-5 7.5-5 7.5 5 7.5 5-2.8 5-7.5 5-7.5-5-7.5-5z"/><circle cx="10" cy="10" r="2.2"/></svg></button>
+        </div>
+        <div class="secread" id="sectionReadout">Z</div>
+      </div>
     </div>
     <div class="splitter splitrow" id="splitViewport" role="separator" aria-orientation="horizontal" aria-label="Resize 3D view" tabindex="0"></div>
-    <div class="panel bottom">
+    <div class="drawerbar" id="drawerBar">
+        <button type="button" class="drawerbtn" id="drawerToggleBtn" aria-expanded="false" aria-controls="analysisDrawer" title="Layers and analysis (L)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m6 12 4-4 4 4"/></svg><span>Layers &amp; Analysis</span><kbd>L</kbd></button>
+        <span class="drawerread" id="drawerReadout">Layer <b id="stLayer">-</b> of <span id="stLayerCount">-</span></span>
+        <span class="drawerread">Z <b id="stLayerZ">-</b> mm</span>
+        <span class="drawerread">Islands <b id="stLayerIslands">-</b></span>
+        <span class="drawerread drawerready" id="stReady"></span>
+      </div>
+      <div class="panel bottom" id="analysisDrawer" hidden>
       <div class="scrub">
         <div class="scrubhead">
           <span>Layer <b id="layerIdx">-</b> of <span id="layerCount">-</span></span>
@@ -158,9 +368,80 @@
       </div>
       <div id="peelTimelineHost" hidden></div>
       <dl class="summary" id="summary"></dl>
+      <div class="riskhost" id="drawerRiskHost"></div>
     </div>
   </section>
 </main>
+<div class="appmenus" id="appMenus">
+  <div class="appmenu" id="menu_file" role="menu" aria-label="File" hidden>
+  <div class="mobilemenuswitch" id="mobileMenuSwitch" role="tablist" aria-label="Menus"><button type="button" data-menuswitch="file">File</button><button type="button" data-menuswitch="edit">Edit</button><button type="button" data-menuswitch="view">View</button><button type="button" data-menuswitch="help">Help</button></div>
+    <button type="button" role="menuitem" data-menuact="open"><span>Open STL/OBJ...</span></button>
+    <button type="button" role="menuitem" data-menuact="sample"><span>Load Sample</span></button>
+    <div class="menusep" role="separator"></div>
+    <button type="button" role="menuitem" data-menuact="openProj"><span>Open Project (.supproj)...</span></button>
+    <button type="button" role="menuitem" data-menuact="saveProj"><span>Save Project (.supproj)</span></button>
+    <div class="menusep" role="separator"></div>
+    <button type="button" role="menuitem" data-menuact="export3mf"><span>Export .3MF</span></button>
+    <button type="button" role="menuitem" data-menuact="exportCombined"><span>Export Combined STL</span></button>
+    <button type="button" role="menuitem" data-menuact="exportPartSup"><span>Export Part + Supports STL</span></button>
+  </div>
+  <div class="appmenu" id="menu_edit" role="menu" aria-label="Edit" hidden>
+  <div class="mobilemenuswitch" id="mobileMenuSwitch" role="tablist" aria-label="Menus"><button type="button" data-menuswitch="file">File</button><button type="button" data-menuswitch="edit">Edit</button><button type="button" data-menuswitch="view">View</button><button type="button" data-menuswitch="help">Help</button></div>
+    <button type="button" role="menuitem" data-menuact="undo"><span>Undo</span><kbd>Ctrl+Z</kbd></button>
+    <button type="button" role="menuitem" data-menuact="redo"><span>Redo</span><kbd>Ctrl+Shift+Z</kbd></button>
+    <div class="menusep" role="separator"></div>
+    <button type="button" role="menuitem" data-menuact="dup"><span>Duplicate</span></button>
+    <button type="button" role="menuitem" data-menuact="array"><span>Duplicate Array...</span></button>
+    <div class="menusep" role="separator"></div>
+    <button type="button" role="menuitem" data-menuact="mirrorX"><span>Mirror X</span></button>
+    <button type="button" role="menuitem" data-menuact="mirrorY"><span>Mirror Y</span></button>
+    <button type="button" role="menuitem" data-menuact="mirrorZ"><span>Mirror Z</span></button>
+    <button type="button" role="menuitem" data-menuact="layflat"><span>Lay Flat</span><kbd>B</kbd></button>
+    <div class="menusep" role="separator"></div>
+    <button type="button" role="menuitem" data-menuact="prep"><span>One-Click Prep</span></button>
+    <button type="button" role="menuitem" data-menuact="clear"><span>Clear Plate</span></button>
+  </div>
+  <div class="appmenu" id="menu_view" role="menu" aria-label="View" hidden>
+  <div class="mobilemenuswitch" id="mobileMenuSwitch" role="tablist" aria-label="Menus"><button type="button" data-menuswitch="file">File</button><button type="button" data-menuswitch="edit">Edit</button><button type="button" data-menuswitch="view">View</button><button type="button" data-menuswitch="help">Help</button></div>
+    <button type="button" role="menuitem" data-menuact="front"><span>Front</span><kbd>1</kbd></button>
+    <button type="button" role="menuitem" data-menuact="back"><span>Back</span><kbd>2</kbd></button>
+    <button type="button" role="menuitem" data-menuact="left"><span>Left</span><kbd>3</kbd></button>
+    <button type="button" role="menuitem" data-menuact="right"><span>Right</span><kbd>4</kbd></button>
+    <button type="button" role="menuitem" data-menuact="top"><span>Top</span><kbd>5</kbd></button>
+    <button type="button" role="menuitem" data-menuact="bottom"><span>Bottom</span><kbd>6</kbd></button>
+    <div class="menusep" role="separator"></div>
+    <button type="button" role="menuitem" data-menuact="ortho"><span>Perspective / Ortho</span><kbd>0</kbd></button>
+    <button type="button" role="menuitem" data-menuact="fit"><span>Fit to View</span><kbd>F</kbd></button>
+    <button type="button" role="menuitem" data-menuact="home"><span>Reset Camera</span><kbd>Home</kbd></button>
+    <div class="menusep" role="separator"></div>
+    <button type="button" role="menuitem" data-menuact="supOpaque"><span>Supports: Opaque</span></button>
+    <button type="button" role="menuitem" data-menuact="supTransparent"><span>Supports: Transparent</span></button>
+    <button type="button" role="menuitem" data-menuact="supTips"><span>Supports: Tips Only</span></button>
+    <button type="button" role="menuitem" data-menuact="xray"><span>X-Ray Part</span></button>
+    <button type="button" role="menuitem" data-menuact="section"><span>Section Cut</span></button>
+    <div class="menusep" role="separator"></div>
+    <button type="button" role="menuitem" data-menuact="layers"><span>Layers Drawer</span><kbd>L</kbd></button>
+    <button type="button" role="menuitem" data-menuact="inspector"><span>Inspector</span><kbd>Tab</kbd></button>
+  </div>
+  <div class="appmenu" id="menu_help" role="menu" aria-label="Help" hidden>
+  <div class="mobilemenuswitch" id="mobileMenuSwitch" role="tablist" aria-label="Menus"><button type="button" data-menuswitch="file">File</button><button type="button" data-menuswitch="edit">Edit</button><button type="button" data-menuswitch="view">View</button><button type="button" data-menuswitch="help">Help</button></div>
+    <button type="button" role="menuitem" data-menuact="shortcuts"><span>Keyboard Shortcuts</span><kbd>?</kbd></button>
+    <button type="button" role="menuitem" data-menuact="about"><span>About Support Studio</span></button>
+  </div>
+</div>
+<div class="modalback" id="shortcutModal" hidden>
+  <div class="modalcard" role="dialog" aria-modal="true" aria-labelledby="shortcutTitle">
+    <div class="modalhead"><h2 id="shortcutTitle">Keyboard Shortcuts</h2><button type="button" class="iconbtn sm" id="shortcutCloseBtn" aria-label="Close"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 6l8 8M14 6l-8 8"/></svg></button></div>
+    <div class="shortcutgrid" id="shortcutGrid"></div>
+  </div>
+</div>
+<div class="modalback" id="aboutModal" hidden>
+  <div class="modalcard aboutcard" role="dialog" aria-modal="true" aria-labelledby="aboutTitle">
+    <div class="modalhead"><h2 id="aboutTitle">About Support Studio</h2><button type="button" class="iconbtn sm" id="aboutCloseBtn" aria-label="Close"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 6l8 8M14 6l-8 8"/></svg></button></div>
+    <p class="abouttext">Support Studio sets up resin prints: pose the part, tag surfaces, generate and touch up supports, and check peel risk before export.</p>
+    <p class="abouttext muted">Press ? to see keyboard shortcuts.</p>
+  </div>
+</div>
 <script type="module" src="app.js"></script>
 </body>
 </html>

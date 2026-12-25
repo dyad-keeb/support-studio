@@ -100,7 +100,7 @@ export function download(buf, name, type = "model/stl") {
  * @param {Function} o.getExportMeshes () => { supports: Float32Array|null, parts: Float32Array[] }
  * @param {Function} o.onDimplePreview (visible) => void
  */
-export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel, getExportMeshes, onDimplePreview, onStiffnessJumpsToggle, getCalibration, getReadiness, onTouchupMode, onTouchupUndo, onTouchupReset } = {}) {
+export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel, getExportMeshes, onDimplePreview, onStiffnessJumpsToggle, getCalibration, getReadiness, onTouchupMode, onTouchupUndo, onTouchupReset, onSupportAllMinima } = {}) {
   const root = document.createElement("div");
   root.className = "supui";
   root.innerHTML =
@@ -159,10 +159,12 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
       '<button type="button" class="btn primary wide" data-act="generate" disabled>Generate supports</button>' +
       '<p class="status" data-el="status"></p>' +
       '<div class="row2 supafter" data-el="after" hidden>' +
-        '<button type="button" class="btn secondary" data-act="peel">Run peel check</button>' +
+        '<button type="button" class="btn secondary supspan" data-act="peel">Run peel check</button>' +
+        '<details class="supmoreexports supspan"><summary>More export options</summary><div class="row2">' +
         '<button type="button" class="btn secondary" data-act="exportSup">Export supports STL</button>' +
-        '<button type="button" class="btn secondary supspan" data-act="exportAll">Export combined STL</button>' +
+        '<button type="button" class="btn secondary" data-act="exportAll">Export combined STL</button>' +
         '<button type="button" class="btn secondary supspan" data-act="export3mf">Export .3MF</button>' +
+        '</div></details>' +
       "</div>" +
       '<p class="hint supready" data-el="ready" hidden></p>' +
       '<div class="suptouch" data-el="touchBar" hidden>' +
@@ -172,6 +174,10 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
           '<button type="button" data-touch="add" aria-pressed="false">Add</button>' +
           '<button type="button" data-touch="delete" aria-pressed="false">Delete</button>' +
           '<button type="button" data-touch="grade" aria-pressed="false">Grade</button>' +
+        '</div>' +
+        '<div class="supminima" data-el="minimaRow">' +
+          '<button type="button" class="btn secondary" data-act="allMinima">Support All Minima</button>' +
+          '<span class="supminimanote" data-el="minimaNote"></span>' +
         '</div>' +
         '<div class="suptouchacts">' +
           '<button type="button" class="btn secondary" data-act="touchUndo">Undo</button>' +
@@ -509,6 +515,8 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
   const resetBtn = root.querySelector('[data-act="touchReset"]');
   if (undoBtn) undoBtn.onclick = () => { if (onTouchupUndo) onTouchupUndo(); };
   if (resetBtn) resetBtn.onclick = () => { if (onTouchupReset) onTouchupReset(); };
+  const minimaBtn = root.querySelector('[data-act="allMinima"]');
+  if (minimaBtn) minimaBtn.onclick = () => { if (onSupportAllMinima) onSupportAllMinima(); };
 
   el.dimChk.onchange = () => { if (onDimplePreview) onDimplePreview(el.dimChk.checked); };
   if (el.jumpChk) el.jumpChk.onchange = () => { if (onStiffnessJumpsToggle) onStiffnessJumpsToggle(el.jumpChk.checked); };
