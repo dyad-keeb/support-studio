@@ -16,7 +16,7 @@ import {
   optimizeToTargetConfidence,
 } from "./engine/confidence_optimizer.js";
 
-export function runMcWorkerTask(req, onProgress = null) {
+export async function runMcWorkerTask(req, onProgress = null) {
   const op = req?.op || "mc_batch";
 
   if (op === "mc_prepare") {
@@ -48,18 +48,18 @@ export function runMcWorkerTask(req, onProgress = null) {
   }
 
   if (op === "confidence_opt") {
-    return optimizeToTargetConfidence({ ...(req.input || {}), onProgress });
+    return await optimizeToTargetConfidence({ ...(req.input || {}), onProgress });
   }
 
   throw new Error("Unknown Phase 5 worker op: " + op);
 }
 
 if (typeof WorkerGlobalScope !== "undefined" && typeof self !== "undefined" && self instanceof WorkerGlobalScope) {
-  self.onmessage = (ev) => {
+  self.onmessage = async (ev) => {
     const req = ev.data || {};
     try {
       const onProg = (info) => self.postMessage({ id: req.id, progress: true, pct: info.pct, detail: info.detail });
-      const result = runMcWorkerTask(req, onProg);
+      const result = await runMcWorkerTask(req, onProg);
       const transfer = result?.winningSupports?.positions instanceof Float32Array ? [result.winningSupports.positions.buffer] : [];
       self.postMessage({ id: req.id, ok: true, result }, transfer);
     } catch (e) {

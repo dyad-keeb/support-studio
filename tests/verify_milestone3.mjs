@@ -215,7 +215,7 @@ for (const [label, part, res] of cases) {
 
 // ================================================================= Step 12: Closed-loop confidence optimizer + end-to-end verification
 const nomOptCal = { ...CALIBRATION_PRESETS.nominal, tipTearStrengthMPa: 24, partRimStrengthMPa: 24, adhesionStressMPa: 0.22 };
-const optD45 = optimizeToTargetConfidence({
+const optD45 = await optimizeToTargetConfidence({
   basePositions: d45,
   calibration: nomOptCal,
   targetConfidence: 0.90,

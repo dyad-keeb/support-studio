@@ -59,7 +59,8 @@ export const DEFAULT_BLADE_OPTIONS = Object.freeze({
   bladeCurveCrackStopSpacingMm: 4.0,// min arc-length spacing between adjacent curve crack-stop holes
   bladeCrackStarterLenMm: 0.90,  // 0.90 mm high-Z crack-starter wedge cut (blades_v10.py)
   bladeCrackStarterDeg: 18.0,    // 18 deg downward free-lip taper (blades_b5/v10.py)
-  bladeFeedSpacingMm: 9.0,    // sparse tree-feed spacing along spine (no picket fence)
+  bladeFeedSpacingMm: 9.0,    // legacy spacing hint (spine feeds now use bladeSpineFeedMaxSpanMm)
+  bladeSpineFeedMaxSpanMm: 5.0, // max span between bottom-spine feed anchors, anchors at both ends
   bladeMinTreeHeightMm: 2.4,  // min spineBottomZ - raftZTop to feed via >= 45 deg branches
   bladeMaxLineForceNPerMm: 1.0,
 });
@@ -1178,11 +1179,16 @@ export function planNotchedBladeRun(runPts, rawOpts = {}, runId = 0, raftZTop = 
   // Sparse feed anchor points along spine (NOT one per tooth -> zero picket fence!)
   const feedAnchors = [];
   if (feedMode === "tree") {
-    const feedStep = Math.max(6.0, Number(opts.bladeFeedSpacingMm));
-    const nFeeds = Math.max(2, Math.min(12, Math.ceil(lengthMm / feedStep) + 1));
+    // Denser spine feeds: anchors sit right at both spine ends and no span along the spine
+    // exceeds ~5 mm, so the bottom rail never starts as a floating island or long overhang.
+    const feedStep = Math.min(5.0, Math.max(3.0, Number(opts.bladeSpineFeedMaxSpanMm ?? 5.0)));
+    const endInset = Math.min(0.35, lengthMm * 0.03);
+    const s0 = endInset;
+    const s1 = Math.max(s0, lengthMm - endInset);
+    const nInt = Math.max(1, Math.ceil((s1 - s0) / feedStep - 1e-6));
+    const nFeeds = nInt + 1;
     for (let f = 0; f < nFeeds; f++) {
-      const frac = nFeeds === 1 ? 0.5 : (0.04 + 0.92 * (f / (nFeeds - 1)));
-      const fs = lengthMm * frac;
+      const fs = nFeeds === 1 ? lengthMm * 0.5 : s0 + (s1 - s0) * (f / nInt);
       const p = samplePolyline(runPts, sArr, fs);
       const zTop = p.z - naturalSpineTopOffset;
       const zBot = zTop - spineH;
@@ -1202,7 +1208,7 @@ export function planNotchedBladeRun(runPts, rawOpts = {}, runId = 0, raftZTop = 
       if (spineSamples[i].zBot < spineSamples[minSpIdx].zBot) minSpIdx = i;
     }
     const lowSp = spineSamples[minSpIdx];
-    const hasLowAnc = feedAnchors.some((a) => Math.abs(a.s - lowSp.s) < 0.8 && a.z <= lowSp.zBot + 0.06);
+    const hasLowAnc = feedAnchors.some((a) => Math.abs(a.s - lowSp.s) < 1.6 && a.z <= lowSp.zBot + 0.06);
     if (!hasLowAnc) {
       feedAnchors.push({
         id: feedAnchors.length,
@@ -2319,6 +2325,96 @@ export function connectBladesWithTreeFeeds({
       if (connected.size < wantPerAnchor) tryReusePass(true);
       if (connected.size < wantPerAnchor) tryDedicatedPass(true);
 
+      // Last resort for an anchor the normal tiers could not feed (often a low end anchor
+      // boxed in by nearby pillars): reuse any nearby trunk whose hub gives a 47-80 deg feed,
+      // ignoring fan-out, or plant a short dedicated pillar close to the anchor, allowing
+      // tighter pillar spacing. Keeps every spine anchor fed.
+      if (connected.size === 0) {
+        let bestReuse = null;
+        for (let ti = 0; ti < trunks.length; ti++) {
+          const tr = trunks[ti];
+          if (!tr || !Number.isFinite(Number(tr.hubZ))) continue;
+          const lat = Math.hypot(tr.hubX - anc.x, tr.hubY - anc.y);
+          if (lat < 1.0) continue;
+          const deg = segmentElevationDeg(tr.hubX, tr.hubY, tr.hubZ, anc.x, anc.y, anc.z, true);
+          if (!(deg >= BLADE_FEED_MIN_DEG && deg <= BLADE_FEED_MAX_DEG)) continue;
+          const len3 = Math.hypot(anc.x - tr.hubX, anc.y - tr.hubY, anc.z - tr.hubZ);
+          if (len3 > maxFeedSpanMm + 2.0) continue;
+          const chk = segmentClearanceCheck(grid, tr.hubX, tr.hubY, tr.hubZ, anc.x, anc.y, anc.z, minClear, noTouchClear, branchR, 0, 1.0);
+          if (!chk.ok) continue;
+          if (!bestReuse || lat < bestReuse.lat) bestReuse = { tr, lat, deg };
+        }
+        if (bestReuse) {
+          const tr = bestReuse.tr;
+          branches.push({
+            id: branches.length, trunkId: tr.id, tipId: refId, bladeId: bl.id, bayId: bladeBayId,
+            kind: "blade_feed", reusedBackbonePillar: isPlannedBackbone(tr),
+            x0: tr.hubX, y0: tr.hubY, z0: tr.hubZ, x1: anc.x, y1: anc.y, z1: anc.z,
+            r0: Math.min(Math.max(0.32, branchR * 0.98), Number(tr.diameterMm || 1.2) * 0.45),
+            r1: Math.max(0.30, Math.min(branchR * 0.82, 0.40)), diameterMm: branchR * 2,
+            angleDeg: Number(bestReuse.deg.toFixed(1)),
+          });
+          connected.add(tr.id);
+          bladeTrunkSet.add(tr.id);
+          markFanout(tr.id, refId);
+          if (isPlannedBackbone(tr)) { ancUsedBackbone = true; backboneFeedBranches++; } else dedicatedFeedBranches++;
+        }
+      }
+      if (connected.size === 0) {
+        const cands = [];
+        for (let rad = 1.1; rad <= 3.2; rad += 0.3) {
+          for (let k = 0; k < 24; k++) {
+            const a = (k / 24) * Math.PI * 2;
+            cands.push({ rx: anc.x + rad * Math.cos(a), ry: anc.y + rad * Math.sin(a), lat: rad });
+          }
+        }
+        for (const c of cands) {
+          if (connected.size > 0) break;
+          const rx = c.rx, ry = c.ry, lat = c.lat;
+          if (rx < pb.minX + margin || rx > pb.maxX - margin || ry < pb.minY + margin || ry > pb.maxY - margin) continue;
+          let tooClose = false;
+          for (let ti = 0; ti < trunks.length; ti++) {
+            const ex = trunks[ti];
+            if (Math.hypot((ex.rootX ?? ex.x) - rx, (ex.rootY ?? ex.y) - ry) < 1.3) { tooClose = true; break; }
+          }
+          if (tooClose) continue;
+          const dzSpanCap = Math.sqrt(Math.max(0.25, (maxFeedSpanMm + 2.0) * (maxFeedSpanMm + 2.0) - lat * lat));
+          const dzMinReq = lat * minFeedTan;
+          const desiredDz = Math.min(dzSpanCap - 0.12, Math.max(dzMinReq + 0.05, Math.max(0.95, lat * feedTan)));
+          let zTop = Math.max(effMinAttachZ, anc.z - desiredDz);
+          if (zTop >= anc.z - 0.4) zTop = anc.z - 0.4;
+          if (zTop < rootZ0 + 0.35) zTop = Math.min(anc.z - 0.4, rootZ0 + 0.35);
+          const angDeg = segmentElevationDeg(rx, ry, zTop, anc.x, anc.y, anc.z, true);
+          if (!(angDeg >= BLADE_FEED_MIN_DEG && angDeg <= BLADE_FEED_MAX_DEG)) continue;
+          const newTrunkD = trunkDForHeight(Math.max(0.1, zTop - rootZ0));
+          const newTrunkR = newTrunkD * 0.5;
+          if (!segmentClearanceCheck(grid, rx, ry, rootZ0, rx, ry, zTop, minClear, noTouchClear, newTrunkR, 0, 0).ok) continue;
+          if (!segmentClearanceCheck(grid, rx, ry, zTop, anc.x, anc.y, anc.z, minClear, noTouchClear, branchR, 0, 1.0).ok) continue;
+          const newRootId = roots.length;
+          const newTrunkId = trunks.length;
+          roots.push({ id: newRootId, x: rx, y: ry, z: 0, clusterId: clusterIdBase + bi, bayId: bladeBayId });
+          trunks.push({
+            id: newTrunkId, rootId: newRootId, clusterId: clusterIdBase + bi, bayId: bladeBayId,
+            isVertical: true, rootX: rx, rootY: ry, hubX: rx, hubY: ry, hubZ: zTop,
+            diameterMm: newTrunkD,
+            segments: [{ x0: rx, y0: ry, z0: rootZ0, x1: rx, y1: ry, z1: zTop, lengthMm: Math.max(0.05, zTop - rootZ0), r0: newTrunkR, r1: newTrunkR * 0.9 }],
+            tipIds: [], bladeId: bl.id, removability: 0.75,
+          });
+          branches.push({
+            id: branches.length, trunkId: newTrunkId, tipId: refId, bladeId: bl.id, bayId: bladeBayId,
+            kind: "blade_feed", reusedBackbonePillar: false,
+            x0: rx, y0: ry, z0: zTop, x1: anc.x, y1: anc.y, z1: anc.z,
+            r0: Math.min(Math.max(0.32, branchR * 0.98), newTrunkD * 0.45),
+            r1: Math.max(0.30, Math.min(branchR * 0.82, 0.40)), diameterMm: branchR * 2,
+            angleDeg: Number(angDeg.toFixed(1)),
+          });
+          connected.add(newTrunkId);
+          bladeTrunkSet.add(newTrunkId);
+          markFanout(newTrunkId, refId);
+          dedicatedFeedBranches++;
+          spawnedTrunks++;
+        }
+      }
       anc.trunkIds = Array.from(connected);
       anc.backboneReused = ancUsedBackbone;
       anc.feedTrunkKind = connected.size === 0 ? "unlinked" : (ancUsedBackbone ? "backbone" : "blade_bay");

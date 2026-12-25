@@ -176,7 +176,7 @@ check("autopose_has_success_pct",
 // ---------------------------------------------------------------- 3b. Closed-Loop Target Confidence Optimizer
 console.log("\n=== 3b. Closed-Loop Target Confidence Optimizer ===");
 const nomOptCal = { ...CALIBRATION_PRESETS.nominal, tipTearStrengthMPa: 24, partRimStrengthMPa: 24, adhesionStressMPa: 0.22 };
-const optNom = optimizeToTargetConfidence({
+const optNom = await optimizeToTargetConfidence({
   basePositions: d45Part,
   calibration: nomOptCal,
   targetConfidence: 0.90,
@@ -202,7 +202,7 @@ check("opt_nominal_hits_target",
   "overall=" + optNom.summary.overallPct + "% minZ=" + optNom.summary.minZPct + "% worstZ=" + optNom.summary.worstZBand + " elapsed=" + optNom.elapsedMs + "ms");
 
 // Aged 113k D45: verify it escapes the 0% bare centered baseline via multi-basin search
-const optAged = optimizeToTargetConfidence({
+const optAged = await optimizeToTargetConfidence({
   basePositions: d45Part,
   calibration: CALIBRATION_PRESETS.aged_113k,
   targetConfidence: 0.90,
@@ -216,7 +216,7 @@ check("opt_aged_beats_baseline",
   "aged baseline=" + mcAged.successPct + "% -> opt=" + optAged.summary.overallPct + "% minZ=" + optAged.summary.minZPct + "% basins=" + optAged.basinsExplored + " elapsed=" + optAged.elapsedMs + "ms");
 
 // Fixed-orientation aged 113k D45: verify bottleneck diagnosis when target cannot be reached
-const optFixedPose = optimizeToTargetConfidence({
+const optFixedPose = await optimizeToTargetConfidence({
   basePositions: d45Part,
   worldPositions: d45Part,
   calibration: CALIBRATION_PRESETS.aged_113k,

@@ -69,7 +69,7 @@ function readJsonBody(req, maxBytes = 256 * 1024 * 1024) {
   });
 }
 
-function dispatchJob(jobType, payload = {}) {
+async function dispatchJob(jobType, payload = {}) {
   if (jobType === "monte_carlo") {
     const input = {
       ...payload,
@@ -110,7 +110,7 @@ function dispatchJob(jobType, payload = {}) {
   }
 
   if (jobType === "confidence_opt") {
-    const res = optimizeToTargetConfidence({
+    const res = await optimizeToTargetConfidence({
       ...payload,
       basePositions: toFloat32(payload.basePositions),
       worldPositions: toFloat32(payload.worldPositions),
@@ -160,7 +160,7 @@ export function createRemoteWorkerServer(options = {}) {
     if (req.method === "POST" && url.pathname === "/jobs") {
       try {
         const body = await readJsonBody(req);
-        const result = dispatchJob(body.jobType, body.payload || {});
+        const result = await dispatchJob(body.jobType, body.payload || {});
         sendJson(res, 200, { ok: true, result });
       } catch (e) {
         sendJson(res, 400, { ok: false, error: String(e?.message || e) });

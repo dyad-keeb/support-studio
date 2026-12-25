@@ -414,7 +414,7 @@ try {
     "carved=" + applied.carvedCount + " openEdges=" + countOpenEdges(applied.previewPositions));
 
   // ================================================================ 3. OPTIMIZER MAX PASSES (> 8 UP TO 20 + EARLY STOP)
-  const opt16 = optimizeToTargetConfidence({
+  const opt16 = await optimizeToTargetConfidence({
     basePositions: box,
     worldPositions: box,
     faceTags: boxTags,
@@ -429,7 +429,7 @@ try {
     opt16.earlyStopped === true && opt16.iterations.some((x) => x.stage === "early_stop") && opt16.iterations.filter((x) => x.stage === "reinforce").length < 16,
     "reinforcePasses=" + opt16.iterations.filter((x) => x.stage === "reinforce").length + " reason=" + opt16.earlyStopReason);
 
-  const optClamp25 = optimizeToTargetConfidence({
+  const optClamp25 = await optimizeToTargetConfidence({
     basePositions: box,
     worldPositions: box,
     faceTags: boxTags,
@@ -494,10 +494,10 @@ try {
   // --- Finding 3: optimizer respects Notched blades / Part type / Subflush dimples settings
   {
     const optBase = { basePositions: box, worldPositions: box, faceTags: boxTags, targetConfidence: 0.99, maxIterations: 3, screenTrials: 24, finalTrials: 60, allowOrientationChange: false };
-    const oDef = optimizeToTargetConfidence({ ...optBase, bladeMode: "auto", partType: "rigid" });
-    const oOff = optimizeToTargetConfidence({ ...optBase, bladeMode: "off", partType: "rigid" });
-    const oFlex = optimizeToTargetConfidence({ ...optBase, bladeMode: "auto", partType: "flexible" });
-    const oNoDim = optimizeToTargetConfidence({ ...optBase, bladeMode: "auto", partType: "rigid", enableDimples: false });
+    const oDef = await optimizeToTargetConfidence({ ...optBase, bladeMode: "auto", partType: "rigid" });
+    const oOff = await optimizeToTargetConfidence({ ...optBase, bladeMode: "off", partType: "rigid" });
+    const oFlex = await optimizeToTargetConfidence({ ...optBase, bladeMode: "auto", partType: "flexible" });
+    const oNoDim = await optimizeToTargetConfidence({ ...optBase, bladeMode: "auto", partType: "rigid", enableDimples: false });
     const nb = (r) => (r.winningSupports?.blades || []).length;
     const nd = (r) => (r.winningSupports?.dimples || []).length;
     check("reg3_optimizer_rigid_auto_produces_blades", nb(oDef) >= 1, "blades=" + nb(oDef));

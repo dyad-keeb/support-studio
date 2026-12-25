@@ -15,6 +15,18 @@ import { mergeCalibration, toPeelSimParams } from "./calibration_profile.js";
 const DEG = Math.PI / 180;
 const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 
+// Phones and low-memory devices (iOS Safari in particular) get smaller Monte Carlo batches.
+export function isLowMemoryDevice() {
+  if (typeof navigator === "undefined" || !navigator) return false;
+  const ua = String(navigator.userAgent || "");
+  if (/Node\.js/i.test(ua)) return false;
+  const ios = /iPhone|iPad|iPod/i.test(ua) || (navigator.platform === "MacIntel" && Number(navigator.maxTouchPoints) > 1);
+  const mem = Number(navigator.deviceMemory);
+  const mobile = /Android|Mobile/i.test(ua) || (Number(navigator.maxTouchPoints) > 1 && /Macintosh/i.test(ua));
+  return ios || mobile || (Number.isFinite(mem) && mem > 0 && mem <= 4);
+}
+const yieldToGc = () => new Promise((resolve) => setTimeout(resolve, 0));
+
 // ---------------------------------------------------------------- SO(3) orientation distance
 function rotMatrixXYZ(rxDeg, ryDeg, rzDeg) {
   const ax = rxDeg * DEG, ay = ryDeg * DEG, az = rzDeg * DEG;
@@ -347,7 +359,7 @@ function diagnoseBottleneck(best, targetConfidence, cal) {
  * @param {number} [input.seed=20261221]
  * @param {Function} [input.onProgress]
  */
-export function optimizeToTargetConfidence(input = {}) {
+export async function optimizeToTargetConfidence(input = {}) {
   const t0 = now();
   const cal = mergeCalibration(undefined, input.calibration || {});
   const simParams = toPeelSimParams(cal);
@@ -357,8 +369,9 @@ export function optimizeToTargetConfidence(input = {}) {
   const maxIterations = Math.max(2, Math.min(20, Math.round(Number(input.maxIterations ?? 5))));
   const allowOrientationChange = input.allowOrientationChange !== false;
   const preset = input.preset || "typical";
-  const screenTrials = Math.max(24, Math.min(80, Math.round(Number(input.screenTrials ?? 48))));
-  const finalTrials = Math.max(80, Math.min(300, Math.round(Number(input.finalTrials ?? 160))));
+  const lowMem = input.lowMemory !== undefined ? Boolean(input.lowMemory) : isLowMemoryDevice();
+  const screenTrials = Math.max(24, Math.min(80, Math.round(Number(input.screenTrials ?? (lowMem ? 32 : 48)))));
+  const finalTrials = Math.max(80, Math.min(300, Math.round(Number(input.finalTrials ?? (lowMem ? 96 : 160)))));
   const seed = Number(input.seed ?? 20261221);
   const onProgress = typeof input.onProgress === "function" ? input.onProgress : null;
 
@@ -449,7 +462,18 @@ export function optimizeToTargetConfidence(input = {}) {
     const summary = summarizeMc(mc, targetConfidence);
     const volumeMm3 = Number(sup.stats?.volumeMm3 ?? sup.optimization?.finalVolumeMm3 ?? 0);
     const fp = bottomFootprint(posedPositions);
-    const out = { pose, topoOpts, sup, mc, summary, volumeMm3, edgeStart: fp.edge, faceStart: fp.face, bottomFootprint: fp };
+    // Screening passes only need the summary, the median margin, and the options later.
+    // Drop the support mesh and full Monte Carlo result right away so non-winning basins
+    // do not pile up in memory (mobile Safari Jetsam). Stage 4 re-runs the winner at full quality.
+    let keptMc = mc;
+    if (!fullQuality) {
+      keptMc = mc ? {
+        marginDistribution: mc.marginDistribution ? { p50: mc.marginDistribution.p50 } : undefined,
+        sensitivityDrivers: Array.isArray(mc.sensitivityDrivers) ? mc.sensitivityDrivers.slice(0, 1) : [],
+      } : mc;
+      sup = null;
+    }
+    const out = { pose, topoOpts, sup, mc: keptMc, summary, volumeMm3, edgeStart: fp.edge, faceStart: fp.face, bottomFootprint: fp };
     evaluatedCandidates.push(out);
     return out;
   };
@@ -654,6 +678,7 @@ export function optimizeToTargetConfidence(input = {}) {
     const bi = screenIdx[si];
     const basin = distinctBasins[bi];
     report(18 + Math.round((si / Math.max(1, screenCount)) * 28), "Stage 2: screening orientation basin " + (si + 1) + "/" + screenCount + " (" + basin.label + ")...");
+    await yieldToGc();
     const ev = evaluatePoseWithSupports(basin.keepCurrent ? null : basin, baseTopoOpts, screenTrials, seed + bi * 131, false);
     ev.basinIndex = bi;
     ev.basinLabel = basin.label;
@@ -721,6 +746,7 @@ export function optimizeToTargetConfidence(input = {}) {
         const candRot = { rx: baseRot.rx + d.drx, ry: baseRot.ry + d.dry, rz: baseRot.rz + d.drz };
         const p = cornerPlacementForOrientation(basePositions, origBounds, candRot, plateBounds, corner, 4.0);
         if (!p) continue;
+        await yieldToGc();
         const ev = evaluatePoseWithSupports(p, bestOverall.topoOpts, screenTrials, seed + 500 + iter * 41 + di * 17, false);
         ev.basinLabel = p.label;
         ev.reinforceSteps = 0;
@@ -773,6 +799,7 @@ export function optimizeToTargetConfidence(input = {}) {
     const { topoOpts: nextTopo, action } = supportEngine === "organized"
       ? reinforceOrganizedOptions(active.topoOpts, active.summary.worstMode, active.reinforceSteps + 1)
       : reinforceTopoOptions(active.topoOpts, active.summary.worstMode, active.reinforceSteps + 1);
+    await yieldToGc();
     const nextEv = evaluatePoseWithSupports(
       active.pose,
       nextTopo,
@@ -846,6 +873,7 @@ export function optimizeToTargetConfidence(input = {}) {
   // ---------------------------------------------------------------- Stage 4: Final High-Trial Verification + Slice Island Closure
   report(88, "Stage 4: running " + finalTrials + "-trial verification on winning solution...");
   let verifiedTopoOpts = { ...bestOverall.topoOpts };
+  await yieldToGc();
   let verified = evaluatePoseWithSupports(
     bestOverall.pose,
     verifiedTopoOpts,
@@ -881,6 +909,7 @@ export function optimizeToTargetConfidence(input = {}) {
     }
     if (!added) break;
     verifiedTopoOpts = { ...verifiedTopoOpts, seedIslands: accumSeeds.slice() };
+    await yieldToGc();
     verified = evaluatePoseWithSupports(
       bestOverall.pose,
       verifiedTopoOpts,
@@ -916,6 +945,7 @@ export function optimizeToTargetConfidence(input = {}) {
           if (bands.some((b) => Math.abs(b.zMaxMm - l.zMm) < 6)) continue;
           bands.push({ zMinMm: 0, zMaxMm: Number(l.zMm.toFixed(2)) });
         }
+        await yieldToGc();
         const ev = evaluatePoseWithSupports(
           bestOverall.pose,
           { ...verifiedTopoOpts, antiRockBands: bands },

@@ -60,7 +60,9 @@ function plateDims(p) {
 // ---------------------------------------------------------------- three.js scene
 const viewport = $('viewport');
 const renderer = new THREE.WebGLRenderer({ canvas: $('view3d'), antialias: true, preserveDrawingBuffer: true });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+const isMobileViewport = () => window.matchMedia('(max-width: 860px)').matches || /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || '') || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const maxPixelRatio = () => (isMobileViewport() ? 1.5 : 2);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxPixelRatio()));
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -332,11 +334,19 @@ function defaultCamera() {
 }
 
 let renderQueued = false;
+let renderCount = 0;
 function requestRender() {
   if (renderQueued) return;
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
   renderQueued = true;
-  requestAnimationFrame(() => { renderQueued = false; renderer.render(scene, camera); });
+  requestAnimationFrame(() => {
+    renderQueued = false;
+    if (document.visibilityState === 'hidden') return;
+    renderCount++;
+    renderer.render(scene, camera);
+  });
 }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') requestRender(); });
 controls.addEventListener('change', requestRender);
 
 function resize() {
@@ -2912,7 +2922,7 @@ function tweenCamera(toPos, toUp, ms = 260) {
     endCam.quaternion.slerpQuaternions(q0, q1, e);
     if (orthoOn) syncOrthoFrustum();
     updateViewCube();
-    renderer.render(scene, camera);
+    renderCount++; renderer.render(scene, camera);
     if (t < 1) requestAnimationFrame(step);
     else { camTween = null; endCam.up.copy(upTo); controls.update(); requestRender(); }
   };
@@ -3922,6 +3932,134 @@ function setLayFlat(on) {
   updateGizmo();
   requestRender();
 }
+// ---- double-click / double-tap sets the orbit pivot to the clicked point
+const orbitPivot = { lastTap: null, pointers: new Set(), multi: false, anim: null, marker: null, markerTimer: null, touchUndo: null };
+const pivotRay = new THREE.Raycaster();
+function pivotHitPoint(clientX, clientY) {
+  const r = renderer.domElement.getBoundingClientRect();
+  const ndc = new THREE.Vector2(((clientX - r.left) / r.width) * 2 - 1, -((clientY - r.top) / r.height) * 2 + 1);
+  pivotRay.setFromCamera(ndc, camera);
+  const meshes = modelGroup.children.filter((m) => m.visible && m.isMesh);
+  const hit = pivotRay.intersectObjects(meshes, false)[0];
+  if (hit) return hit.point.clone();
+  const plateMeshes = plateGroup.children.filter((m) => m.isMesh && m.visible);
+  const ph = pivotRay.intersectObjects(plateMeshes, false)[0];
+  if (ph) return ph.point.clone();
+  const p = new THREE.Vector3();
+  return pivotRay.ray.intersectPlane(platePlane, p) ? p.clone() : null;
+}
+function showPivotMarker(p) {
+  if (orbitPivot.marker) {
+    scene.remove(orbitPivot.marker);
+    orbitPivot.marker.traverse((n) => { if (n.geometry) n.geometry.dispose(); if (n.material) n.material.dispose(); });
+    orbitPivot.marker = null;
+  }
+  const g = new THREE.Group();
+  const dist = Math.max(1, camera.position.distanceTo(p));
+  const size = dist * 0.018;
+  const ring = new THREE.Mesh(new THREE.RingGeometry(size * 0.72, size, 40), new THREE.MeshBasicMaterial({ color: 0x3a3a3e, transparent: true, opacity: 0.75, side: THREE.DoubleSide, depthTest: false }));
+  const dot = new THREE.Mesh(new THREE.SphereGeometry(size * 0.22, 12, 8), new THREE.MeshBasicMaterial({ color: 0x3a3a3e, transparent: true, opacity: 0.85, depthTest: false }));
+  ring.quaternion.copy(camera.quaternion);
+  g.add(ring, dot);
+  g.position.copy(p);
+  g.renderOrder = 30;
+  scene.add(g);
+  orbitPivot.marker = g;
+  const start = performance.now();
+  const token = {};
+  orbitPivot.markerTimer = token;
+  const step = () => {
+    if (orbitPivot.markerTimer !== token || orbitPivot.marker !== g) return;
+    const t = (performance.now() - start) / 600;
+    if (t >= 1) {
+      scene.remove(g);
+      g.traverse((n) => { if (n.geometry) n.geometry.dispose(); if (n.material) n.material.dispose(); });
+      orbitPivot.marker = null;
+      requestRender();
+      return;
+    }
+    const o = t < 0.5 ? 0.85 : 0.85 * (1 - (t - 0.5) / 0.5);
+    ring.material.opacity = o * 0.88;
+    dot.material.opacity = o;
+    ring.quaternion.copy(camera.quaternion);
+    requestRender();
+    requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+function setOrbitPivot(p) {
+  if (!p) return;
+  const fromTarget = controls.target.clone();
+  const fromPos = camera.position.clone();
+  const delta = p.clone().sub(fromTarget);
+  const toPos = fromPos.clone().add(delta);
+  const token = {};
+  orbitPivot.anim = token;
+  camTween = null;
+  const start = performance.now();
+  const ms = 320;
+  const step = () => {
+    if (orbitPivot.anim !== token) return;
+    const t = Math.min(1, (performance.now() - start) / ms);
+    const e = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+    controls.target.lerpVectors(fromTarget, p, e);
+    camera.position.lerpVectors(fromPos, toPos, e);
+    camera.lookAt(controls.target);
+    if (orthoOn && typeof syncOrthoFrustum === 'function') syncOrthoFrustum();
+    updateViewCube();
+    requestRender();
+    if (t < 1) requestAnimationFrame(step);
+    else { orbitPivot.anim = null; controls.update(); requestRender(); }
+  };
+  requestAnimationFrame(step);
+  showPivotMarker(p);
+}
+function orbitToolConsumesClicks() {
+  return taggingActive() || touchupMode !== 'off' || Boolean(stage3.layFlat);
+}
+function handleOrbitDoubleTap(clientX, clientY) {
+  if (taggingActive() || stage3.layFlat) return false;
+  if (touchupMode !== 'off') {
+    // Undo whatever the first tap of this double-tap did so no tip is added or removed.
+    const u = orbitPivot.touchUndo;
+    if (u && touchupSession && u.session === touchupSession) {
+      try { applyTouchEdits(touchupSession, u.before); } catch (e) { /* ignore */ }
+    }
+    orbitPivot.touchUndo = null;
+    return false;
+  }
+  const p = pivotHitPoint(clientX, clientY);
+  if (!p) return false;
+  setOrbitPivot(p);
+  return true;
+}
+renderer.domElement.addEventListener('pointerdown', (e) => {
+  orbitPivot.pointers.add(e.pointerId);
+  if (orbitPivot.pointers.size > 1) { orbitPivot.multi = true; orbitPivot.lastTap = null; }
+  else orbitPivot.multi = false;
+  orbitPivot.anim = null;
+  // Snapshot touch-up edits before this tap so a double-tap can undo the first tap.
+  const lt = orbitPivot.lastTap;
+  const secondOfDouble = lt && performance.now() - lt.t <= 320 && Math.hypot(e.clientX - lt.x, e.clientY - lt.y) <= 28;
+  if (!secondOfDouble && orbitPivot.pointers.size === 1 && touchupMode !== 'off' && touchupSession) orbitPivot.touchUndo = { session: touchupSession, before: touchEdits() };
+});
+renderer.domElement.addEventListener('pointercancel', (e) => { orbitPivot.pointers.delete(e.pointerId); orbitPivot.lastTap = null; });
+renderer.domElement.addEventListener('pointerup', (e) => {
+  orbitPivot.pointers.delete(e.pointerId);
+  if (orbitPivot.multi) { if (orbitPivot.pointers.size === 0) orbitPivot.multi = false; orbitPivot.lastTap = null; return; }
+  if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
+  if (!downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 6) { orbitPivot.lastTap = null; return; }
+  if (stage3.gizmo && stage3.gizmo.dragging) { orbitPivot.lastTap = null; return; }
+  const now = performance.now();
+  const last = orbitPivot.lastTap;
+  if (last && now - last.t <= 320 && Math.hypot(e.clientX - last.x, e.clientY - last.y) <= 28) {
+    orbitPivot.lastTap = null;
+    handleOrbitDoubleTap(e.clientX, e.clientY);
+    return;
+  }
+  orbitPivot.lastTap = { t: now, x: e.clientX, y: e.clientY };
+}, false);
+
 function layFlatOnFace(o, tri, hitNormal) {
   const n = worldNormalOfTri(o, tri, hitNormal);
   stage3.lastLay = { tri, n: n.toArray(), id: o.id };
@@ -4479,7 +4617,7 @@ function s4ShowPulse(p) {
     ring.scale.setScalar(k);
     ring.material.opacity = 0.9 * (1 - t * 0.6);
     ring.quaternion.copy(camera.quaternion);
-    renderer.render(scene, camera);
+    renderCount++; renderer.render(scene, camera);
     requestAnimationFrame(step);
   };
   requestAnimationFrame(step);
@@ -4540,7 +4678,7 @@ function flyToFeature(p, label) {
     camera.quaternion.slerpQuaternions(q0, q1, e);
     if (orthoOn && typeof syncOrthoFrustum === 'function') syncOrthoFrustum();
     updateViewCube();
-    renderer.render(scene, camera);
+    renderCount++; renderer.render(scene, camera);
     if (t < 1) requestAnimationFrame(step);
     else { camTween = null; camera.up.copy(toUp); controls.update(); requestRender(); }
   };
@@ -6463,3 +6601,17 @@ function initSimpleWorkflow() {
 
 initSimpleWorkflow();
 initSolveSummary();
+
+// Read-only view state for automated checks (orbit pivot and render count).
+window.__ssView = {
+  target: () => controls.target.toArray(),
+  camera: () => camera.position.toArray(),
+  renders: () => renderCount,
+  pixelRatio: () => renderer.getPixelRatio(),
+  project: (x, y, z) => {
+    const v = new THREE.Vector3(x, y, z).project(camera);
+    const r = renderer.domElement.getBoundingClientRect();
+    return { x: r.left + (v.x + 1) / 2 * r.width, y: r.top + (1 - v.y) / 2 * r.height, visible: v.z < 1 };
+  },
+  animating: () => Boolean(orbitPivot.anim || orbitPivot.marker || camTween),
+};

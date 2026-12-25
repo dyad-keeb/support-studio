@@ -770,3 +770,6 @@ label.sschk{flex-direction:row;justify-content:flex-start;align-items:center;gap
   .layerlegend{font-size:11px}
 }
 .sshead{display:flex;justify-content:space-between;align-items:center}
+
+.legendshort{display:none}
+@media (max-width:600px){.legendlong{display:none}.legendshort{display:inline}.layerlegendbar{width:56px}}
