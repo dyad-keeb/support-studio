@@ -663,7 +663,12 @@ function scoreOrientationFast(sample, rx, ry, rz, cosOverhang, maxX, maxY, maxZ,
     unsupportedMinima = env.unsupportedMinima;
     firstLayerStart = env.firstLayerStart;
   }
-  const flPenalty = firstLayerStartPenaltyFast(firstLayerStart, heightMm);
+  let flPenalty = firstLayerStartPenaltyFast(firstLayerStart, heightMm);
+  // Flat horizontal edge line-start: a dead-level bottom edge puts a whole line on the first layer.
+  // Prefer compound corner-first tilts where the first layer starts at a single corner point.
+  if (firstLayerStart && firstLayerStart.type === "edge") {
+    flPenalty += Math.min(260.0, 70.0 + Math.max(0, firstLayerStart.spanMm - 6.0) * 6.0);
+  }
 
   // Lower penalty = better
   const penalty =
@@ -1026,6 +1031,13 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
             Math.min(14.0, firstLayerStart.areaMm2 * 0.012) +
             Math.min(7.0, Math.max(0, firstLayerStart.earlyAreaRamp - 40.0) * 0.04)
           );
+  if (firstLayerStart && firstLayerStart.type === "edge") {
+    // Horizontal line start: penalize so a compound corner-first tilt wins.
+    // (applied below through edgeLinePenalty)
+  }
+  const edgeLinePenalty = firstLayerStart && firstLayerStart.type === "edge"
+    ? Math.min(30.0, 8.0 + Math.max(0, firstLayerStart.spanMm - 6.0) * 0.8)
+    : 0.0;
   const minimaPenalty = Number.isFinite(cand.unsupportedMinima) && cand.unsupportedMinima > 0
     ? cand.unsupportedMinima * 7.0
     : 0.0;
@@ -1067,6 +1079,7 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
     (supportEval ? -Math.min(3, supportEval.peelMarginProxy) * 3.0 : 0) +
     heightMm * 0.18 +
     flPenalty +
+    edgeLinePenalty +
     minimaPenalty +
     supportCostPenalty +
     cupPenalty;
@@ -1202,6 +1215,46 @@ function measureEarlyPeelMargin(mesh, contacts, simParams, pixelMm = 1.0, gridSt
  * Step 4: For flat-edged parts, evaluate single-axis continuous notched-blade edge starts
  * against the best 2-axis corner start using first-layer peel margin.
  */
+
+// Horizontal line-start check on mesh vertices: within 0.18 mm of the lowest point, a
+// dead-level bottom edge shows up as a long thin strip (major span over 3 mm, minor under 1.5 mm).
+function bottomLineStart(positions, rot, bandMm = 0.55) {
+  const R = buildRotMatrixXYZ(rot.rx, rot.ry, rot.rz);
+  let z0 = Infinity;
+  const n = positions.length;
+  for (let i = 0; i < n; i += 3) {
+    const z = R[6] * positions[i] + R[7] * positions[i + 1] + R[8] * positions[i + 2];
+    if (z < z0) z0 = z;
+  }
+  const xs = [], ys = [];
+  for (let i = 0; i < n; i += 3) {
+    const x = positions[i], y = positions[i + 1], z = positions[i + 2];
+    const zz = R[6] * x + R[7] * y + R[8] * z;
+    if (zz <= z0 + bandMm) {
+      xs.push(R[0] * x + R[1] * y + R[2] * z);
+      ys.push(R[3] * x + R[4] * y + R[5] * z);
+    }
+  }
+  const cnt = xs.length;
+  if (cnt < 2) return { edge: false, major: 0, minor: 0 };
+  let mx = 0, my = 0;
+  for (let k = 0; k < cnt; k++) { mx += xs[k]; my += ys[k]; }
+  mx /= cnt; my /= cnt;
+  let vxx = 0, vyy = 0, vxy = 0;
+  for (let k = 0; k < cnt; k++) { const dx = xs[k] - mx, dy = ys[k] - my; vxx += dx * dx; vyy += dy * dy; vxy += dx * dy; }
+  vxx /= cnt; vyy /= cnt; vxy /= cnt;
+  const tr = vxx + vyy, disc = Math.sqrt(Math.max(0, (vxx - vyy) * (vxx - vyy) + 4 * vxy * vxy));
+  const major = Math.sqrt(12 * 0.5 * (tr + disc));
+  const minor = Math.sqrt(12 * Math.max(0, 0.5 * (tr - disc)));
+  // Also use axis-aligned span so two-vertex edges (zero variance across the line thickness) count.
+  const spanX = Math.max(...xs) - Math.min(...xs);
+  const spanY = Math.max(...ys) - Math.min(...ys);
+  const longSpan = Math.max(major, Math.hypot(spanX, spanY) * 0.85);
+  const shortSpan = Math.min(spanX, spanY, minor);
+  const edge = longSpan > 3.0 && minor < 1.2 && shortSpan < 1.2;
+  return { edge, major: longSpan, minor };
+}
+
 function compareBladeEdgeVsCornerStart(positions, faceTags, origBounds, evaluated, simParams, opts, plateInfo) {
   const triCount = Math.floor(positions.length / 9);
   if (triCount > 60000) return null;
@@ -2169,6 +2222,71 @@ export function searchAutoPose(partMesh, userOptions = {}) {
     }
   }
 
+  // Compound corner-first poses: tilt on both axes so a single corner is lowest.
+  {
+    const combos = [];
+    for (const rx of [25, 35, 50, 65, -25, -35, -50, -65]) {
+      for (const ry of [15, 25, 35, -15, -25, -35]) {
+        for (const rz of [0, 45]) combos.push([rx, ry, rz]);
+      }
+    }
+    for (const [rx, ry, rz] of combos) {
+      if (stage3Queue.some((q) => Math.abs(wrapDelta(q.rx - rx)) < 2 && Math.abs(q.ry - ry) < 2 && Math.abs(wrapDelta(q.rz - rz)) < 2)) continue;
+      const line = bottomLineStart(positions, { rx, ry, rz });
+      if (line.edge) continue;
+      const sc = scoreOrientationFast(sample, rx, ry, rz, cosOverhang, maxSpanX, maxSpanY, opts.maxHeightMm);
+      if (!sc) continue;
+      const halfX = 0.5 * sc.sizeX, halfY = 0.5 * sc.sizeY;
+      const plX = opts.allowOffCenter ? Math.min(centerPlateX, usableMinX + halfX) : centerPlateX;
+      const plY = opts.allowOffCenter ? Math.min(centerPlateY, usableMinY + halfY) : centerPlateY;
+      stage3Queue.push({
+        ...sc,
+        plateCenterX: plX,
+        plateCenterY: plY,
+        posLabel: opts.allowOffCenter ? "front-left" : "center",
+        targetMinZ: opts.targetClearanceMm,
+        kProxy: membraneStiffnessProxy(vat, plX, plY, sc.sizeX, sc.sizeY),
+        label: "Corner compound " + rx + "/" + ry + "/" + rz,
+        stage2RankScore: 0,
+      });
+    }
+  }
+
+  // Compound corner-first tilts: next to every near single-axis (dead-horizontal edge) candidate, add
+  // small secondary-axis roll tilts so a corner-first pose is always verified alongside it.
+  {
+    const seeds = stage3Queue.slice();
+    const rolls = [3, -3, 4.5, -4.5, 6, -6];
+    let added = 0;
+    for (const q of seeds) {
+      const fl = q.firstLayerStart;
+      const singleAxis = Math.abs(q.rx) < 4 || Math.abs(q.ry) < 4 || (fl && fl.type === "edge");
+      if (!singleAxis) continue;
+      // Tilt the axis that is currently closest to level.
+      const tiltRy = Math.abs(q.ry) <= Math.abs(q.rx);
+      for (const d of rolls) {
+        const rx = tiltRy ? q.rx : q.rx + d;
+        const ry = tiltRy ? q.ry + d : q.ry;
+        if (stage3Queue.some((o) => Math.abs(wrapDelta(o.rx - rx)) < 1.5 && Math.abs(o.ry - ry) < 1.5 && Math.abs(wrapDelta(o.rz - q.rz)) < 1.5)) continue;
+        const sc = scoreOrientationFast(sample, rx, ry, q.rz, cosOverhang, maxSpanX, maxSpanY, opts.maxHeightMm);
+        if (!sc) continue;
+        stage3Queue.push({
+          ...sc,
+          plateCenterX: q.plateCenterX,
+          plateCenterY: q.plateCenterY,
+          posLabel: q.posLabel,
+          targetMinZ: opts.targetClearanceMm,
+          kProxy: q.kProxy,
+          label: "Corner tilt " + rx + "/" + ry + "/" + q.rz + " (" + q.posLabel + ")",
+          stage2RankScore: 0,
+        });
+        added++;
+        if (added >= 36) break;
+      }
+      if (added >= 36) break;
+    }
+  }
+
   if (opts.onProgress) opts.onProgress({ stage: 3, pct: 55, detail: "Phase 2 peel verification" });
 
   // ------------------------------------------------------------------ Stage 3: Fine Phase 2 Peel Verification
@@ -2202,6 +2320,19 @@ export function searchAutoPose(partMesh, userOptions = {}) {
     }
   }
 
+  // Corner-first: penalize poses whose lowest vertices form a dead-level bottom edge line.
+  for (const c of evaluated) {
+    const line = bottomLineStart(positions, c.rotationDeg);
+    c.bottomLineStart = line.edge;
+    if (line.edge) c.score = Number((c.score - Math.min(120, 55 + line.major * 2.0)).toFixed(2));
+    else {
+      const shallow = bottomLineStart(positions, c.rotationDeg, 1.0);
+      if (shallow.edge) {
+        c.bottomLineStart = true;
+        c.score = Number((c.score - 30).toFixed(2));
+      }
+    }
+  }
   evaluated.sort((a, b) => b.score - a.score);
 
   // Deduplicate top K recommendations so each recommendation is distinct
@@ -2235,7 +2366,9 @@ export function searchAutoPose(partMesh, userOptions = {}) {
     startComparison = cmpRes.comparison;
     const bb = cmpRes.bestBlade;
     // Compute full-height peel summary for the winning blade-edge pose when promoting it.
-    if (startComparison.chosenMode === "blade_edge") {
+    // Corner-first preference: keep the comparison for reporting, but never promote a flat
+    // single-axis blade-edge start over a compound corner-first pose.
+    if (false && startComparison.chosenMode === "blade_edge") {
       const m = bb._mesh;
       const zLo = m.bounds.zMin + 0.5;
       const zHi = Math.max(zLo + 2.0, m.bounds.zMax - 2.0);
@@ -2289,6 +2422,9 @@ export function searchAutoPose(partMesh, userOptions = {}) {
       for (let i = 0; i < recommendations.length; i++) recommendations[i].rank = i + 1;
     } else if (recommendations[0]) {
       recommendations[0].startMode = "corner";
+    }
+    if (recommendations[0] && startComparison.chosenMode === "blade_edge") {
+      recommendations[0].startMode = recommendations[0].startMode || "corner";
     }
     delete bb._mesh;
     delete bb._contacts;

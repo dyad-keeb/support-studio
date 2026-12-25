@@ -2503,11 +2503,77 @@ function setStudioTool(tool) {
 
 function setInspectorOpen(open) {
   document.body.classList.toggle('inspector-off', !open);
-  for (const id of ['inspectorToggleBtn', 'railInspectorBtn']) { const b = $(id); if (b) b.setAttribute('aria-pressed', String(open)); }
+  for (const id of ['inspectorToggleBtn']) { const b = $(id); if (b) b.setAttribute('aria-pressed', String(open)); }
   try { localStorage.setItem('ss.inspectorOff', open ? '0' : '1'); } catch (e) { /* private mode */ }
   resize();
 }
 function inspectorOpen() { return !document.body.classList.contains('inspector-off'); }
+
+// Mobile bottom sheet: the grabber at the top of the inspector drags to resize and dismisses when pulled down.
+{
+  const handle = $('sheetHandle');
+  const side = document.querySelector('.panel.side');
+  const sheetMq = window.matchMedia('(max-width: 860px)');
+  let sd = null;
+  const vh = () => window.innerHeight || document.documentElement.clientHeight;
+  const setSheetH = (px) => {
+    side.style.setProperty('--sheet-h', Math.round(px) + 'px');
+    handle.setAttribute('aria-valuenow', String(Math.round((px / vh()) * 100)));
+  };
+  const clearSheetH = () => { side.style.removeProperty('--sheet-h'); handle.setAttribute('aria-valuenow', '52'); };
+  if (handle && side) {
+    handle.addEventListener('pointerdown', (e) => {
+      if (!sheetMq.matches || (e.pointerType === 'mouse' && e.button !== 0) || !inspectorOpen()) return;
+      sd = { id: e.pointerId, y0: e.clientY, h0: side.getBoundingClientRect().height, lastY: e.clientY, lastT: performance.now(), vy: 0, moved: false };
+      side.classList.add('sheet-dragging');
+      try { handle.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+      e.preventDefault();
+    });
+    handle.addEventListener('pointermove', (e) => {
+      if (!sd || e.pointerId !== sd.id) return;
+      const dy = e.clientY - sd.y0;
+      if (Math.abs(dy) > 3) sd.moved = true;
+      const now = performance.now();
+      const dt = now - sd.lastT;
+      if (dt > 8) { sd.vy = (e.clientY - sd.lastY) / dt; sd.lastY = e.clientY; sd.lastT = now; }
+      // follow the finger, allowing the sheet to shrink below the resting minimum while dismissing
+      setSheetH(Math.max(40, Math.min(vh() * 0.9, sd.h0 - dy)));
+      e.preventDefault();
+    });
+    const finish = (e, cancelled) => {
+      if (!sd || e.pointerId !== sd.id) return;
+      const d = sd; sd = null;
+      side.classList.remove('sheet-dragging');
+      try { handle.releasePointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+      if (cancelled || !d.moved) { if (d.moved) setSheetH(d.h0); return; }
+      const H = vh();
+      const h = side.getBoundingClientRect().height;
+      const pulled = e.clientY - d.y0;
+      const flickDown = d.vy > 0.5 && pulled > 30;
+      if (h < H * 0.26 || flickDown || (pulled > 120 && h < H * 0.4)) {
+        setInspectorOpen(false);
+        clearSheetH();
+        return;
+      }
+      setSheetH(Math.max(H * 0.35, Math.min(H * 0.88, h)));
+    };
+    handle.addEventListener('pointerup', (e) => finish(e, false));
+    handle.addEventListener('pointercancel', (e) => finish(e, true));
+    handle.addEventListener('keydown', (e) => {
+      if (!sheetMq.matches) return;
+      const H = vh();
+      const h = side.getBoundingClientRect().height;
+      if (e.key === 'ArrowUp') { setSheetH(Math.min(H * 0.88, h + H * 0.08)); e.preventDefault(); }
+      else if (e.key === 'ArrowDown') {
+        if (h - H * 0.08 < H * 0.3) { setInspectorOpen(false); clearSheetH(); }
+        else setSheetH(h - H * 0.08);
+        e.preventDefault();
+      }
+    });
+    const baseSetInspectorOpen = setInspectorOpen;
+    setInspectorOpen = (open) => { baseSetInspectorOpen(open); if (!open && sheetMq.matches) { sd = null; side.classList.remove('sheet-dragging'); clearSheetH(); } };
+  }
+}
 
 function setDrawerOpen(open) {
   document.body.classList.toggle('drawer-open', open);
@@ -2587,7 +2653,6 @@ function initStudioShell() {
   $('layersToggleBtn').onclick = () => setDrawerOpen(!drawerOpen());
   $('drawerToggleBtn').onclick = () => setDrawerOpen(!drawerOpen());
   $('drawerBar').addEventListener('click', (e) => { if (!e.target.closest('button')) setDrawerOpen(!drawerOpen()); });
-  $('railInspectorBtn').onclick = () => setInspectorOpen(!inspectorOpen());
   $('inspectorToggleBtn').onclick = () => setInspectorOpen(!inspectorOpen());
   $('inspectorCloseBtn').onclick = () => setInspectorOpen(false);
   $('undoBtn').onclick = () => undoGlobal();
@@ -3682,6 +3747,9 @@ canvasEl.addEventListener('pointerdown', (e) => {
   if (e.button !== 0 || taggingActive() || touchupMode !== 'off') return;
   if (stage3.layFlat) return;
   if (!(studioTool === 'select' || studioTool === 'move')) return;
+  // Touch: one finger always orbits and two fingers always pinch/pan. The model only moves on touch
+  // through the Move tool gizmo handles, never by dragging the model body.
+  if (e.pointerType === 'touch' || (e.pointerType !== 'mouse' && e.pointerType !== 'pen' && matchMedia('(pointer: coarse)').matches)) return;
   if (gizmoHot()) { controls.enabled = false; return; }
   const hit = pickPartHit(e);
   if (!hit) return;
@@ -5239,7 +5307,7 @@ function initStage5() {
   let wasMobile = mq.matches;
   if (wasMobile) {
     document.body.classList.add('inspector-off');
-    for (const id of ['inspectorToggleBtn', 'railInspectorBtn']) { const b = $(id); if (b) b.setAttribute('aria-pressed', 'false'); }
+    for (const id of ['inspectorToggleBtn']) { const b = $(id); if (b) b.setAttribute('aria-pressed', 'false'); }
   }
   const onMq = () => {
     if (mq.matches === wasMobile) return;
@@ -5250,7 +5318,7 @@ function initStage5() {
       try { off = localStorage.getItem('ss.inspectorOff') === '1'; } catch (e) { off = false; }
       document.body.classList.toggle('inspector-off', off);
     }
-    for (const id of ['inspectorToggleBtn', 'railInspectorBtn']) { const b = $(id); if (b) b.setAttribute('aria-pressed', String(inspectorOpen())); }
+    for (const id of ['inspectorToggleBtn']) { const b = $(id); if (b) b.setAttribute('aria-pressed', String(inspectorOpen())); }
     closeMenus();
     resize();
   };
@@ -5409,6 +5477,397 @@ async function parse3MF(buf) {
 // ---------------------------------------------------------------- Simple Mode: 3-step right inspector (Models, Solver, Solve)
 var simpleMirrorBanner = null;
 
+
+// ---------------------------------------------------------------- solve summary, layer confidence heatmap, problem overlay
+const problemOverlayGroup = new THREE.Group();
+problemOverlayGroup.name = 'problemOverlay';
+problemOverlayGroup.visible = false;
+scene.add(problemOverlayGroup);
+problemOverlayGroup.add(stiffnessJumpGroup);
+const postSolve = { solved: false, summaryOpen: false, heatmapOn: false, problemsOn: false, profile: null, data: null };
+const supportHeatMat = supportMat.clone();
+supportHeatMat.vertexColors = true;
+supportHeatMat.color.set(0xffffff);
+
+function syncSupportHeatMaterial() {
+  supportHeatMat.transparent = supportMat.transparent;
+  supportHeatMat.opacity = supportMat.opacity;
+  supportHeatMat.depthWrite = supportMat.depthWrite;
+  supportHeatMat.side = supportMat.side;
+}
+
+// Layer success probability p(z) in [0, 1].
+// Uses the Monte Carlo per-layer survival probability when it carries information. When every layer
+// failed every trial (flat 0%), falls back to a smooth curve from the per-layer peel margin so weak
+// bands still stand out from the rest.
+function marginToProb(m) {
+  if (!Number.isFinite(m)) return 1;
+  if (m >= 90) return 1; // unloaded / capped layers
+  const x = Math.max(0, m);
+  return 1 / (1 + Math.exp(-2.2 * (x - 1.0)));
+}
+function buildLayerConfidenceProfile() {
+  const mc = mcUI && mcUI.result;
+  const cbz = mc && Array.isArray(mc.confidenceByZ) ? mc.confidenceByZ.filter((e) => e && Number.isFinite(e.zMm) && Number.isFinite(e.successProb)) : [];
+  const peel = peelUI && peelUI.result;
+  const tl = peel && Array.isArray(peel.timeline) ? peel.timeline.filter((t) => Number.isFinite(Number(t.zMm))) : [];
+  const marginProf = tl.map((t) => ({ zMm: Number(t.zMm), successProb: marginToProb(Number(t.minMargin)), margin: Number(t.minMargin) })).sort((a, b) => a.zMm - b.zMm);
+  if (cbz.length) {
+    const sorted = cbz.slice().sort((a, b) => a.zMm - b.zMm);
+    const informative = sorted.some((e) => e.successProb > 0.0005);
+    if (informative || !marginProf.length) return { source: 'monteCarlo', prof: sorted.map((e) => ({ zMm: e.zMm, successProb: Math.max(0, Math.min(1, e.successProb)), margin: e.meanMargin })) };
+    // Blend: keep MC ordering but let the margin curve show relative weakness.
+    return { source: 'margin', prof: marginProf };
+  }
+  if (marginProf.length) return { source: 'margin', prof: marginProf };
+  return null;
+}
+function layerProbAt(prof, z) {
+  if (!prof || !prof.length) return 1;
+  if (z <= prof[0].zMm) return prof[0].successProb;
+  const last = prof[prof.length - 1];
+  if (z >= last.zMm) return last.successProb;
+  for (let i = 1; i < prof.length; i++) {
+    if (z <= prof[i].zMm) {
+      const a = prof[i - 1], b = prof[i];
+      const t = b.zMm > a.zMm ? (z - a.zMm) / (b.zMm - a.zMm) : 0;
+      return a.successProb + (b.successProb - a.successProb) * t;
+    }
+  }
+  return last.successProb;
+}
+const HEAT_STOPS = [
+  [0.0, lin(0xe5484d)],
+  [0.45, lin(0xf08a3c)],
+  [0.65, lin(0xf5a623)],
+  [0.80, lin(0x8fbf4a)],
+  [0.90, lin(0x2ea043)],
+  [1.0, lin(0x34c759)],
+];
+const _heatC = new THREE.Color();
+function heatColor(p) {
+  p = Math.max(0, Math.min(1, p));
+  for (let i = 1; i < HEAT_STOPS.length; i++) {
+    if (p <= HEAT_STOPS[i][0]) {
+      const [p0, c0] = HEAT_STOPS[i - 1], [p1, c1] = HEAT_STOPS[i];
+      const t = p1 > p0 ? (p - p0) / (p1 - p0) : 0;
+      _heatC.copy(c0).lerp(c1, t);
+      return _heatC;
+    }
+  }
+  return HEAT_STOPS[HEAT_STOPS.length - 1][1];
+}
+function paintLayerHeat(o, col) {
+  const prof = postSolve.profile && postSolve.profile.prof;
+  const n = o.positions.length / 3;
+  const wp = worldPositions(o);
+  for (let v = 0; v < n; v++) {
+    const c = heatColor(layerProbAt(prof, wp[v * 3 + 2]));
+    col[v * 3] = c.r; col[v * 3 + 1] = c.g; col[v * 3 + 2] = c.b;
+  }
+}
+function layerHeatActive() { return Boolean(postSolve.heatmapOn && postSolve.profile && postSolve.profile.prof.length); }
+
+// Wrap the overlay painter so the post-solve layer heatmap takes priority on parts and supports.
+{
+  const origSetBaseColors = setBaseColors;
+  setBaseColors = function (o) {
+    if (!layerHeatActive()) {
+      if (o.role === 'support' && o.mesh.material === supportHeatMat) o.mesh.material = supportMat;
+      return origSetBaseColors(o);
+    }
+    const geo = o.mesh.geometry;
+    const n = o.positions.length / 3;
+    let col = geo.getAttribute('color');
+    if (!col || col.count !== n || !(col.array instanceof Float32Array)) { col = new THREE.BufferAttribute(new Float32Array(n * 3), 3); geo.setAttribute('color', col); }
+    if (o.role === 'support') { syncSupportHeatMaterial(); o.mesh.material = supportHeatMat; }
+    else o.mesh.material = partMat;
+    paintLayerHeat(o, col.array);
+    col.needsUpdate = true;
+  };
+  const origApplyOverlay = applyOverlay;
+  applyOverlay = function () {
+    const r = origApplyOverlay.apply(this, arguments);
+    const lg = $('layerLegend');
+    if (lg) lg.hidden = !layerHeatActive() || !state.objects.length;
+    const ot = $('overlayTag');
+    if (ot && layerHeatActive()) ot.hidden = true;
+    return r;
+  };
+}
+
+function setLayerHeatmap(on) {
+  postSolve.heatmapOn = Boolean(on) && Boolean(postSolve.profile);
+  syncPostSolveToggles();
+  applyOverlay();
+}
+
+// ---- problem overlay
+function clearProblemMarkers() {
+  for (const c of problemOverlayGroup.children.slice()) {
+    if (c === stiffnessJumpGroup) continue;
+    problemOverlayGroup.remove(c);
+    c.traverse((n) => { if (n.geometry) n.geometry.dispose(); if (n.material) n.material.dispose(); });
+  }
+}
+function partsBoundsAll() {
+  const objs = state.objects.filter((o) => !o.hidden || true);
+  if (!objs.length) return null;
+  const b = { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] };
+  for (const o of objs) { const wb = worldBounds(o); for (let k = 0; k < 3; k++) { b.min[k] = Math.min(b.min[k], wb.min[k]); b.max[k] = Math.max(b.max[k], wb.max[k]); } }
+  return b;
+}
+function weakLayerBands() {
+  const prof = postSolve.profile && postSolve.profile.prof;
+  if (!prof || !prof.length) return [];
+  const weak = prof.filter((e) => e.successProb < 0.65);
+  if (!weak.length) return [];
+  const bands = [];
+  let cur = null;
+  const step = prof.length > 1 ? Math.max(0.05, (prof[prof.length - 1].zMm - prof[0].zMm) / (prof.length - 1)) : 0.5;
+  for (const e of weak) {
+    if (cur && e.zMm - cur.zHi <= step * 1.6) { cur.zHi = e.zMm; cur.minP = Math.min(cur.minP, e.successProb); if (Number.isFinite(e.margin)) cur.minMargin = Math.min(cur.minMargin, e.margin); }
+    else { cur = { zLo: e.zMm, zHi: e.zMm, minP: e.successProb, minMargin: Number.isFinite(e.margin) ? e.margin : null }; bands.push(cur); }
+  }
+  for (const b of bands) { b.zLo -= step * 0.5; b.zHi += step * 0.5; }
+  bands.sort((a, b) => a.minP - b.minP);
+  return bands.slice(0, 6).sort((a, b) => a.zLo - b.zLo);
+}
+function weakContacts() {
+  const res = peelUI && peelUI.result;
+  const c = res && res.contacts;
+  if (!c || !c.count) return [];
+  const out = [];
+  for (let k = 0; k < c.count; k++) {
+    const m = Number(c.margin[k]);
+    if (Number.isFinite(m) && m < 2.0) out.push({ x: c.longMm[k], y: c.shortMm[k], z: c.zMm[k], margin: m });
+  }
+  out.sort((a, b) => a.margin - b.margin);
+  return out;
+}
+function rebuildProblemOverlay() {
+  clearProblemMarkers();
+  if (!postSolve.solved) return;
+  const b = partsBoundsAll();
+  if (!b) return;
+  const pad = 2.0;
+  const sx = Math.max(1, b.max[0] - b.min[0]) + pad * 2, sy = Math.max(1, b.max[1] - b.min[1]) + pad * 2;
+  const cx = (b.min[0] + b.max[0]) / 2, cy = (b.min[1] + b.max[1]) / 2;
+  // 1. weak layer bands
+  for (const band of weakLayerBands()) {
+    const h = Math.max(0.4, band.zHi - band.zLo);
+    const color = band.minP < 0.4 ? 0xe5484d : 0xf5a623;
+    const slab = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, h), new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.13, depthWrite: false, side: THREE.DoubleSide }));
+    slab.position.set(cx, cy, (band.zLo + band.zHi) / 2);
+    slab.renderOrder = 3;
+    const edges = new THREE.LineSegments(new THREE.EdgesGeometry(slab.geometry), new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.7, depthWrite: false }));
+    slab.add(edges);
+    slab.userData.kind = 'weakBand';
+    problemOverlayGroup.add(slab);
+  }
+  // 2. uncovered islands
+  let mins = [];
+  try { mins = s4Uncovered(); } catch { mins = []; }
+  for (const m of mins.slice().sort((a, b) => (b.area || 0) - (a.area || 0)).slice(0, 24)) {
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(2.2, 0.32, 8, 32), new THREE.MeshBasicMaterial({ color: 0xe5484d, depthTest: false, transparent: true, opacity: 0.95 }));
+    ring.position.set(m.x, m.y, m.z);
+    ring.renderOrder = 8;
+    const dot = new THREE.Mesh(new THREE.SphereGeometry(0.6, 12, 8), new THREE.MeshBasicMaterial({ color: 0xe5484d, depthTest: false }));
+    dot.renderOrder = 8;
+    ring.add(dot);
+    ring.userData.kind = 'island';
+    problemOverlayGroup.add(ring);
+  }
+  // 4. weak support contacts
+  const wc = weakContacts();
+  if (wc.length) {
+    const geo = new THREE.SphereGeometry(0.55, 10, 8);
+    const mat = new THREE.MeshBasicMaterial({ color: 0xe5484d, transparent: true, opacity: 0.85, depthWrite: false });
+    for (const p of wc.slice(0, 80)) {
+      const s = new THREE.Mesh(geo, mat);
+      s.position.set(p.x, p.y, p.z);
+      s.renderOrder = 4;
+      s.userData.kind = 'weakContact';
+      problemOverlayGroup.add(s);
+    }
+  }
+  updateStiffnessJumpOverlay();
+  requestRender();
+}
+function setProblemOverlay(on) {
+  postSolve.problemsOn = Boolean(on) && postSolve.solved;
+  problemOverlayGroup.visible = postSolve.problemsOn;
+  syncPostSolveToggles();
+  requestRender();
+}
+function syncPostSolveToggles() {
+  const show = postSolve.solved;
+  for (const id of ['postSolveSep', 'heatmapToggleBtn', 'problemsToggleBtn']) { const el = $(id); if (el) el.hidden = !show; }
+  const hb = $('heatmapToggleBtn'), pb = $('problemsToggleBtn');
+  if (hb) hb.setAttribute('aria-pressed', String(postSolve.heatmapOn));
+  if (pb) pb.setAttribute('aria-pressed', String(postSolve.problemsOn));
+  const hc = $('ssHeatChk'), pc = $('ssProbChk');
+  if (hc) hc.checked = postSolve.heatmapOn;
+  if (pc) pc.checked = postSolve.problemsOn;
+}
+
+// ---- summary data
+function fmtZ(z) { return (Math.round(z * 10) / 10).toFixed(1); }
+function computeSolveSummary() {
+  const ready = readinessSummary();
+  const sum = autoRunLastSummary || {};
+  const targetPct = Math.round((Number(document.querySelector('#mcHost [data-el="optTarget"]')?.value) || 0.9) * 100);
+  const mc = mcUI && mcUI.result;
+  const confPct = Number.isFinite(sum.confidencePct) ? sum.confidencePct : Math.round(((mc && mc.successProbability) || 0) * 100);
+  const peel = peelUI && peelUI.result;
+  const minMargin = peel && Number.isFinite(Number(peel.minMargin)) ? Number(peel.minMargin) : (ready && ready.minPeelMargin);
+  let mins = [];
+  try { mins = s4ComputeMinima(); } catch { mins = []; }
+  const totalIsl = mins.length;
+  const uncovered = mins.filter((m) => !m.covered);
+  const jumps = stiffnessJumpBandsOf(generated.result);
+  const fits = ready ? ready.fitsPlate : true;
+  const prof = postSolve.profile && postSolve.profile.prof ? postSolve.profile.prof : [];
+  const passLayers = prof.filter((e) => e.successProb >= 0.9).length;
+  const passLayerPct = prof.length ? Math.round((passLayers / prof.length) * 100) : null;
+  const bands = weakLayerBands();
+
+  const clamp = (v) => Math.max(0, Math.min(1, v));
+  const confScore = clamp(confPct / 100);
+  const marginScore = minMargin === null || minMargin === undefined ? 0.5 : clamp(minMargin / 3);
+  const islandScore = totalIsl ? (totalIsl - uncovered.length) / totalIsl : 1;
+  const plateScore = fits ? 1 : 0;
+  const jumpScore = 1 / (1 + 0.5 * jumps.length);
+  const layerScore = passLayerPct === null ? confScore : passLayerPct / 100;
+  const score = Math.round(100 * (0.35 * confScore + 0.2 * marginScore + 0.15 * islandScore + 0.1 * plateScore + 0.05 * jumpScore + 0.15 * layerScore));
+
+  const tips = (() => { try { if (touchupSession && touchupSession.current && touchupSession.current.tips) return touchupSession.current.tips.length; } catch {} const r = generated.result; return r && Array.isArray(r.peelContacts) ? r.peelContacts.length : null; })();
+
+  const good = [], bad = [];
+  const c = s4PartCenter();
+  if (fits) good.push({ text: 'Fits the build plate' });
+  else bad.push({ text: 'Does not fit build plate' + (ready && ready.clearanceIssues.length ? ' (' + ready.clearanceIssues[0] + ')' : '') });
+  if (totalIsl === 0) good.push({ text: 'No unsupported islands' });
+  else if (!uncovered.length) good.push({ text: 'All islands supported (' + totalIsl + '/' + totalIsl + ')' });
+  else {
+    good.push({ text: (totalIsl - uncovered.length) + ' of ' + totalIsl + ' islands are supported' });
+    const zs = [...new Set(uncovered.map((m) => fmtZ(m.z)))].slice(0, 3).map((z) => z + ' mm').join(', ') + (new Set(uncovered.map((m) => fmtZ(m.z))).size > 3 ? ' and higher' : '');
+    bad.push({ text: uncovered.length + (uncovered.length === 1 ? ' island has' : ' islands have') + ' no support, near ' + zs, at: { x: uncovered[0].x, y: uncovered[0].y, z: uncovered[0].z } });
+  }
+  if (minMargin !== null && minMargin !== undefined) {
+    if (minMargin >= 3) good.push({ text: 'Peel margin is healthy (lowest ' + minMargin.toFixed(2) + 'x)' });
+    else if (minMargin >= 2) good.push({ text: 'Peel margin stays above 2x (lowest ' + minMargin.toFixed(2) + 'x)' });
+  }
+  if (passLayerPct !== null) {
+    if (passLayerPct >= 90) good.push({ text: passLayerPct + '% of layers at 90% or higher confidence' });
+  }
+  for (const bnd of bands.slice().sort((a, b) => a.minP - b.minP).slice(0, 3)) {
+    const zTxt = bnd.zHi - bnd.zLo < 0.6 ? 'Z ' + fmtZ((bnd.zLo + bnd.zHi) / 2) + ' mm' : 'Z ' + fmtZ(bnd.zLo) + '-' + fmtZ(bnd.zHi) + ' mm';
+    const mTxt = bnd.minMargin !== null && Number.isFinite(bnd.minMargin) && bnd.minMargin < 90 ? ', ' + bnd.minMargin.toFixed(2) + 'x margin' : '';
+    bad.push({ text: 'Weak layers ' + zTxt.replace(/^Z /, 'around ').replace('-', ' to ') + ' (' + Math.round(bnd.minP * 100) + '% chance of holding' + mTxt.replace('x margin', 'x margin') + ')', at: { x: c.x, y: c.y, z: (bnd.zLo + bnd.zHi) / 2 } });
+  }
+  if (minMargin !== null && minMargin !== undefined && minMargin < 2 && !bands.length) {
+    const wz = peel && Number.isFinite(Number(peel.worstLayerZMm)) ? Number(peel.worstLayerZMm) : null;
+    bad.push({ text: 'Low peel margin (min ' + minMargin.toFixed(2) + 'x)' + (wz !== null ? ' at Z ' + fmtZ(wz) + ' mm' : ''), at: wz !== null ? { x: c.x, y: c.y, z: wz } : null });
+  }
+  const wc = weakContacts();
+  if (wc.length) bad.push({ text: wc.length + (wc.length === 1 ? ' support contact is' : ' support contacts are') + ' weak (lowest ' + wc[0].margin.toFixed(2) + 'x margin)', at: { x: wc[0].x, y: wc[0].y, z: wc[0].z } });
+  if (jumps.length) {
+    const j = jumps[0];
+    bad.push({ text: jumps.length + (jumps.length === 1 ? ' sudden stiffness change' : ' sudden stiffness changes') + ' in the part', at: { x: c.x, y: c.y, z: Number.isFinite(j.zMidMm) ? j.zMidMm : (j.zLoMm + j.zHiMm) / 2 } });
+  } else if (generated.result) good.push({ text: 'No sudden stiffness changes' });
+  if (confPct >= targetPct) good.push({ text: 'Confidence ' + confPct + '% meets ' + targetPct + '% target' });
+  else bad.push({ text: 'Confidence ' + confPct + '% below ' + targetPct + '% target' });
+  const gate = sum.gateVerdict || (generated.result && generated.result.gate && generated.result.gate.verdict);
+  if (gate === 'STOP') bad.push({ text: 'Support check did not pass' });
+  else if (gate) if (String(gate).toUpperCase() === 'PASS') good.push({ text: 'Support check passed' });
+
+  let verdict, tone;
+  if (sum.ready && score >= 75 && !bad.length) { verdict = 'Ready to print'; tone = 'good'; }
+  else if (score >= 80 && confPct >= targetPct) { verdict = 'Ready to print'; tone = 'good'; }
+  else if (score >= 50) { verdict = 'Review recommended'; tone = 'warn'; }
+  else { verdict = 'Needs work'; tone = 'bad'; }
+  return { score, verdict, tone, confPct, targetPct, tips, good, bad, minMargin, uncovered: uncovered.length, totalIsl, jumps: jumps.length, fits };
+}
+function renderSolveSummary() {
+  const d = computeSolveSummary();
+  postSolve.data = d;
+  $('ssScoreNum').textContent = String(d.score);
+  $('ssScoreBadge').dataset.tone = d.tone;
+  $('ssVerdict').textContent = d.verdict;
+  $('ssMeta').textContent = 'Print confidence ' + d.confPct + '%' + (d.tips !== null ? '\n' + d.tips + ' support tips' : '');
+  $('ssGood').innerHTML = d.good.length ? d.good.map((g) => '<li>' + escapeHtml(g.text) + '</li>').join('') : '<li class="ssnone">Nothing stood out.</li>';
+  $('ssBad').innerHTML = d.bad.length ? d.bad.map((b, i) => '<li>' + (b.at ? '<button type="button" data-ssbad="' + i + '">' + escapeHtml(b.text) + '</button>' : escapeHtml(b.text)) + '</li>').join('') : '<li class="ssnone">No issues flagged.</li>';
+  syncPostSolveToggles();
+  return d;
+}
+function showSolveSummary(open) {
+  postSolve.summaryOpen = Boolean(open) && postSolve.solved;
+  const ss = $('solveSummary');
+  if (ss) ss.hidden = !postSolve.summaryOpen;
+  document.body.classList.toggle('summary-open', postSolve.summaryOpen);
+  const link = $('sfSummaryLinkRow');
+  if (link) link.hidden = !(postSolve.solved && !postSolve.summaryOpen);
+  if (postSolve.summaryOpen) renderSolveSummary();
+  const sb = $('sheetBody'); if (sb) sb.scrollTop = 0;
+  resize();
+}
+function onSolveFinished() {
+  if (!generated.support || !state.objects.includes(generated.support)) return;
+  postSolve.solved = true;
+  postSolve.profile = buildLayerConfidenceProfile();
+  postSolve.heatmapOn = Boolean(postSolve.profile);
+  postSolve.problemsOn = true;
+  rebuildProblemOverlay();
+  problemOverlayGroup.visible = true;
+  applyOverlay();
+  syncPostSolveToggles();
+  showSolveSummary(true);
+}
+function resetPostSolve() {
+  postSolve.solved = false;
+  postSolve.profile = null;
+  postSolve.heatmapOn = false;
+  postSolve.problemsOn = false;
+  problemOverlayGroup.visible = false;
+  clearProblemMarkers();
+  showSolveSummary(false);
+  syncPostSolveToggles();
+  applyOverlay();
+}
+function initSolveSummary() {
+  if (!$('solveSummary')) return;
+  $('ssBackBtn').addEventListener('click', () => showSolveSummary(false));
+  $('sfViewSummaryBtn').addEventListener('click', () => showSolveSummary(true));
+  $('ssExportStlBtn').addEventListener('click', () => exportSTL());
+  $('ssExport3mfBtn').addEventListener('click', () => export3MF());
+  $('heatmapToggleBtn').addEventListener('click', () => setLayerHeatmap(!postSolve.heatmapOn));
+  $('problemsToggleBtn').addEventListener('click', () => setProblemOverlay(!postSolve.problemsOn));
+  $('ssHeatChk').addEventListener('change', (e) => setLayerHeatmap(e.target.checked));
+  $('ssProbChk').addEventListener('change', (e) => setProblemOverlay(e.target.checked));
+  $('ssBad').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-ssbad]');
+    if (!b || !postSolve.data) return;
+    const item = postSolve.data.bad[+b.dataset.ssbad];
+    if (item && item.at) flyToFeature(item.at, 'problem');
+  });
+  Object.assign(window.SupportStudio, {
+    solveSummary: {
+      get open() { return postSolve.summaryOpen; },
+      get solved() { return postSolve.solved; },
+      data: () => postSolve.data,
+      profile: () => postSolve.profile,
+      show: (v) => showSolveSummary(v),
+      setHeatmap: (v) => setLayerHeatmap(v),
+      setProblems: (v) => setProblemOverlay(v),
+      get heatmapOn() { return layerHeatActive(); },
+      get problemsOn() { return problemOverlayGroup.visible; },
+      problemOverlayGroup,
+      refresh: () => { postSolve.profile = buildLayerConfidenceProfile(); rebuildProblemOverlay(); renderSolveSummary(); applyOverlay(); },
+    },
+  });
+}
+
 function initSimpleWorkflow() {
   const toggle = $('advancedSettingsToggle');
   if (!toggle) return;
@@ -5552,6 +6011,7 @@ function initSimpleWorkflow() {
   }
   function resetSimpleSolve(keepStatus = false) {
     simpleSolved = false;
+    try { resetPostSolve(); } catch (e) { /* not initialized */ }
     $('sfExportRow').hidden = true;
     setSimpleProgress(0, 'idle');
     if (!keepStatus) setSimpleStatus(state.objects.length ? 'Ready to solve.' : 'Ready. Add a model to begin.', { muted: !state.objects.length });
@@ -5693,6 +6153,7 @@ function initSimpleWorkflow() {
       $('sfStatus').title = 'Peel ' + summary.peelVerdict + ', support gate ' + summary.gateVerdict + ', ' + secs + ' s';
       simpleSolved = true;
       $('sfExportRow').hidden = false;
+      try { onSolveFinished(); } catch (e) { console.error(e); }
       updateReadinessUI();
       if (typeof renderReadyChip === 'function') { try { renderReadyChip(); } catch {} }
       return summary;
@@ -5752,3 +6213,4 @@ function initSimpleWorkflow() {
 }
 
 initSimpleWorkflow();
+initSolveSummary();

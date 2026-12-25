@@ -197,7 +197,7 @@ try {
   const adv = await page.evaluate(() => ({
     simple: document.body.classList.contains('simple-mode'),
     tabs: [...document.querySelectorAll('#tabs .tab')].filter((t) => t.offsetParent !== null).map((t) => t.textContent.trim()),
-    pane: [...document.querySelectorAll('.side > .tabpane')].some((e) => e.offsetParent !== null),
+    pane: [...document.querySelectorAll('.side .tabpane')].some((e) => e.offsetParent !== null),
     banner: document.getElementById('autoRunBanner').offsetParent !== null,
     flow: document.getElementById('simpleFlow').offsetParent !== null,
     toggleVisible: document.getElementById('advancedSettingsToggle').offsetParent !== null,

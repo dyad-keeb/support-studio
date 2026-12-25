@@ -613,7 +613,6 @@ body.studio .topbar{z-index:35}
   body.studio .drawerbar{order:2;flex:none}
   body.studio.drawer-open .bottom{order:3}
   body.studio .side{position:fixed;left:0;right:0;bottom:0;height:min(64vh,560px);z-index:45;order:4;background:#fbfbfc;border-top:1px solid var(--hair);border-radius:16px 16px 0 0;box-shadow:0 -8px 30px rgba(0,0,0,.14);overflow:auto;padding:10px 14px 18px;transition:transform .22s ease;transform:translateY(0)}
-  body.studio .side::before{content:"";display:block;width:36px;height:4px;border-radius:2px;background:#d2d2d7;margin:0 auto 6px}
   body.studio.inspector-off .side{display:block;transform:translateY(calc(100% + 20px));pointer-events:none;box-shadow:none}
   body.studio .viewpill{max-width:calc(100% - 16px)}
   .shortcutgrid{grid-template-columns:1fr}
@@ -647,7 +646,7 @@ body.studio .topbar{z-index:35}
 }
 
 /* Simple workflow: minimal 3-step right inspector, advanced tabs behind a checkbox */
-body.studio.simple-mode .side > .tabs,body.studio.simple-mode .side > .tabpane,body.studio.simple-mode .side > .autorun-banner{display:none!important}
+body.studio.simple-mode .side .tabs,body.studio.simple-mode .side .tabpane,body.studio.simple-mode .side .autorun-banner{display:none!important}
 body.studio:not(.simple-mode) .simpleflow{display:none}
 .advbar{display:flex;justify-content:flex-end;padding:6px 0 2px}
 .advchk{display:inline-flex;flex-direction:row;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer;user-select:none}
@@ -696,3 +695,63 @@ body.studio:not(.simple-mode) .simpleflow{display:none}
 .sfexport{display:flex;gap:8px;margin-top:12px}
 .sfexport .btn{flex:1 1 0}
 .sfexport[hidden]{display:none}
+
+/* Mobile UX: single Inspector toggle, static draggable sheet grabber */
+.sheet-handle{display:none}
+.sheetbody{display:contents}
+@media (max-width:860px){
+  body.studio .side{display:flex;flex-direction:column;overflow:hidden;padding:0;height:var(--sheet-h,min(52dvh,520px));touch-action:auto}
+  body.studio .side .sheet-handle{display:flex;flex:none;align-items:center;justify-content:center;height:30px;touch-action:none;cursor:grab;user-select:none;-webkit-user-select:none;background:#fbfbfc;border-radius:16px 16px 0 0;position:relative;z-index:2}
+  body.studio .side .sheet-handle:focus-visible{outline:none}
+  body.studio .side .sheet-handle:focus-visible .sheet-pill{background:#8e8e93}
+  .sheet-pill{display:block;width:36px;height:5px;border-radius:3px;background:#d2d2d7}
+  body.studio .side.sheet-dragging .sheet-pill{background:#aeaeb2}
+  body.studio .side .sheetbody{display:block;flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;padding:0 14px 18px}
+  body.studio .side .insphead{padding-top:0}
+  body.studio .side.sheet-dragging{transition:none}
+  body.studio.inspector-off .side{display:flex;transform:translateY(calc(100% + 20px))}
+}
+
+/* Solve summary, layer confidence heatmap legend, problem overlay toggles */
+.solvesummary{padding:4px 0 8px}
+.solvesummary[hidden]{display:none}
+body.studio:not(.simple-mode) .solvesummary{display:none}
+body.studio.simple-mode.summary-open .simpleflow{display:none}
+.sshead{display:flex;align-items:center;padding:6px 0 2px}
+.ssback{font-size:13px}
+.sstitle{margin:6px 0 12px;font-size:17px;font-weight:600;letter-spacing:-.01em;color:var(--ink)}
+.ssscore{display:flex;align-items:center;gap:12px;padding:12px;border-radius:12px;background:#f2f2f5}
+.ssbadge{flex:none;display:flex;align-items:baseline;justify-content:center;gap:2px;min-width:64px;height:56px;padding:0 8px;border-radius:12px;background:#fff;color:var(--ink)}
+.ssbadge span{font-size:28px;font-weight:600;line-height:56px;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.ssbadge small{font-size:11px;color:var(--muted)}
+.ssbadge[data-tone="good"] span{color:#1d7a38}
+.ssbadge[data-tone="warn"] span{color:#a35f0a}
+.ssbadge[data-tone="bad"] span{color:#c4312f}
+.ssverdict{font-size:14px;font-weight:600;color:var(--ink)}
+.ssmeta{margin-top:2px;font-size:12px;color:var(--muted);line-height:1.4;white-space:pre-line}
+.sssec{padding:14px 0 4px}
+.sssec h3{margin:0 0 6px;font-size:12px;font-weight:600;color:var(--muted)}
+.sslist{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
+.sslist li{position:relative;padding:4px 0 4px 18px;font-size:13px;line-height:1.35;color:var(--ink)}
+.sslist li::before{content:"";position:absolute;left:4px;top:10px;width:7px;height:7px;border-radius:50%}
+.ssgood li::before{background:#34c759}
+.ssbad li::before{background:#e5484d}
+.sslist li.ssnone{color:var(--muted);padding-left:0}
+.sslist li.ssnone::before{display:none}
+.sslist button{display:block;width:100%;text-align:left;border:0;background:none;padding:0;font:inherit;color:inherit;cursor:pointer;border-radius:6px}
+.sslist button:hover{color:var(--blue)}
+.sschk{display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:8px;font-size:13px;padding:4px 0;cursor:pointer;color:var(--ink)}
+.sschk input{margin:0;width:15px;height:15px;accent-color:var(--blue)}
+.ssexport{margin-top:14px}
+.sfsummarylink{margin-top:8px;text-align:center}
+.sfsummarylink[hidden]{display:none}
+.layerlegend{position:absolute;left:12px;bottom:58px;display:flex;align-items:center;gap:7px;padding:4px 10px;border-radius:999px;background:rgba(255,255,255,.84);backdrop-filter:saturate(180%) blur(14px);box-shadow:0 1px 4px rgba(0,0,0,.08);font-size:11px;color:#3a3a3e;pointer-events:none;z-index:6}
+.layerlegend[hidden]{display:none}
+.layerlegendbar{display:inline-block;width:84px;height:7px;border-radius:4px;background:linear-gradient(90deg,#e5484d 0%,#f08a3c 45%,#f5a623 62%,#8fbf4a 80%,#2ea043 100%)}
+.viewpillbtn[aria-pressed="true"]{background:#e8f1fc;color:#0a5dc2}
+
+.sschk,.sschk input{flex:none}
+label.sschk{flex-direction:row;justify-content:flex-start;align-items:center;gap:8px;color:var(--ink);font-size:13px}
+.sslist button{color:var(--ink)}
+.ssbad li button::after{content:"  >";color:var(--muted);font-size:12px}
+@media (max-width:860px){.layerlegend{bottom:auto;top:96px;left:8px;font-size:11px}}

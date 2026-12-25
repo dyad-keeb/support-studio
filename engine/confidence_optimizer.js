@@ -133,6 +133,30 @@ function summarizeMc(mc, targetConfidence) {
   };
 }
 
+
+// Bottom footprint of a posed part within the first 0.35 mm: a dead-horizontal flat edge shows up as a
+// long, thin line (large major span, tiny minor span). Corner-first poses start at a small point.
+function bottomFootprint(pos) {
+  if (!pos || pos.length < 9) return { major: 0, minor: 0, edge: false };
+  let zMin = Infinity;
+  for (let i = 2; i < pos.length; i += 3) if (pos[i] < zMin) zMin = pos[i];
+  const xs = [], ys = [];
+  for (let i = 0; i + 2 < pos.length; i += 3) if (pos[i + 2] <= zMin + 0.35) { xs.push(pos[i]); ys.push(pos[i + 1]); }
+  const n = xs.length;
+  if (n < 2) return { major: 0, minor: 0, edge: false };
+  let mx = 0, my = 0;
+  for (let k = 0; k < n; k++) { mx += xs[k]; my += ys[k]; }
+  mx /= n; my /= n;
+  let vxx = 0, vyy = 0, vxy = 0;
+  for (let k = 0; k < n; k++) { const dx = xs[k] - mx, dy = ys[k] - my; vxx += dx * dx; vyy += dy * dy; vxy += dx * dy; }
+  vxx /= n; vyy /= n; vxy /= n;
+  const tr = vxx + vyy, disc = Math.sqrt(Math.max(0, (vxx - vyy) * (vxx - vyy) + 4 * vxy * vxy));
+  const major = Math.sqrt(12 * 0.5 * (tr + disc));
+  const minor = Math.sqrt(12 * Math.max(0, 0.5 * (tr - disc)));
+  const edge = major > 3.2 && minor < 1.6 && major / Math.max(minor, 0.3) > 3.0;
+  return { major, minor, edge };
+}
+
 function isBetterCandidate(a, b) {
   if (!b) return true;
   if (!a) return false;
@@ -153,6 +177,9 @@ function isBetterCandidate(a, b) {
   const mA = Number(a.mc?.marginDistribution?.p50 ?? 0);
   const mB = Number(b.mc?.marginDistribution?.p50 ?? 0);
   if (Math.abs(mA - mB) > 0.03) return mA > mB;
+  // Corner-first preference: when confidence is essentially tied, prefer the pose that does not
+  // start on a dead-horizontal flat edge line.
+  if (Boolean(a.edgeStart) !== Boolean(b.edgeStart)) return !a.edgeStart;
   // Tie-breaker: lower support volume
   const av = Number.isFinite(a.volumeMm3) && a.volumeMm3 > 0 ? a.volumeMm3 : 1e9;
   const bv = Number.isFinite(b.volumeMm3) && b.volumeMm3 > 0 ? b.volumeMm3 : 1e9;
@@ -400,7 +427,8 @@ export function optimizeToTargetConfidence(input = {}) {
     });
     const summary = summarizeMc(mc, targetConfidence);
     const volumeMm3 = Number(sup.stats?.volumeMm3 ?? sup.optimization?.finalVolumeMm3 ?? 0);
-    return { pose, topoOpts, sup, mc, summary, volumeMm3 };
+    const fp = bottomFootprint(posedPositions);
+    return { pose, topoOpts, sup, mc, summary, volumeMm3, edgeStart: fp.edge, bottomFootprint: fp };
   };
 
   const iterations = [];
@@ -464,12 +492,31 @@ export function optimizeToTargetConfidence(input = {}) {
       const p = cornerPlacementForOrientation(basePositions, origBounds, { rx: f.rx, ry: f.ry, rz: f.rz }, plateBounds, f.corner, 4.0);
       if (p) pool.push(p);
     }
+    // Corner-first compound tilts: add small secondary-axis tilts (+-3 to +-6 deg) next to the
+    // leading Auto-Pose candidates so a single-corner start is always screened.
+    for (const r of apRecs.slice(0, 2)) {
+      for (const d of [3, -3, 5, -5]) {
+        for (const axis of ["rx", "ry"]) {
+          const rot = { rx: r.rotationDeg.rx, ry: r.rotationDeg.ry, rz: r.rotationDeg.rz };
+          rot[axis] += d;
+          const p = cornerPlacementForOrientation(basePositions, origBounds, rot, plateBounds, r.posLabel || "front-left", 4.0);
+          if (p) { p.label = "Corner tilt " + rot.rx + "/" + rot.ry + "/" + rot.rz; pool.push(p); }
+        }
+      }
+    }
+
+    // Screen corner-first poses ahead of dead-horizontal edge starts when orientations are otherwise comparable.
+    const edgeOf = (cand) => bottomFootprint(transformPartPositions(basePositions, { rotationDeg: cand.rotationDeg, offsetMm: cand.offsetMm, absoluteZ: true })).edge;
+    const poolTagged = pool.map((cand, i) => ({ cand, i, edge: edgeOf(cand) }));
+    poolTagged.sort((a, b) => (a.edge === b.edge ? a.i - b.i : a.edge ? 1 : -1));
+    pool.length = 0;
+    for (const t of poolTagged) pool.push(t.cand);
 
     // Greedily pick K = 6 distinct basins separated by >= 25 deg in SO(3) orientation space
     for (const cand of pool) {
       const farEnough = distinctBasins.every((b) => orientationDistanceDeg(b.rotationDeg, cand.rotationDeg) >= 25.0);
       if (farEnough) distinctBasins.push(cand);
-      if (distinctBasins.length >= 6) break;
+      if (distinctBasins.length >= 8) break;
     }
     if (!distinctBasins.length && ap.baseline) {
       distinctBasins.push({
@@ -490,7 +537,7 @@ export function optimizeToTargetConfidence(input = {}) {
   }
 
   // ---------------------------------------------------------------- Stage 2: Supported Multi-Basin Screening
-  const screenCount = allowOrientationChange ? Math.min(4, distinctBasins.length) : 1;
+  const screenCount = allowOrientationChange ? Math.min(6, distinctBasins.length) : 1;
   const screened = [];
   for (let bi = 0; bi < screenCount; bi++) {
     const basin = distinctBasins[bi];
