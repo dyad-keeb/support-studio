@@ -153,6 +153,14 @@ try {
   const distinct = new Set(pcts).size;
   console.log('progress log: ' + log.map((l) => l.p + '% ' + l.s).join(' || '));
   check('solve_completed', Boolean(end && end.solved), end ? end.s : 'timeout');
+  const sumOpen = await page.evaluate(() => ({
+    open: window.SupportStudio.solveSummary.open,
+    stl: (() => { const e = document.getElementById('ssExportStlBtn'); return Boolean(e && e.offsetParent !== null); })(),
+    tmf: (() => { const e = document.getElementById('ssExport3mfBtn'); return Boolean(e && e.offsetParent !== null); })(),
+  }));
+  check('summary_auto_opens_after_solve', sumOpen.open && sumOpen.stl && sumOpen.tmf, JSON.stringify(sumOpen));
+  await page.evaluate(() => { const b = document.getElementById('ssBackBtn'); if (b && b.offsetParent) b.click(); });
+  await page.waitForTimeout(300);
   check('progress_updates_live_and_monotonic', distinct >= 4 && monotonic && pcts[pcts.length - 1] === 100, 'distinct ' + distinct + ', monotonic ' + monotonic + ', last ' + pcts[pcts.length - 1]);
   check('status_messages_change_during_solve', new Set(log.map((l) => l.s)).size >= 3, [...new Set(log.map((l) => l.s))].join(' | '));
   const passesSeen = log.some((l) => /Pass \d+\/4/.test(l.s));

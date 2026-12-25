@@ -134,14 +134,15 @@ function summarizeMc(mc, targetConfidence) {
 }
 
 
-// Bottom footprint of a posed part within the first 0.35 mm: a dead-horizontal flat edge shows up as a
-// long, thin line (large major span, tiny minor span). Corner-first poses start at a small point.
+// Bottom footprint of a posed part within the first 0.20 mm: a dead-horizontal flat edge shows up as a
+// long, thin line (large major span, tiny minor span), a flat face as a large patch in both directions.
+// Corner-first poses start at a small point.
 function bottomFootprint(pos) {
   if (!pos || pos.length < 9) return { major: 0, minor: 0, edge: false };
   let zMin = Infinity;
   for (let i = 2; i < pos.length; i += 3) if (pos[i] < zMin) zMin = pos[i];
   const xs = [], ys = [];
-  for (let i = 0; i + 2 < pos.length; i += 3) if (pos[i + 2] <= zMin + 0.35) { xs.push(pos[i]); ys.push(pos[i + 1]); }
+  for (let i = 0; i + 2 < pos.length; i += 3) if (pos[i + 2] <= zMin + 0.20) { xs.push(pos[i]); ys.push(pos[i + 1]); }
   const n = xs.length;
   if (n < 2) return { major: 0, minor: 0, edge: false };
   let mx = 0, my = 0;
@@ -154,12 +155,31 @@ function bottomFootprint(pos) {
   const major = Math.sqrt(12 * 0.5 * (tr + disc));
   const minor = Math.sqrt(12 * Math.max(0, 0.5 * (tr - disc)));
   const edge = major > 3.2 && minor < 1.6 && major / Math.max(minor, 0.3) > 3.0;
-  return { major, minor, edge };
+  // Flat face start: the first 0.20 mm already covers a large two-dimensional patch.
+  const face = !edge && major >= 6.0 && minor >= 3.0;
+  return { major, minor, edge, face, flat: edge || face };
 }
 
 function isBetterCandidate(a, b) {
   if (!b) return true;
   if (!a) return false;
+  // A flat start (flat face or horizontal edge line) may only beat a corner-first start when its
+  // weakest-band confidence is clearly higher (by more than 5 percentage points).
+  {
+    const aFlat = Boolean(a.edgeStart || a.faceStart), bFlat = Boolean(b.edgeStart || b.faceStart);
+    // While every candidate sits at about 0% weakest-band confidence, keep the plain ordering so
+    // reinforcement explores basins in the same order as before; the flat-start rule is applied
+    // to the final choice below.
+    const anyConfidence = Math.max(a.summary.minZProb, b.summary.minZProb) > 0.02;
+    if (aFlat !== bFlat && anyConfidence) {
+      const flat = aFlat ? a : b, corner = aFlat ? b : a;
+      const flatClearlyBetter = flat.summary.minZProb > corner.summary.minZProb + 0.05;
+      if (aFlat && !flatClearlyBetter) return false;
+      if (!aFlat && flatClearlyBetter) return false;
+      if (!aFlat && !flatClearlyBetter) return true;
+      // a is flat and clearly better: fall through to the usual comparison
+    }
+  }
   // 0% overall print survival must never outrank a candidate that actually completes prints
   if ((a.summary.overallProb > 0) !== (b.summary.overallProb > 0)) {
     return a.summary.overallProb > b.summary.overallProb;
@@ -178,8 +198,9 @@ function isBetterCandidate(a, b) {
   const mB = Number(b.mc?.marginDistribution?.p50 ?? 0);
   if (Math.abs(mA - mB) > 0.03) return mA > mB;
   // Corner-first preference: when confidence is essentially tied, prefer the pose that does not
-  // start on a dead-horizontal flat edge line.
+  // start on a dead-horizontal flat edge line or a flat face.
   if (Boolean(a.edgeStart) !== Boolean(b.edgeStart)) return !a.edgeStart;
+  if (Boolean(a.faceStart) !== Boolean(b.faceStart)) return !a.faceStart;
   // Tie-breaker: lower support volume
   const av = Number.isFinite(a.volumeMm3) && a.volumeMm3 > 0 ? a.volumeMm3 : 1e9;
   const bv = Number.isFinite(b.volumeMm3) && b.volumeMm3 > 0 ? b.volumeMm3 : 1e9;
@@ -428,12 +449,18 @@ export function optimizeToTargetConfidence(input = {}) {
     const summary = summarizeMc(mc, targetConfidence);
     const volumeMm3 = Number(sup.stats?.volumeMm3 ?? sup.optimization?.finalVolumeMm3 ?? 0);
     const fp = bottomFootprint(posedPositions);
-    return { pose, topoOpts, sup, mc, summary, volumeMm3, edgeStart: fp.edge, bottomFootprint: fp };
+    const out = { pose, topoOpts, sup, mc, summary, volumeMm3, edgeStart: fp.edge, faceStart: fp.face, bottomFootprint: fp };
+    evaluatedCandidates.push(out);
+    return out;
   };
 
   const iterations = [];
   let bestOverall = null;
+  const evaluatedCandidates = [];
   const distinctBasins = [];
+  let baseBasinCount = 0;
+  let extraBasinCount = 0;
+  let distant = [];
 
   // ---------------------------------------------------------------- Stage 1: Diverse Orientation Basin Discovery
   if (allowOrientationChange) {
@@ -492,31 +519,80 @@ export function optimizeToTargetConfidence(input = {}) {
       const p = cornerPlacementForOrientation(basePositions, origBounds, { rx: f.rx, ry: f.ry, rz: f.rz }, plateBounds, f.corner, 4.0);
       if (p) pool.push(p);
     }
-    // Corner-first compound tilts: add small secondary-axis tilts (+-3 to +-6 deg) next to the
-    // leading Auto-Pose candidates so a single-corner start is always screened.
+    // Greedily pick distinct basins separated by >= 25 deg in SO(3) orientation space, in the
+    // original pool order (same as before the corner-first change).
+    for (const cand of pool) {
+      const farEnough = distinctBasins.every((b) => orientationDistanceDeg(b.rotationDeg, cand.rotationDeg) >= 25.0);
+      if (farEnough) distinctBasins.push(cand);
+      if (distinctBasins.length >= 6) break;
+    }
+    baseBasinCount = distinctBasins.length;
+    // Corner-first compound tilts: add small secondary-axis tilts (+-3 and +-5 deg) next to the
+    // leading Auto-Pose candidates as extra basins, screened after the original basins so they
+    // never displace them. Only non-flat starts are added, at most 2.
+    const extras = [];
+    // Prior ordering: Stage 3 poses ranked by their score before the corner-first line penalty,
+    // deduplicated the same way Auto-Pose deduplicates recommendations. These extras restore the
+    // basins the earlier version screened when corner-first poses fill the recommendation list.
+    const priorRanked = (ap.evaluatedOrientations || []).filter((c) => !/^Corner /.test(String(c.label || ""))).slice().sort((x, y) => y.scoreBeforeCornerFirst - x.scoreBeforeCornerFirst);
+    const priorRecs = [];
+    for (const c of priorRanked) {
+      if (priorRecs.length >= 8) break;
+      const dup = priorRecs.some((r) =>
+        Math.abs(r.rotationDeg.rx - c.rotationDeg.rx) < 5 &&
+        Math.abs(r.rotationDeg.ry - c.rotationDeg.ry) < 5 &&
+        Math.abs(r.rotationDeg.rz - c.rotationDeg.rz) < 5 &&
+        Math.hypot(r.offsetMm.x - c.offsetMm.x, r.offsetMm.y - c.offsetMm.y) < 10);
+      if (!dup) priorRecs.push(c);
+    }
+    for (const r of priorRecs) {
+      extras.push({
+        label: r.label,
+        posLabel: r.posLabel || "off-center",
+        rotationDeg: { ...r.rotationDeg },
+        offsetMm: { ...r.offsetMm },
+      });
+    }
+    // Corner-first compound tilts: add small secondary-axis tilts (+-3 and +-5 deg) next to the
+    // leading Auto-Pose candidates as extra basins. Only non-flat starts are added.
     for (const r of apRecs.slice(0, 2)) {
       for (const d of [3, -3, 5, -5]) {
         for (const axis of ["rx", "ry"]) {
           const rot = { rx: r.rotationDeg.rx, ry: r.rotationDeg.ry, rz: r.rotationDeg.rz };
           rot[axis] += d;
           const p = cornerPlacementForOrientation(basePositions, origBounds, rot, plateBounds, r.posLabel || "front-left", 4.0);
-          if (p) { p.label = "Corner tilt " + rot.rx + "/" + rot.ry + "/" + rot.rz; pool.push(p); }
+          if (!p) continue;
+          const fp = bottomFootprint(transformPartPositions(basePositions, { rotationDeg: p.rotationDeg, offsetMm: p.offsetMm, absoluteZ: true }));
+          if (fp.flat) continue;
+          p.label = "Corner tilt " + rot.rx + "/" + rot.ry + "/" + rot.rz;
+          extras.push(p);
         }
       }
     }
-
-    // Screen corner-first poses ahead of dead-horizontal edge starts when orientations are otherwise comparable.
-    const edgeOf = (cand) => bottomFootprint(transformPartPositions(basePositions, { rotationDeg: cand.rotationDeg, offsetMm: cand.offsetMm, absoluteZ: true })).edge;
-    const poolTagged = pool.map((cand, i) => ({ cand, i, edge: edgeOf(cand) }));
-    poolTagged.sort((a, b) => (a.edge === b.edge ? a.i - b.i : a.edge ? 1 : -1));
-    pool.length = 0;
-    for (const t of poolTagged) pool.push(t.cand);
-
-    // Greedily pick K = 6 distinct basins separated by >= 25 deg in SO(3) orientation space
-    for (const cand of pool) {
-      const farEnough = distinctBasins.every((b) => orientationDistanceDeg(b.rotationDeg, cand.rotationDeg) >= 25.0);
-      if (farEnough) distinctBasins.push(cand);
-      if (distinctBasins.length >= 8) break;
+    // Distant orientation families from the Auto-Pose evaluation that the recommendation list
+    // (often filled by one corner family and its yaw copies) leaves out. They are screened in
+    // place of near-duplicate corner-tilt tweaks so genuinely different orientations get tested.
+    distant = [];
+    const distantPool = (ap.evaluatedOrientations || []).slice().sort((x, y) => (y.scoreBeforeCornerFirst ?? y.score ?? 0) - (x.scoreBeforeCornerFirst ?? x.score ?? 0));
+    for (const c of distantPool) {
+      if (distant.length >= 4) break;
+      if (!c.rotationDeg) continue;
+      const near = distinctBasins.concat(distant).some((b) => orientationDistanceDeg(b.rotationDeg, c.rotationDeg) < 20.0);
+      if (near) continue;
+      distant.push({
+        label: c.label || "Distant basin",
+        posLabel: c.posLabel || "front-left",
+        rotationDeg: { ...c.rotationDeg },
+        offsetMm: { ...c.offsetMm },
+        distantBasin: true,
+      });
+    }
+    for (const cand of extras) {
+      if (extraBasinCount >= 4) break;
+      const dup = distinctBasins.some((b) => orientationDistanceDeg(b.rotationDeg, cand.rotationDeg) < (String(cand.label || "").startsWith("Corner tilt") ? 3.0 : 25.0));
+      if (dup) continue;
+      distinctBasins.push(cand);
+      extraBasinCount++;
     }
     if (!distinctBasins.length && ap.baseline) {
       distinctBasins.push({
@@ -537,11 +613,47 @@ export function optimizeToTargetConfidence(input = {}) {
   }
 
   // ---------------------------------------------------------------- Stage 2: Supported Multi-Basin Screening
-  const screenCount = allowOrientationChange ? Math.min(6, distinctBasins.length) : 1;
+  // Screen the original first 4 basins, then the extra corner-tilt basins appended after them.
+  const screenIdx = [];
+  if (allowOrientationChange) {
+    for (let bi = 0; bi < Math.min(4, baseBasinCount); bi++) screenIdx.push(bi);
+    const screenedSoFar = () => screenIdx.map((i) => distinctBasins[i]);
+    const distantQueue = distant.slice();
+    for (let bi = baseBasinCount; bi < distinctBasins.length; bi++) {
+      const cand = distinctBasins[bi];
+      const nearDup = screenedSoFar().some((b) => orientationDistanceDeg(b.rotationDeg, cand.rotationDeg) < 20.0);
+      if (nearDup && distantQueue.length) {
+        // Swap a +/-3..5 deg tweak of an already screened family for a distant basin.
+        let pick = -1;
+        for (let q = 0; q < distantQueue.length; q++) {
+          if (screenedSoFar().every((b) => orientationDistanceDeg(b.rotationDeg, distantQueue[q].rotationDeg) >= 20.0)) { pick = q; break; }
+        }
+        if (pick >= 0) {
+          distinctBasins.push(distantQueue[pick]);
+          distantQueue.splice(pick, 1);
+          screenIdx.push(distinctBasins.length - 1);
+          continue;
+        }
+      }
+      screenIdx.push(bi);
+    }
+    // Reserve up to 2 more slots for distant basins that are still unscreened.
+    let reserved = 0;
+    while (distantQueue.length && reserved < 2) {
+      const d = distantQueue.shift();
+      if (screenedSoFar().every((b) => orientationDistanceDeg(b.rotationDeg, d.rotationDeg) >= 20.0)) {
+        distinctBasins.push(d);
+        screenIdx.push(distinctBasins.length - 1);
+        reserved++;
+      }
+    }
+  } else screenIdx.push(0);
+  const screenCount = screenIdx.length;
   const screened = [];
-  for (let bi = 0; bi < screenCount; bi++) {
+  for (let si = 0; si < screenCount; si++) {
+    const bi = screenIdx[si];
     const basin = distinctBasins[bi];
-    report(18 + Math.round((bi / Math.max(1, screenCount)) * 28), "Stage 2: screening orientation basin " + (bi + 1) + "/" + screenCount + " (" + basin.label + ")...");
+    report(18 + Math.round((si / Math.max(1, screenCount)) * 28), "Stage 2: screening orientation basin " + (si + 1) + "/" + screenCount + " (" + basin.label + ")...");
     const ev = evaluatePoseWithSupports(basin.keepCurrent ? null : basin, baseTopoOpts, screenTrials, seed + bi * 131, false);
     ev.basinIndex = bi;
     ev.basinLabel = basin.label;
@@ -720,6 +832,17 @@ export function optimizeToTargetConfidence(input = {}) {
     }
   }
 
+  // Final flat-start rule: a flat face or horizontal edge start only stays the winner when its
+  // weakest-band confidence beats every corner-first candidate by more than 5 points.
+  if (bestOverall && (bestOverall.edgeStart || bestOverall.faceStart)) {
+    let bestCorner = null;
+    for (const c of evaluatedCandidates) {
+      if (c.edgeStart || c.faceStart) continue;
+      if (!bestCorner || isBetterCandidate(c, bestCorner)) bestCorner = c;
+    }
+    if (bestCorner && !(bestOverall.summary.minZProb > bestCorner.summary.minZProb + 0.05)) bestOverall = bestCorner;
+  }
+
   // ---------------------------------------------------------------- Stage 4: Final High-Trial Verification + Slice Island Closure
   report(88, "Stage 4: running " + finalTrials + "-trial verification on winning solution...");
   let verifiedTopoOpts = { ...bestOverall.topoOpts };
@@ -767,6 +890,75 @@ export function optimizeToTargetConfidence(input = {}) {
     );
   }
   verified.basinLabel = bestOverall.basinLabel;
+  // Anti-rocking pass: when the verified winner is limited by hinge rocking, neck thickening does
+  // not help (rocking depends on the XY spread and load eccentricity of the attached contacts).
+  // Add stabilizer outrigger tips at or below each rocking band and keep the result only if the
+  // weakest-band confidence or the peel margin improves.
+  let antiRock = null;
+  if (supportEngine === "organized" && verified.summary && !verified.summary.targetMet) {
+    try {
+      const peelOf = (sup) => runPeelJob({
+        part: verifiedPartPos,
+        supports: sup.positions,
+        contacts: sup.peelContacts,
+        vat: vat || {},
+        resin: {},
+        options: { includeFields: false },
+      });
+      const peel0 = peelOf(verified.sup);
+      const rockLayers = (peel0.timeline || []).filter((l) => l.dominantMode === "hinge_rocking" || l.dominantMode === "hinge_rock" || (Number(l.rockingMargin) < 1.5 && Number(l.rockingMargin) <= Number(l.minMargin) + 0.05));
+      const worstIsRock = verified.summary.worstMode === "hinge_rocking" || verified.summary.worstMode === "hinge_rock";
+      if (rockLayers.length && worstIsRock) {
+        rockLayers.sort((a, b) => Number(a.rockingMargin) - Number(b.rockingMargin));
+        const bands = [];
+        for (const l of rockLayers) {
+          if (bands.length >= 3) break;
+          if (bands.some((b) => Math.abs(b.zMaxMm - l.zMm) < 6)) continue;
+          bands.push({ zMinMm: 0, zMaxMm: Number(l.zMm.toFixed(2)) });
+        }
+        const ev = evaluatePoseWithSupports(
+          bestOverall.pose,
+          { ...verifiedTopoOpts, antiRockBands: bands },
+          finalTrials,
+          seed + 7777,
+          true
+        );
+        const peel1 = peelOf(ev.sup);
+        const added = ev.sup?.stats?.antiRockOutriggers?.addedTips || 0;
+        const better = added > 0 && (
+          ev.summary.minZProb > verified.summary.minZProb + 0.005 ||
+          (ev.summary.minZProb >= verified.summary.minZProb - 0.005 && ev.summary.overallProb > verified.summary.overallProb + 0.005) ||
+          (ev.summary.minZProb >= verified.summary.minZProb - 0.005 && ev.summary.overallProb >= verified.summary.overallProb - 0.005 && Number(peel1.minMargin) > Number(peel0.minMargin) + 0.02)
+        );
+        antiRock = {
+          bands,
+          addedTips: added,
+          kept: better,
+          before: { minZPct: verified.summary.minZPct, overallPct: verified.summary.overallPct, minMargin: Number(Number(peel0.minMargin).toFixed(3)) },
+          after: { minZPct: ev.summary.minZPct, overallPct: ev.summary.overallPct, minMargin: Number(Number(peel1.minMargin).toFixed(3)) },
+        };
+        iterations.push({
+          step: iterations.length + 1,
+          stage: "anti_rock",
+          basinLabel: verified.basinLabel,
+          rotationDeg: bestOverall.pose ? bestOverall.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 },
+          overallPct: ev.summary.overallPct,
+          minZPct: ev.summary.minZPct,
+          worstZBand: ev.summary.worstZBand,
+          dominantMode: ev.summary.worstMode,
+          action: (better ? "Kept" : "Tried") + " anti-rocking outriggers (" + added + " stabilizer tips)",
+          supportVolumeMm3: Number(ev.volumeMm3.toFixed(0)),
+        });
+        if (better) {
+          ev.basinLabel = verified.basinLabel;
+          verified = ev;
+          verifiedTopoOpts = { ...verifiedTopoOpts, antiRockBands: bands };
+        }
+      }
+    } catch (e) {
+      antiRock = { error: String(e && e.message || e) };
+    }
+  }
 
   const targetAchieved = verified.summary.targetMet;
   const bottleneck = targetAchieved ? null : diagnoseBottleneck(verified, targetConfidence, cal);
@@ -801,6 +993,7 @@ export function optimizeToTargetConfidence(input = {}) {
       blades: verified.sup.blades || [],
       bladeAudit: verified.sup.bladeAudit || null,
       dimpleAudit: verified.sup.dimpleAudit || null,
+      touchupSnapshot: verified.sup.touchupSnapshot || null,
       mode: supportEngine,
     },
     monteCarlo: {
@@ -808,6 +1001,7 @@ export function optimizeToTargetConfidence(input = {}) {
       source: input.source || "local-workers",
     },
     summary: verified.summary,
+    antiRock,
     basinsExplored: screenCount,
     exploredOrientations: screened.map((s) => ({
       label: s.basinLabel,

@@ -701,8 +701,8 @@ body.studio:not(.simple-mode) .simpleflow{display:none}
 .sheetbody{display:contents}
 @media (max-width:860px){
   body.studio .side{display:flex;flex-direction:column;overflow:hidden;padding:0;height:var(--sheet-h,min(52dvh,520px));touch-action:auto}
-  body.studio .side .sheet-handle{display:flex;flex:none;align-items:center;justify-content:center;height:30px;touch-action:none;cursor:grab;user-select:none;-webkit-user-select:none;background:#fbfbfc;border-radius:16px 16px 0 0;position:relative;z-index:2}
-  body.studio .side .sheet-handle:focus-visible{outline:none}
+  body.studio .side .sheet-handle{display:flex;flex:none;align-items:center;justify-content:center;height:44px;touch-action:none;cursor:grab;user-select:none;-webkit-user-select:none;background:#fbfbfc;border-radius:16px 16px 0 0;position:relative;z-index:2}
+  body.studio .side .sheet-handle:focus-visible{outline:2px solid #0a5dc2;outline-offset:-4px;border-radius:16px 16px 0 0}
   body.studio .side .sheet-handle:focus-visible .sheet-pill{background:#8e8e93}
   .sheet-pill{display:block;width:36px;height:5px;border-radius:3px;background:#d2d2d7}
   body.studio .side.sheet-dragging .sheet-pill{background:#aeaeb2}
@@ -755,3 +755,18 @@ label.sschk{flex-direction:row;justify-content:flex-start;align-items:center;gap
 .sslist button{color:var(--ink)}
 .ssbad li button::after{content:"  >";color:var(--muted);font-size:12px}
 @media (max-width:860px){.layerlegend{bottom:auto;top:96px;left:8px;font-size:11px}}
+
+.ssstale{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 10px;font-size:12px;color:#8a5a00}
+.ssstale[hidden]{display:none}
+.layerlegend{gap:9px}
+@media (max-width:860px){#inspectorCloseBtn svg{transform:rotate(90deg)}}
+
+/* Pass 2 polish */
+.sshint{display:block;margin-top:2px;font-size:12px;color:var(--muted);line-height:1.35}
+.exporttoast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%) translateY(8px);padding:8px 14px;border-radius:10px;background:rgba(30,30,32,.88);color:#fff;font-size:13px;opacity:0;pointer-events:none;transition:opacity .18s ease,transform .18s ease;z-index:80}
+.exporttoast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+@media (max-width: 860px){
+  body.studio .optbar{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent)}
+  .layerlegend{font-size:11px}
+}
+.sshead{display:flex;justify-content:space-between;align-items:center}

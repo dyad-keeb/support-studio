@@ -792,6 +792,20 @@ function effectivePartWorldPositions(o) {
   return worldPositions(o);
 }
 
+function showExportToast(text) {
+  let t = document.getElementById('exportToast');
+  if (!t) {
+    t = document.createElement('div');
+    t.id = 'exportToast';
+    t.className = 'exporttoast';
+    t.setAttribute('role', 'status');
+    document.body.appendChild(t);
+  }
+  t.textContent = text;
+  t.classList.add('show');
+  clearTimeout(showExportToast.timer);
+  showExportToast.timer = setTimeout(() => t.classList.remove('show'), 2200);
+}
 function exportSTL() {
   const objs = state.objects.filter((o) => !(o.role === 'support' && !$('showSupports').checked));
   if (!objs.length) return null;
@@ -805,6 +819,7 @@ function exportSTL() {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = 'support_studio_export.stl';
+  showExportToast('STL exported');
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   return buf;
@@ -848,6 +863,7 @@ function export3MF() {
   if (!objects.length) return null;
   const out = build3MF(objects, { title: 'Support Studio plate' });
   downloadBytes(out.bytes, 'support_studio_plate.3mf', 'model/3mf');
+  showExportToast('3MF exported');
   return out;
 }
 
@@ -1033,6 +1049,7 @@ function stiffnessJumpBandsOf(res) {
 }
 function updateStiffnessJumpOverlay() {
   clearStiffnessJumpOverlay();
+  syncStiffnessJumpVisibility();
   const part = generated.part;
   if (!showStiffnessJumps || !generated.result || !part || !state.objects.includes(part)) return 0;
   if (generated.support && !state.objects.includes(generated.support)) return 0;
@@ -1219,6 +1236,7 @@ function applyTouchupResult(res, opts = {}) {
   state.generatedPeelContacts = res.peelContacts;
   if (supportUI && supportUI.setTouchupStatus && touchupSession) supportUI.setTouchupStatus(touchupStatusText(touchupSession));
   refreshTouchupMarkers();
+  try { markSummaryStale(); } catch (e) { /* not initialized */ }
   // During a brush stroke, skip list, slice, and readiness refreshes until the stroke ends.
   if (opts.light) { requestRender(); return; }
   refreshList();
@@ -1299,7 +1317,7 @@ supportUI = createSupportUI({
   onRunPeel: runPeelOnGenerated,
   getExportMeshes: exportMeshes,
   onDimplePreview: showDimpleMarkers,
-  onStiffnessJumpsToggle: (on) => { showStiffnessJumps = Boolean(on); updateStiffnessJumpOverlay(); requestRender(); },
+  onStiffnessJumpsToggle: (on) => { showStiffnessJumps = Boolean(on); updateStiffnessJumpOverlay(); syncStiffnessJumpVisibility(); requestRender(); },
   getCalibration: () => calibrationStore.get(),
   getReadiness: () => readinessSummary(),
   onTouchupMode: (mode) => { setTouchupMode(mode); syncToolFromTouchMode(mode); },
@@ -1446,7 +1464,7 @@ function toggleRole(id) {
   scheduleSave();
   requestRender();
 }
-$('fileIn').addEventListener('change', async (e) => { const fs = [...e.target.files]; try { if (fs.length) await loadFiles(fs, { triggerAutoRun: 'file' }); } finally { e.target.value = ''; } });
+$('fileIn').addEventListener('change', async (e) => { const fs = [...e.target.files]; try { if (fs.length) await loadFiles(fs, { triggerAutoRun: 'file', replaceExisting: true }); } finally { e.target.value = ''; } });
 $('sampleBtn').onclick = () => loadSample();
 $('exportBtn').onclick = () => exportSTL();
 $('clearBtn').onclick = () => clearAll();
@@ -1455,7 +1473,7 @@ $('dupBtn').onclick = () => { duplicateSelected(); scheduleSave(); };
 $('dropBtn').onclick = () => { for (const o of state.objects) dropToPlate(o); syncTransformInputs(); scheduleSlice(); scheduleSave(); };
 $('centerBtn').onclick = () => { const o = selected(); if (!o) return; centerOnPlate(o); syncTransformInputs(); scheduleSlice(); scheduleSave(); };
 $('resetBtn').onclick = () => { const o = selected(); if (!o) return; o.user = { rot: [0, 0, 0], offset: [0, 0, 0] }; applyTransform(o); syncTransformInputs(); scheduleSlice(); scheduleSave(); };
-for (const id of ['rotX', 'rotY', 'rotZ', 'posX', 'posY', 'posZ']) $(id).addEventListener('change', readTransformInputs);
+for (const id of ['rotX', 'rotY', 'rotZ', 'posX', 'posY', 'posZ']) $(id).addEventListener('change', () => { readTransformInputs(); try { markSummaryStale(); } catch (e) { /* not initialized */ } });
 $('layerH').addEventListener('change', () => { state.layerHeight = Math.max(0.01, parseFloat($('layerH').value) || 0.05); scheduleSlice(); scheduleSave(); });
 $('overhangAng').addEventListener('change', () => { state.overhangAngleDeg = Math.min(89, Math.max(1, parseFloat($('overhangAng').value) || 45)); scheduleSlice(); scheduleSave(); });
 $('showOverhang').onchange = () => { applyOverlay(); scheduleSave(); };
@@ -1470,7 +1488,7 @@ window.addEventListener('dragleave', (e) => { e.preventDefault(); if (--dragDept
 window.addEventListener('drop', (e) => {
   e.preventDefault(); dragDepth = 0; $('dropMsg').hidden = true;
   const files = [...(e.dataTransfer?.files || [])].filter((f) => /\.(stl|obj|3mf)$/i.test(f.name));
-  if (files.length) loadFiles(files, { triggerAutoRun: true });
+  if (files.length) loadFiles(files, { triggerAutoRun: true, replaceExisting: true });
 });
 
 // click to select in the viewport
@@ -2142,7 +2160,7 @@ async function runAutoWorkflow(partObj, runIdOverride = null) {
       visible: true,
       tone: ready ? 'done' : 'warn',
       title: ready ? 'Ready to print' : 'Auto workflow complete',
-      detail: 'Confidence ' + finalPct + '% | Peel ' + finalVerdict + ' | Support gate ' + finalGate + (islandsAbove > 0 ? ' | ' + islandsAbove + (islandsAbove === 1 ? ' island' : ' islands') : '') + healText,
+      detail: 'Confidence ' + finalPct + '% | Peel ' + finalVerdict + ' | Support gate ' + finalGate + ((() => { let n = islandsAbove; try { n = s4Uncovered().length; } catch (e) { /* keep slice count */ } return n > 0 ? ' | ' + n + (n === 1 ? ' island without support' : ' islands without support') : ''; })()) + healText,
       pct: 100,
       btnText: 'Dismiss',
     });
@@ -2430,6 +2448,7 @@ function applyTagsTo(o, tags) {
   scheduleSave();
 }
 function noteTagChange() {
+  try { markSummaryStale(); } catch (e) { /* not initialized */ }
   const o = tagTarget();
   if (!o) return;
   const now = tagsOf(o);
@@ -2555,7 +2574,10 @@ function inspectorOpen() { return !document.body.classList.contains('inspector-o
         clearSheetH();
         return;
       }
-      setSheetH(Math.max(H * 0.35, Math.min(H * 0.88, h)));
+      const snaps = [0.35, 0.52, 0.86].map((f) => f * H);
+      let best = snaps[0];
+      for (const sn of snaps) if (Math.abs(sn - h) < Math.abs(best - h)) best = sn;
+      setSheetH(Math.min(H * 0.88, best));
     };
     handle.addEventListener('pointerup', (e) => finish(e, false));
     handle.addEventListener('pointercancel', (e) => finish(e, true));
@@ -2563,10 +2585,12 @@ function inspectorOpen() { return !document.body.classList.contains('inspector-o
       if (!sheetMq.matches) return;
       const H = vh();
       const h = side.getBoundingClientRect().height;
-      if (e.key === 'ArrowUp') { setSheetH(Math.min(H * 0.88, h + H * 0.08)); e.preventDefault(); }
+      const snaps = [0.35, 0.52, 0.86].map((f) => f * H);
+      if (e.key === 'ArrowUp') { setSheetH(snaps.find((sn) => sn > h + 4) ?? snaps[2]); e.preventDefault(); }
       else if (e.key === 'ArrowDown') {
-        if (h - H * 0.08 < H * 0.3) { setInspectorOpen(false); clearSheetH(); }
-        else setSheetH(h - H * 0.08);
+        const lower = snaps.filter((sn) => sn < h - 4).pop();
+        if (lower === undefined) { setInspectorOpen(false); clearSheetH(); }
+        else setSheetH(lower);
         e.preventDefault();
       }
     });
@@ -3375,7 +3399,7 @@ function initViewportStage2() {
     c.dispatchEvent(new Event('change'));
   };
   $('showOverhang').addEventListener('change', () => { $('viewOverhangChk').checked = $('showOverhang').checked; });
-  $('viewJumpsChk').onchange = () => { showStiffnessJumps = $('viewJumpsChk').checked; updateStiffnessJumpOverlay(); requestRender(); };
+  $('viewJumpsChk').onchange = () => { showStiffnessJumps = $('viewJumpsChk').checked; updateStiffnessJumpOverlay(); syncStiffnessJumpVisibility(); requestRender(); };
 
   const menuBtn = $('viewMenuBtn');
   menuBtn.onclick = (e) => {
@@ -4479,7 +4503,19 @@ function flyToFeature(p, label) {
   const fromPos = camera.position.clone();
   const offset = fromPos.clone().sub(fromTarget);
   const dist = offset.length();
-  const want = Math.min(dist, 90);
+  let want = Math.min(dist, 90);
+  const fb = partsBoundsAll();
+  if (fb) {
+    const radius = 0.5 * Math.hypot(fb.max[0] - fb.min[0], fb.max[1] - fb.min[1], fb.max[2] - fb.min[2]);
+    const vf = camera.fov * Math.PI / 180;
+    const asp = Math.max(0.2, camera.aspect || 1);
+    const hf = 2 * Math.atan(Math.tan(vf / 2) * asp);
+    let fit = Math.max(radius / Math.tan(vf / 2), radius / Math.tan(hf / 2)) * 1.35;
+    if (window.matchMedia('(max-width: 860px)').matches) fit *= 1.15;
+    let far = 0;
+    for (const x of [fb.min[0], fb.max[0]]) for (const y of [fb.min[1], fb.max[1]]) for (const z of [fb.min[2], fb.max[2]]) far = Math.max(far, Math.hypot(x - p.x, y - p.y, z - p.z));
+    want = Math.max(fit, far * 1.45, Math.min(dist, fit * 1.6));
+  }
   const toPos = dest.clone().add(offset.normalize().multiplyScalar(Math.max(30, want)));
   const fromUp = camera.up.clone();
   const toUp = Math.abs(fromUp.z) < 0.5 ? new THREE.Vector3(0, 0, 1) : fromUp.clone();
@@ -4664,10 +4700,21 @@ function computePrintReadiness() {
   return { state: st, text, rows, count: review, fits, uncovered, margin, high, generated: gen };
 }
 
+let preSolveImport = false;
+let resetSimpleSolveExternal = null;
 function updateReadyChip() {
   const chip = $('readyChip');
   if (!chip) return;
   const r = computePrintReadiness();
+  // Before the first solve, a freshly imported model has no supports yet and auto-pose has not run,
+  // so do not flag it as needing action.
+  if (preSolveImport && !r.generated && r.state !== 'none') {
+    chip.dataset.state = 'ready';
+    $('readyChipText').textContent = 'Ready to solve';
+    const pop0 = $('readyPop');
+    if (pop0 && !pop0.hidden) renderReadyPop(r);
+    return;
+  }
   chip.dataset.state = r.state;
   $('readyChipText').textContent = r.text;
   const pop = $('readyPop');
@@ -5045,6 +5092,32 @@ function looksLikeOBJ(name, buf) {
     scheduleSlice();
     scheduleSave();
     if (opts && opts.triggerAutoRun && isAutoRunEnabled()) scheduleAutoWorkflow(loaded.find((o) => o.role === 'part') || loaded[0]);
+  };
+  const wrappedLoad = loadFiles;
+  let loadCountBefore = 0;
+  loadFiles = async function (files, opts) {
+    // Top-bar Open and drag and drop start a new plate: drop the old part and its generated supports.
+    if (opts && opts.replaceExisting && state.objects.length) {
+      try { clearAll(false); } catch (e) { /* ignore */ }
+      try { if (typeof resetSimpleSolveExternal === 'function') resetSimpleSolveExternal(); } catch (e) { /* not initialized */ }
+    }
+    loadCountBefore = state.objects.length;
+    const r = await wrappedLoad(files, opts);
+    // Any newly loaded model (top-bar Open, drag and drop, + Add models) clears the previous solve's Summary and overlays.
+    if (state.objects.length !== loadCountBefore || (opts && opts.replaceExisting)) {
+      try { if (typeof resetPostSolve === 'function') resetPostSolve(); } catch (e) { /* not initialized */ }
+      try { if (typeof resetSimpleSolveExternal === 'function') resetSimpleSolveExternal(); } catch (e) { /* not initialized */ }
+      // Fresh import: put the new model on the plate and frame it, so it is not small and off to one side.
+      try {
+        const parts = state.objects.filter((o) => o.role === 'part');
+        if (parts.length === 1) { dropToPlate(parts[0]); centerOnPlate(parts[0]); }
+        else for (const o of parts) dropToPlate(o);
+        if (parts.length) { defaultCamera(); fitView(); }
+        preSolveImport = true;
+        updateReadyChip();
+      } catch (e) { /* ignore */ }
+    }
+    return r;
   };
 }
 
@@ -5483,8 +5556,18 @@ const problemOverlayGroup = new THREE.Group();
 problemOverlayGroup.name = 'problemOverlay';
 problemOverlayGroup.visible = false;
 scene.add(problemOverlayGroup);
-problemOverlayGroup.add(stiffnessJumpGroup);
-const postSolve = { solved: false, summaryOpen: false, heatmapOn: false, problemsOn: false, profile: null, data: null };
+// Stiffness jumps stay on the scene root so their own View-menu toggle works pre-solve and with Problems off.
+if (stiffnessJumpGroup.parent !== scene) scene.add(stiffnessJumpGroup);
+function syncStiffnessJumpVisibility() {
+  stiffnessJumpGroup.visible = Boolean(showStiffnessJumps || (postSolve.solved && problemOverlayGroup.visible));
+}
+function markSummaryStale() {
+  if (!postSolve.solved || postSolve.stale) return;
+  postSolve.stale = true;
+  if (postSolve.summaryOpen) renderSolveSummary();
+  const st = $('ssStale'); if (st) st.hidden = false;
+}
+const postSolve = { solved: false, summaryOpen: false, heatmapOn: false, problemsOn: false, profile: null, data: null, overlaysShownOnce: false, heatManual: null, probManual: null, stale: false, targetPct: null, prevSolved: false };
 const supportHeatMat = supportMat.clone();
 supportHeatMat.vertexColors = true;
 supportHeatMat.color.set(0xffffff);
@@ -5511,11 +5594,20 @@ function buildLayerConfidenceProfile() {
   const cbz = mc && Array.isArray(mc.confidenceByZ) ? mc.confidenceByZ.filter((e) => e && Number.isFinite(e.zMm) && Number.isFinite(e.successProb)) : [];
   const peel = peelUI && peelUI.result;
   const tl = peel && Array.isArray(peel.timeline) ? peel.timeline.filter((t) => Number.isFinite(Number(t.zMm))) : [];
-  const marginProf = tl.map((t) => ({ zMm: Number(t.zMm), successProb: marginToProb(Number(t.minMargin)), margin: Number(t.minMargin) })).sort((a, b) => a.zMm - b.zMm);
+  const marginProf = tl.map((t) => ({ zMm: Number(t.zMm), successProb: marginToProb(Number(t.minMargin)), margin: Number(t.minMargin), mode: t.dominantMode })).sort((a, b) => a.zMm - b.zMm);
   if (cbz.length) {
     const sorted = cbz.slice().sort((a, b) => a.zMm - b.zMm);
     const informative = sorted.some((e) => e.successProb > 0.0005);
-    if (informative || !marginProf.length) return { source: 'monteCarlo', prof: sorted.map((e) => ({ zMm: e.zMm, successProb: Math.max(0, Math.min(1, e.successProb)), margin: e.meanMargin })) };
+    if (informative || !marginProf.length) {
+      // Use the peel timeline's minimum margin per layer (mean margin hides the weakest spot in a layer).
+      const nearMargin = (z) => {
+        if (!marginProf.length) return null;
+        let best = marginProf[0];
+        for (const m of marginProf) if (Math.abs(m.zMm - z) < Math.abs(best.zMm - z)) best = m;
+        return Math.abs(best.zMm - z) <= 1.0 ? best.margin : null;
+      };
+      return { source: 'monteCarlo', prof: sorted.map((e) => { const pm = nearMargin(e.zMm); return { zMm: e.zMm, successProb: Math.max(0, Math.min(1, e.successProb)), margin: pm !== null ? pm : e.meanMargin, mode: e.dominantMode }; }) };
+    }
     // Blend: keep MC ordering but let the margin curve show relative weakness.
     return { source: 'margin', prof: marginProf };
   }
@@ -5557,12 +5649,43 @@ function heatColor(p) {
   }
   return HEAT_STOPS[HEAT_STOPS.length - 1][1];
 }
+// Peel-margin color score: < 1.0x red, 1.0-3.0x orange to yellow-green, >= 3.0x green.
+function marginHeatScore(m) {
+  if (!Number.isFinite(m) || m >= 90) return 1;
+  if (m < 1) return Math.max(0, m) * 0.3;
+  if (m < 3) return 0.45 + ((m - 1) / 2) * 0.35;
+  return 0.9 + Math.min(1, (m - 3) / 1.5) * 0.1;
+}
+function layerMarginAt(prof, z) {
+  if (!prof || !prof.length) return null;
+  const val = (e) => (Number.isFinite(e.margin) ? e.margin : null);
+  if (z <= prof[0].zMm) return val(prof[0]);
+  const last = prof[prof.length - 1];
+  if (z >= last.zMm) return val(last);
+  for (let i = 1; i < prof.length; i++) {
+    if (z <= prof[i].zMm) {
+      const a = val(prof[i - 1]), b = val(prof[i]);
+      if (a === null) return b;
+      if (b === null) return a;
+      const t = prof[i].zMm > prof[i - 1].zMm ? (z - prof[i - 1].zMm) / (prof[i].zMm - prof[i - 1].zMm) : 0;
+      return a + (b - a) * t;
+    }
+  }
+  return val(last);
+}
+// Blend survival probability with peel margin, taking the more cautious of the two.
+function layerHeatValueAt(prof, z) {
+  const p = layerProbAt(prof, z);
+  const m = layerMarginAt(prof, z);
+  if (m === null) return p;
+  return Math.min(p, marginHeatScore(m));
+}
 function paintLayerHeat(o, col) {
   const prof = postSolve.profile && postSolve.profile.prof;
   const n = o.positions.length / 3;
   const wp = worldPositions(o);
   for (let v = 0; v < n; v++) {
-    const c = heatColor(layerProbAt(prof, wp[v * 3 + 2]));
+    const c = heatColor(layerHeatValueAt(prof, wp[v * 3 + 2]));
     col[v * 3] = c.r; col[v * 3 + 1] = c.g; col[v * 3 + 2] = c.b;
   }
 }
@@ -5596,8 +5719,9 @@ function layerHeatActive() { return Boolean(postSolve.heatmapOn && postSolve.pro
   };
 }
 
-function setLayerHeatmap(on) {
+function setLayerHeatmap(on, manual = false) {
   postSolve.heatmapOn = Boolean(on) && Boolean(postSolve.profile);
+  if (manual && postSolve.solved) postSolve.heatManual = Boolean(on);
   syncPostSolveToggles();
   applyOverlay();
 }
@@ -5627,7 +5751,8 @@ function weakLayerBands() {
   const step = prof.length > 1 ? Math.max(0.05, (prof[prof.length - 1].zMm - prof[0].zMm) / (prof.length - 1)) : 0.5;
   for (const e of weak) {
     if (cur && e.zMm - cur.zHi <= step * 1.6) { cur.zHi = e.zMm; cur.minP = Math.min(cur.minP, e.successProb); if (Number.isFinite(e.margin)) cur.minMargin = Math.min(cur.minMargin, e.margin); }
-    else { cur = { zLo: e.zMm, zHi: e.zMm, minP: e.successProb, minMargin: Number.isFinite(e.margin) ? e.margin : null }; bands.push(cur); }
+    else { cur = { zLo: e.zMm, zHi: e.zMm, minP: e.successProb, minMargin: Number.isFinite(e.margin) ? e.margin : null, mode: e.mode || null }; bands.push(cur); }
+    if (cur && e.successProb <= cur.minP + 1e-9 && e.mode) cur.mode = e.mode;
   }
   for (const b of bands) { b.zLo -= step * 0.5; b.zHi += step * 0.5; }
   bands.sort((a, b) => a.minP - b.minP);
@@ -5640,7 +5765,7 @@ function weakContacts() {
   const out = [];
   for (let k = 0; k < c.count; k++) {
     const m = Number(c.margin[k]);
-    if (Number.isFinite(m) && m < 2.0) out.push({ x: c.longMm[k], y: c.shortMm[k], z: c.zMm[k], margin: m });
+    if (Number.isFinite(m) && m < 3.0) out.push({ x: c.longMm[k], y: c.shortMm[k], z: c.zMm[k], margin: m });
   }
   out.sort((a, b) => a.margin - b.margin);
   return out;
@@ -5657,10 +5782,10 @@ function rebuildProblemOverlay() {
   for (const band of weakLayerBands()) {
     const h = Math.max(0.4, band.zHi - band.zLo);
     const color = band.minP < 0.4 ? 0xe5484d : 0xf5a623;
-    const slab = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, h), new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.13, depthWrite: false, side: THREE.DoubleSide }));
+    const slab = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, h), new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.06, depthWrite: false, side: THREE.DoubleSide }));
     slab.position.set(cx, cy, (band.zLo + band.zHi) / 2);
     slab.renderOrder = 3;
-    const edges = new THREE.LineSegments(new THREE.EdgesGeometry(slab.geometry), new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.7, depthWrite: false }));
+    const edges = new THREE.LineSegments(new THREE.EdgesGeometry(slab.geometry), new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.4, depthWrite: false }));
     slab.add(edges);
     slab.userData.kind = 'weakBand';
     problemOverlayGroup.add(slab);
@@ -5683,8 +5808,9 @@ function rebuildProblemOverlay() {
   if (wc.length) {
     const geo = new THREE.SphereGeometry(0.55, 10, 8);
     const mat = new THREE.MeshBasicMaterial({ color: 0xe5484d, transparent: true, opacity: 0.85, depthWrite: false });
+    const matAmber = new THREE.MeshBasicMaterial({ color: 0xf5a623, transparent: true, opacity: 0.85, depthWrite: false });
     for (const p of wc.slice(0, 80)) {
-      const s = new THREE.Mesh(geo, mat);
+      const s = new THREE.Mesh(geo, p.margin < 2.0 ? mat : matAmber);
       s.position.set(p.x, p.y, p.z);
       s.renderOrder = 4;
       s.userData.kind = 'weakContact';
@@ -5694,9 +5820,11 @@ function rebuildProblemOverlay() {
   updateStiffnessJumpOverlay();
   requestRender();
 }
-function setProblemOverlay(on) {
+function setProblemOverlay(on, manual = false) {
   postSolve.problemsOn = Boolean(on) && postSolve.solved;
+  if (manual && postSolve.solved) postSolve.probManual = Boolean(on);
   problemOverlayGroup.visible = postSolve.problemsOn;
+  syncStiffnessJumpVisibility();
   syncPostSolveToggles();
   requestRender();
 }
@@ -5712,11 +5840,25 @@ function syncPostSolveToggles() {
 }
 
 // ---- summary data
+function plainModeLabel(mode) {
+  const m = String(mode || '');
+  if (!m || m === 'none') return '';
+  if (m === 'neck_bending' || m === 'neck_buckle') return 'neck buckle';
+  if (m === 'hinge_rocking' || m === 'hinge_rock') return 'hinge rocking';
+  if (m === 'tip_tear') return 'tip pull';
+  if (m === 'tip_deflection') return 'tip deflection';
+  if (m === 'rim_peel_snap') return 'rim peel snap';
+  if (m === 'blade_line_force') return 'blade line force';
+  if (m === 'base_adhesion') return 'base adhesion';
+  if (m === 'unsupported_island') return 'unsupported island';
+  return m.replace(/_/g, ' ');
+}
 function fmtZ(z) { return (Math.round(z * 10) / 10).toFixed(1); }
 function computeSolveSummary() {
   const ready = readinessSummary();
   const sum = autoRunLastSummary || {};
-  const targetPct = Math.round((Number(document.querySelector('#mcHost [data-el="optTarget"]')?.value) || 0.9) * 100);
+  const liveTargetPct = Math.round((Number(document.querySelector('#mcHost [data-el="optTarget"]')?.value) || 0.9) * 100);
+  const targetPct = postSolve.stale && Number.isFinite(postSolve.targetPct) ? postSolve.targetPct : liveTargetPct;
   const mc = mcUI && mcUI.result;
   const confPct = Number.isFinite(sum.confidencePct) ? sum.confidencePct : Math.round(((mc && mc.successProbability) || 0) * 100);
   const peel = peelUI && peelUI.result;
@@ -5746,48 +5888,65 @@ function computeSolveSummary() {
   const good = [], bad = [];
   const c = s4PartCenter();
   if (fits) good.push({ text: 'Fits the build plate' });
-  else bad.push({ text: 'Does not fit build plate' + (ready && ready.clearanceIssues.length ? ' (' + ready.clearanceIssues[0] + ')' : '') });
+  else bad.push({ text: 'Does not fit build plate' + (ready && ready.clearanceIssues.length ? ' (' + ready.clearanceIssues[0] + ')' : ''), hint: 'Use Center or re-solve so auto-pose places it on the plate' });
   if (totalIsl === 0) good.push({ text: 'No unsupported islands' });
   else if (!uncovered.length) good.push({ text: 'All islands supported (' + totalIsl + '/' + totalIsl + ')' });
   else {
-    good.push({ text: (totalIsl - uncovered.length) + ' of ' + totalIsl + ' islands are supported' });
     const zs = [...new Set(uncovered.map((m) => fmtZ(m.z)))].slice(0, 3).map((z) => z + ' mm').join(', ') + (new Set(uncovered.map((m) => fmtZ(m.z))).size > 3 ? ' and higher' : '');
-    bad.push({ text: uncovered.length + (uncovered.length === 1 ? ' island has' : ' islands have') + ' no support, near ' + zs, at: { x: uncovered[0].x, y: uncovered[0].y, z: uncovered[0].z } });
+    bad.push({ text: (totalIsl - uncovered.length) + ' of ' + totalIsl + ' islands are supported, ' + uncovered.length + ' without support near ' + zs, hint: 'Use Add Support on the marked islands, or re-solve with Heavy density', at: { x: uncovered[0].x, y: uncovered[0].y, z: uncovered[0].z } });
   }
   if (minMargin !== null && minMargin !== undefined) {
     if (minMargin >= 3) good.push({ text: 'Peel margin is healthy (lowest ' + minMargin.toFixed(2) + 'x)' });
     else if (minMargin >= 2) good.push({ text: 'Peel margin stays above 2x (lowest ' + minMargin.toFixed(2) + 'x)' });
   }
-  if (passLayerPct !== null) {
+  if (passLayerPct !== null && confPct >= targetPct) {
     if (passLayerPct >= 90) good.push({ text: passLayerPct + '% of layers at 90% or higher confidence' });
   }
   for (const bnd of bands.slice().sort((a, b) => a.minP - b.minP).slice(0, 3)) {
     const zTxt = bnd.zHi - bnd.zLo < 0.6 ? 'Z ' + fmtZ((bnd.zLo + bnd.zHi) / 2) + ' mm' : 'Z ' + fmtZ(bnd.zLo) + '-' + fmtZ(bnd.zHi) + ' mm';
     const mTxt = bnd.minMargin !== null && Number.isFinite(bnd.minMargin) && bnd.minMargin < 90 ? ', ' + bnd.minMargin.toFixed(2) + 'x margin' : '';
-    bad.push({ text: 'Weak layers ' + zTxt.replace(/^Z /, 'around ').replace('-', ' to ') + ' (' + Math.round(bnd.minP * 100) + '% chance of holding' + mTxt.replace('x margin', 'x margin') + ')', at: { x: c.x, y: c.y, z: (bnd.zLo + bnd.zHi) / 2 } });
+    const modeTxt = plainModeLabel(bnd.mode);
+    const pctTxt = Math.round(bnd.minP * 100) + '% survival';
+    bad.push({ text: 'Weak layers ' + zTxt.replace(/^Z /, 'at ').replace(/(\d)-(?=-?\d)/, '$1 to ') + ': ' + pctTxt + (modeTxt ? ', ' + modeTxt : '') + mTxt, hint: 'Re-solve with more passes or Heavy density, or add supports in this band with Add Support', at: { x: c.x, y: c.y, z: (bnd.zLo + bnd.zHi) / 2 } });
   }
-  if (minMargin !== null && minMargin !== undefined && minMargin < 2 && !bands.length) {
+  if (minMargin !== null && minMargin !== undefined && minMargin < 3 && !bands.length) {
     const wz = peel && Number.isFinite(Number(peel.worstLayerZMm)) ? Number(peel.worstLayerZMm) : null;
     bad.push({ text: 'Low peel margin (min ' + minMargin.toFixed(2) + 'x)' + (wz !== null ? ' at Z ' + fmtZ(wz) + ' mm' : ''), at: wz !== null ? { x: c.x, y: c.y, z: wz } : null });
   }
   const wc = weakContacts();
-  if (wc.length) bad.push({ text: wc.length + (wc.length === 1 ? ' support contact is' : ' support contacts are') + ' weak (lowest ' + wc[0].margin.toFixed(2) + 'x margin)', at: { x: wc[0].x, y: wc[0].y, z: wc[0].z } });
-  if (jumps.length) {
-    const j = jumps[0];
-    bad.push({ text: jumps.length + (jumps.length === 1 ? ' sudden stiffness change' : ' sudden stiffness changes') + ' in the part', at: { x: c.x, y: c.y, z: Number.isFinite(j.zMidMm) ? j.zMidMm : (j.zLoMm + j.zHiMm) / 2 } });
-  } else if (generated.result) good.push({ text: 'No sudden stiffness changes' });
+  if (wc.length) {
+    const nLow = wc.filter((w) => w.margin < 2.0).length, nMid = wc.length - nLow;
+    const parts = [];
+    if (nLow) parts.push(nLow + ' below 2.0x');
+    if (nMid) parts.push(nMid + ' between 2.0x and 3.0x');
+    bad.push({ text: wc.length + (wc.length === 1 ? ' weak contact' : ' weak contacts') + ' below 3.0x margin (lowest ' + wc[0].margin.toFixed(2) + 'x)', hint: 'Re-solve with Heavy density or add nearby supports with Add Support', at: { x: wc[0].x, y: wc[0].y, z: wc[0].z } });
+  }
+  const jumpZ = (j) => Number.isFinite(j.zMidMm) ? j.zMidMm : (j.zLoMm + j.zHiMm) / 2;
+  const jumpsInWeak = jumps.filter((j) => bands.some((b) => jumpZ(j) >= b.zLo - 1 && jumpZ(j) <= b.zHi + 1));
+  if (jumpsInWeak.length) {
+    const j = jumpsInWeak[0];
+    bad.push({ text: jumpsInWeak.length + (jumpsInWeak.length === 1 ? ' sharp change in cross-section' : ' sharp changes in cross-section') + ' inside a weak layer band', hint: 'Check the supports around this height, or re-solve with more passes', at: { x: c.x, y: c.y, z: jumpZ(j) } });
+  } else if (jumps.length) {
+    good.push({ text: jumps.length + (jumps.length === 1 ? ' sharp change in cross-section' : ' sharp changes in cross-section') + ' in the part, away from weak layers' });
+  } else if (generated.result) good.push({ text: 'No sharp changes in cross-section' });
   if (confPct >= targetPct) good.push({ text: 'Confidence ' + confPct + '% meets ' + targetPct + '% target' });
-  else bad.push({ text: 'Confidence ' + confPct + '% below ' + targetPct + '% target' });
+  else bad.push({ text: 'Confidence ' + confPct + '% below ' + targetPct + '% target', hint: 'Re-solve with more passes, or try Heavy density' });
   const gate = sum.gateVerdict || (generated.result && generated.result.gate && generated.result.gate.verdict);
-  if (gate === 'STOP') bad.push({ text: 'Support check did not pass' });
+  if (gate === 'STOP') {
+    const g = generated.result && generated.result.gate;
+    const fails = g && Array.isArray(g.checks) ? g.checks.filter((k) => k.status === 'STOP').map((k) => String(k.detail || k.id || '').replace(/\(s\)/g, 's')) : [];
+    bad.push({ text: 'Support check did not pass' + (fails.length ? ': ' + fails.slice(0, 2).join('; ') : ''), hint: 'Re-solve, or fix the flagged supports with the touch-up tools' });
+  }
   else if (gate) if (String(gate).toUpperCase() === 'PASS') good.push({ text: 'Support check passed' });
 
   let verdict, tone;
-  if (sum.ready && score >= 75 && !bad.length) { verdict = 'Ready to print'; tone = 'good'; }
-  else if (score >= 80 && confPct >= targetPct) { verdict = 'Ready to print'; tone = 'good'; }
+  const stop = gate === 'STOP' || sum.peelVerdict === 'STOP';
+  const clean = !bad.length && uncovered.length === 0 && !stop;
+  if (clean && confPct >= targetPct && ((sum.ready && score >= 75) || score >= 80)) { verdict = 'Ready to print'; tone = 'good'; }
   else if (score >= 50) { verdict = 'Review recommended'; tone = 'warn'; }
   else { verdict = 'Needs work'; tone = 'bad'; }
-  return { score, verdict, tone, confPct, targetPct, tips, good, bad, minMargin, uncovered: uncovered.length, totalIsl, jumps: jumps.length, fits };
+  const weakestPct = prof.length ? Math.round(Math.min(...prof.map((e) => e.successProb)) * 100) : null;
+  return { score, verdict, tone, confPct, weakestPct, targetPct, tips, good, bad, minMargin, uncovered: uncovered.length, totalIsl, jumps: jumps.length, fits, stale: postSolve.stale };
 }
 function renderSolveSummary() {
   const d = computeSolveSummary();
@@ -5795,9 +5954,12 @@ function renderSolveSummary() {
   $('ssScoreNum').textContent = String(d.score);
   $('ssScoreBadge').dataset.tone = d.tone;
   $('ssVerdict').textContent = d.verdict;
-  $('ssMeta').textContent = 'Print confidence ' + d.confPct + '%' + (d.tips !== null ? '\n' + d.tips + ' support tips' : '');
+  const weakestTxt = Number.isFinite(d.weakestPct) ? 'Weakest layer ' + d.weakestPct + '%' : '';
+  $('ssMeta').textContent = 'Print confidence ' + d.confPct + '%' + (weakestTxt ? ' | ' + weakestTxt : '') + (d.tips !== null ? '\n' + d.tips + ' support tips' : '');
   $('ssGood').innerHTML = d.good.length ? d.good.map((g) => '<li>' + escapeHtml(g.text) + '</li>').join('') : '<li class="ssnone">Nothing stood out.</li>';
-  $('ssBad').innerHTML = d.bad.length ? d.bad.map((b, i) => '<li>' + (b.at ? '<button type="button" data-ssbad="' + i + '">' + escapeHtml(b.text) + '</button>' : escapeHtml(b.text)) + '</li>').join('') : '<li class="ssnone">No issues flagged.</li>';
+  $('ssBad').innerHTML = d.bad.length ? d.bad.map((b, i) => '<li>' + (b.at ? '<button type="button" data-ssbad="' + i + '">' + escapeHtml(b.text) + '</button>' : escapeHtml(b.text)) + (b.hint ? '<span class="sshint">' + escapeHtml(b.hint) + '</span>' : '') + '</li>').join('') : '<li class="ssnone">No issues flagged.</li>';
+  const st = $('ssStale');
+  if (st) st.hidden = !postSolve.stale;
   syncPostSolveToggles();
   return d;
 }
@@ -5815,21 +5977,72 @@ function showSolveSummary(open) {
 function onSolveFinished() {
   if (!generated.support || !state.objects.includes(generated.support)) return;
   postSolve.solved = true;
+  postSolve.stale = false;
+  preSolveImport = false;
+  postSolve.targetPct = Math.round((Number(document.querySelector('#mcHost [data-el="optTarget"]')?.value) || 0.9) * 100);
   postSolve.profile = buildLayerConfidenceProfile();
-  postSolve.heatmapOn = Boolean(postSolve.profile);
-  postSolve.problemsOn = true;
+  if (!postSolve.overlaysShownOnce) {
+    postSolve.heatmapOn = Boolean(postSolve.profile);
+    postSolve.problemsOn = true;
+    postSolve.overlaysShownOnce = true;
+  } else {
+    postSolve.heatmapOn = postSolve.heatManual === null ? Boolean(postSolve.profile) : (postSolve.heatManual && Boolean(postSolve.profile));
+    postSolve.problemsOn = postSolve.probManual === null ? true : postSolve.probManual;
+  }
   rebuildProblemOverlay();
-  problemOverlayGroup.visible = true;
+  problemOverlayGroup.visible = postSolve.problemsOn;
+  syncStiffnessJumpVisibility();
   applyOverlay();
   syncPostSolveToggles();
   showSolveSummary(true);
+  try { framePostSolveView(); } catch (e) { console.error(e); }
+  // The mobile sheet animates to its final height after the Summary opens; frame again once it settles.
+  setTimeout(() => { try { if (postSolve.solved) framePostSolveView(); } catch (e) { /* ignore */ } }, 320);
 }
+// Frame all parts and supports after a solve. On mobile the bottom sheet covers the lower part of the
+// canvas, so fit to the visible strip above the sheet and shift the view up into it.
+function framePostSolveView() {
+  const b = partsBoundsAll();
+  if (!b) return;
+  camTween = null;
+  const center = new THREE.Vector3((b.min[0] + b.max[0]) / 2, (b.min[1] + b.max[1]) / 2, (b.min[2] + b.max[2]) / 2);
+  const radius = Math.max(2, 0.5 * Math.hypot(b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]));
+  const dir = camera.position.clone().sub(controls.target);
+  if (dir.lengthSq() < 1e-8) dir.set(-190, -300, 188);
+  dir.normalize();
+  const w = viewport.clientWidth, h = viewport.clientHeight;
+  const mobile = window.matchMedia('(max-width: 860px)').matches;
+  let sheet = 0;
+  if (mobile && inspectorOpen()) { const side = document.querySelector('.panel.side'); if (side) sheet = Math.min(h * 0.8, side.getBoundingClientRect().height); }
+  const visH = Math.max(h * 0.2, h - sheet);
+  const vfov = perspCamera.fov * DEG;
+  const aspect = w / Math.max(1, h);
+  const hfov = 2 * Math.atan(Math.tan(vfov / 2) * aspect);
+  const visVfov = 2 * Math.atan(Math.tan(vfov / 2) * (visH / Math.max(1, h)));
+  const dist = radius / Math.sin(Math.min(visVfov, hfov) / 2) * 1.12;
+  controls.target.copy(center);
+  camera.position.copy(center).add(dir.multiplyScalar(dist));
+  if (sheet > 0) camera.setViewOffset(w, h, 0, sheet / 2, w, h);
+  else if (camera.view && camera.view.enabled) camera.clearViewOffset();
+  camera.updateProjectionMatrix();
+  if (orthoOn && typeof syncOrthoFrustum === 'function') syncOrthoFrustum();
+  controls.update();
+  updateViewCube();
+  requestRender();
+}
+
 function resetPostSolve() {
   postSolve.solved = false;
+  postSolve.overlaysShownOnce = false;
+  postSolve.heatManual = null;
+  postSolve.probManual = null;
+  postSolve.stale = false;
+  if (camera.view && camera.view.enabled) { camera.clearViewOffset(); camera.updateProjectionMatrix(); }
   postSolve.profile = null;
   postSolve.heatmapOn = false;
   postSolve.problemsOn = false;
   problemOverlayGroup.visible = false;
+  syncStiffnessJumpVisibility();
   clearProblemMarkers();
   showSolveSummary(false);
   syncPostSolveToggles();
@@ -5841,10 +6054,24 @@ function initSolveSummary() {
   $('sfViewSummaryBtn').addEventListener('click', () => showSolveSummary(true));
   $('ssExportStlBtn').addEventListener('click', () => exportSTL());
   $('ssExport3mfBtn').addEventListener('click', () => export3MF());
-  $('heatmapToggleBtn').addEventListener('click', () => setLayerHeatmap(!postSolve.heatmapOn));
-  $('problemsToggleBtn').addEventListener('click', () => setProblemOverlay(!postSolve.problemsOn));
-  $('ssHeatChk').addEventListener('change', (e) => setLayerHeatmap(e.target.checked));
-  $('ssProbChk').addEventListener('change', (e) => setProblemOverlay(e.target.checked));
+  $('heatmapToggleBtn').addEventListener('click', () => setLayerHeatmap(!postSolve.heatmapOn, true));
+  $('problemsToggleBtn').addEventListener('click', () => setProblemOverlay(!postSolve.problemsOn, true));
+  $('ssHeatChk').addEventListener('change', (e) => setLayerHeatmap(e.target.checked, true));
+  $('ssProbChk').addEventListener('change', (e) => setProblemOverlay(e.target.checked, true));
+  const rbMain = $('ssResolveMainBtn');
+  if (rbMain) rbMain.addEventListener('click', () => { const b = $('sfSolveBtn'); showSolveSummary(false); if (b && !b.disabled) b.click(); });
+  const rb = $('ssResolveBtn');
+  if (rb) rb.addEventListener('click', () => { const b = $('sfSolveBtn'); showSolveSummary(false); if (b && !b.disabled) b.click(); });
+  const staleSel = '#sfPasses, #sfConfidence, #sfDensity, #mcHost [data-el="optTarget"], #mcHost [data-el="optPasses"], #supportHost [data-el="tipSpacing"]';
+  const markStale = (e) => {
+    const t = e.target;
+    if (!t || !t.matches || !t.matches(staleSel) || !postSolve.solved || postSolve.stale) return;
+    postSolve.stale = true;
+    if (postSolve.summaryOpen) renderSolveSummary();
+    const st = $('ssStale'); if (st) st.hidden = false;
+  };
+  document.addEventListener('input', markStale);
+  document.addEventListener('change', markStale);
   $('ssBad').addEventListener('click', (e) => {
     const b = e.target.closest('[data-ssbad]');
     if (!b || !postSolve.data) return;
@@ -6074,7 +6301,16 @@ function initSimpleWorkflow() {
     cancelAutoRun(false);
     simpleSolved = false;
     $('sfExportRow').hidden = true;
+    try {
+      postSolve.prevSolved = Boolean(postSolve.solved);
+      // Hide the previous result while solving so View summary cannot open a stale Summary.
+      postSolve.solved = false;
+      showSolveSummary(false);
+      const link = $('sfSummaryLinkRow'); if (link) link.hidden = true;
+      syncPostSolveToggles();
+    } catch (e) { /* not initialized */ }
     setSimpleRunning(true);
+    if (window.matchMedia('(max-width: 860px)').matches) { try { $('sfProgress').scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (e) { /* ignore */ } }
     setSimpleProgress(2, 'running');
     setSimpleStatus('Starting solve...');
     const alive = () => myId === simpleSolveId;
@@ -6148,7 +6384,9 @@ function initSimpleWorkflow() {
       setSimpleProgress(100, ready ? 'done' : 'warn');
       const bits = ['Solved: ' + summary.confidencePct + '% confidence'];
       if (tips !== null) bits.push(tips + (tips === 1 ? ' tip' : ' tips'));
-      if (!ready) bits.push(summary.islandsAbovePlate > 0 ? summary.islandsAbovePlate + (summary.islandsAbovePlate === 1 ? ' island to review' : ' islands to review') : 'needs review');
+      let uncIsl = summary.islandsAbovePlate;
+      try { uncIsl = s4Uncovered().length; } catch (e) { /* keep slice count */ }
+      if (!ready) bits.push(uncIsl > 0 ? uncIsl + (uncIsl === 1 ? ' island to review' : ' islands to review') : 'needs review');
       setSimpleStatus(bits.join(', ') + '.');
       $('sfStatus').title = 'Peel ' + summary.peelVerdict + ', support gate ' + summary.gateVerdict + ', ' + secs + ' s';
       simpleSolved = true;
@@ -6167,6 +6405,7 @@ function initSimpleWorkflow() {
       if (alive()) setSimpleRunning(false);
     }
   }
+  resetSimpleSolveExternal = () => resetSimpleSolve();
   function cancelSimpleSolve() {
     simpleSolveId++;
     cancelAutoRun(true);
@@ -6174,6 +6413,16 @@ function initSimpleWorkflow() {
     setSimpleRunning(false);
     setSimpleProgress(0, 'idle');
     setSimpleStatus('Solve canceled.');
+    // If the previous supports are still in the scene, bring back the previous Summary.
+    try {
+      if (postSolve.prevSolved && generated.support && state.objects.includes(generated.support)) {
+        postSolve.solved = true;
+        simpleSolved = true;
+        $('sfExportRow').hidden = false;
+        syncPostSolveToggles();
+        const link = $('sfSummaryLinkRow'); if (link) link.hidden = false;
+      }
+    } catch (e) { /* not initialized */ }
   }
   $('sfSolveBtn').addEventListener('click', () => runSimpleSolve());
   $('sfCancelBtn').addEventListener('click', () => cancelSimpleSolve());

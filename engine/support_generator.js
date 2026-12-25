@@ -1355,6 +1355,102 @@ function normalizeReinforceZBands(raw) {
   return out;
 }
 
+
+function normalizeAntiRockBands(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const b of raw) {
+    if (!b) continue;
+    const z1 = Number(b.zMaxMm ?? b.zMm);
+    if (!Number.isFinite(z1)) continue;
+    const z0 = Number.isFinite(Number(b.zMinMm)) ? Number(b.zMinMm) : 0;
+    out.push({
+      zMinMm: Math.min(z0, z1),
+      zMaxMm: Math.max(z0, z1),
+      dirX: Number.isFinite(Number(b.dirX)) ? Number(b.dirX) : null,
+      dirY: Number.isFinite(Number(b.dirY)) ? Number(b.dirY) : null,
+    });
+  }
+  return out;
+}
+
+/**
+ * Anti-rocking outriggers. Hinge rocking depends on the XY spread (rMin) and load eccentricity
+ * (dEcc) of the contacts attached at or below the failing layer, not on neck thickness. For each
+ * rocking band, add a few stabilizer tips on downward faces at or below the band, preferring the
+ * peel-eccentricity (tension) side and the direction that widens the narrow axis of the attached
+ * contact footprint. Cosmetic and no-touch faces are never used.
+ */
+function addAntiRockOutriggers(tips, candidates, bands, grid, opts) {
+  const report = { bands: bands.length, addedTips: 0, addedByBand: [] };
+  if (!bands.length || !Array.isArray(candidates) || !candidates.length) return report;
+  const pos = grid.positions;
+  for (const band of bands) {
+    const zTop = band.zMaxMm + 0.5;
+    const attached = tips.filter((t) => t.z <= zTop && t.z >= 1.0);
+    let added = 0;
+    if (attached.length >= 1) {
+      let cx = 0, cy = 0;
+      for (const t of attached) { cx += t.x; cy += t.y; }
+      cx /= attached.length; cy /= attached.length;
+      // Covariance of the attached footprint -> minor principal axis.
+      let cxx = 0, cyy = 0, cxy = 0;
+      for (const t of attached) { const dx = t.x - cx, dy = t.y - cy; cxx += dx * dx; cyy += dy * dy; cxy += dx * dy; }
+      const theta = 0.5 * Math.atan2(2 * cxy, cxx - cyy); // major axis angle
+      const minor = { x: -Math.sin(theta), y: Math.cos(theta) };
+      // Tension side: explicit direction if given, otherwise from the contact centroid toward the
+      // centroid of the part cross-section around the band (peel load acts over the printed area).
+      let tx = band.dirX, ty = band.dirY;
+      if (tx === null || ty === null || Math.hypot(tx, ty) < 1e-6) {
+        let sx = 0, sy = 0, n = 0;
+        const zA = band.zMaxMm - 6, zB = band.zMaxMm + 2;
+        for (let i = 0; i + 2 < pos.length; i += 3) {
+          const z = pos[i + 2];
+          if (z >= zA && z <= zB) { sx += pos[i]; sy += pos[i + 1]; n++; }
+        }
+        tx = n ? sx / n - cx : 0;
+        ty = n ? sy / n - cy : 0;
+      }
+      const tl = Math.hypot(tx, ty);
+      if (tl > 1e-6) { tx /= tl; ty /= tl; } else { tx = 0; ty = 0; }
+      const pool = candidates.filter((c) => c.mz <= zTop && c.mz >= 1.2 && c.tag !== CLASS_AESTHETIC && c.tag !== CLASS_NO_TOUCH);
+      const cap = 6;
+      const minSep = 3.0;
+      const chosen = [];
+      while (added < cap) {
+        let best = null, bestScore = -Infinity;
+        for (const c of pool) {
+          let tooClose = false;
+          for (const t of tips) {
+            if (Math.hypot(c.mx - t.x, c.my - t.y, (c.mz - t.z) * 0.7) < minSep) { tooClose = true; break; }
+          }
+          if (tooClose) continue;
+          const dx = c.mx - cx, dy = c.my - cy;
+          const alongMinor = Math.abs(dx * minor.x + dy * minor.y);
+          const tension = dx * tx + dy * ty;
+          // Distance from the nearest attached contact: rewards points that extend the footprint.
+          let near = Infinity;
+          for (const t of attached) near = Math.min(near, Math.hypot(c.mx - t.x, c.my - t.y));
+          for (const t of chosen) near = Math.min(near, Math.hypot(c.mx - t.x, c.my - t.y));
+          const score = 1.0 * alongMinor + 0.8 * Math.max(0, tension) + 0.35 * Math.min(near, 20) + (c.score || 0) * 0.05;
+          if (score > bestScore) { bestScore = score; best = c; }
+        }
+        if (!best) break;
+        const tp = makeTipObjLocal(tips.length, best, minSep, opts);
+        tp.antiRockOutrigger = true;
+        tp.zBandReinforced = true;
+        tips.push(tp);
+        chosen.push(tp);
+        attached.push(tp);
+        added++;
+      }
+    }
+    report.addedTips += added;
+    report.addedByBand.push(added);
+  }
+  return report;
+}
+
 function spacingForCandLocal(c, opts) {
   return c.tag === CLASS_CRITICAL_EDGE ? opts.criticalSpacingMm :
     c.tag === CLASS_AESTHETIC ? opts.aestheticSpacingMm :
@@ -1625,6 +1721,11 @@ export function generateSupports(partMesh, userOptions = {}) {
       zBandReinforcement.addedByBand.push(added);
     }
   }
+
+  // 1a-rock. Optional anti-rocking outriggers: stabilizer tips at or below a hinge-rocking band
+  // that widen the attached contact footprint and pull its centroid toward the peel load.
+  const antiRockBands = normalizeAntiRockBands(opts.antiRockBands);
+  const antiRockOutriggers = antiRockBands.length ? addAntiRockOutriggers(tips, reinforcementCandidates, antiRockBands, grid, opts) : null;
 
   // 1a-cosmetic. Strict cosmetic-face avoidance (aesthetic / no-touch), with a single minimal
   // light fallback only for a true island whose whole downward patch is cosmetic-tagged.
@@ -2935,6 +3036,7 @@ export function generateSupports(partMesh, userOptions = {}) {
       },
       candidateTipGrades: tipGradeCounts,
       zBandReinforcement: reinforceZBands.length ? zBandReinforcement : null,
+      antiRockOutriggers,
       sliceCount: sliceMeta ? sliceMeta.sliceCount : 0,
       sliceIslandCount: sliceMeta ? sliceMeta.islandComponentCount : 0,
       sliceOverhangTipCount: connectedTips.filter((t) => t.source === "slice_overhang").length,

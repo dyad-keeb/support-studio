@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Support Studio</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 16 16%27%3E%3Crect width=%2716%27 height=%2716%27 rx=%273%27 fill=%27%238a8f98%27/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
 <script type="importmap">
 { "imports": { "three": "./vendor/three/three.module.js" } }
@@ -160,7 +161,7 @@
   </nav>
 
     <aside class="panel side">
-    <div class="sheet-handle" id="sheetHandle" role="slider" tabindex="0" aria-label="Resize inspector" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" title="Drag to resize, drag down to close"><span class="sheet-pill"></span></div>
+    <div class="sheet-handle" id="sheetHandle" role="slider" tabindex="0" aria-label="Resize inspector" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="52" title="Drag to resize, drag down to close"><span class="sheet-pill"></span></div>
     <div class="sheetbody" id="sheetBody">
     <div class="insphead"><span>Inspector</span><button type="button" class="iconbtn sm" id="inspectorCloseBtn" title="Hide inspector (Tab)" aria-label="Hide inspector"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m8 5 5 5-5 5"/></svg></button></div>
     <div class="advbar" id="advBar"><label class="advchk"><input type="checkbox" id="advancedSettingsToggle"> Advanced settings</label></div>
@@ -186,8 +187,9 @@
       </section>
     </div>
     <div class="solvesummary" id="solveSummary" hidden>
-      <div class="sshead"><button type="button" class="sflink ssback" id="ssBackBtn">&lt; Back to controls</button></div>
+      <div class="sshead"><button type="button" class="sflink ssback" id="ssBackBtn">&lt; Back to controls</button><button type="button" class="sflink ssresolve" id="ssResolveMainBtn">Re-solve</button></div>
       <h2 class="sstitle">Summary</h2>
+      <div class="ssstale" id="ssStale" hidden><span>Settings changed - solve again to update</span> <button type="button" class="sflink" id="ssResolveBtn">Re-solve</button></div>
       <div class="ssscore" id="ssScore">
         <div class="ssbadge" id="ssScoreBadge" data-tone="warn"><span id="ssScoreNum">-</span><small>/ 100</small></div>
         <div class="ssscoretext"><div class="ssverdict" id="ssVerdict">-</div><div class="ssmeta" id="ssMeta"></div></div>
@@ -342,7 +344,7 @@
         <button type="button" class="viewpillbtn postsolveonly" id="heatmapToggleBtn" aria-pressed="false" title="Layer confidence heatmap" hidden>Heatmap</button>
         <button type="button" class="viewpillbtn postsolveonly" id="problemsToggleBtn" aria-pressed="false" title="Problem overlay" hidden>Problems</button>
       </div>
-      <div class="layerlegend" id="layerLegend" hidden><span>Layer confidence: 0%</span><i class="layerlegendbar" aria-hidden="true"></i><span>100%</span></div>
+      <div class="layerlegend" id="layerLegend" hidden><span>Layer health (survival and margin): 0%</span><i class="layerlegendbar" aria-hidden="true"></i><span>100%</span></div>
       <div class="viewmenu" id="viewMenu" role="menu" aria-label="View" hidden>
         <div class="viewmenuhead">Supports</div>
         <div class="viewseg wide" id="supportVisSegMenu" role="group" aria-label="Support visibility">
