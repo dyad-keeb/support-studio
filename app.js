@@ -386,18 +386,231 @@ function worldMatrix(o) {
   const T1 = new THREE.Matrix4().makeTranslation(c.x, c.y, c.z);
   const T0 = new THREE.Matrix4().makeTranslation(-c.x, -c.y, -c.z);
   const Off = new THREE.Matrix4().makeTranslation(u.offset[0], u.offset[1], u.offset[2]);
-  return new THREE.Matrix4().multiply(Off).multiply(T1).multiply(R).multiply(S).multiply(T0).multiply(o.base);
+  const m = new THREE.Matrix4().multiply(Off).multiply(T1).multiply(R).multiply(S).multiply(T0).multiply(o.base);
+  // Supports carried along with their part (plate XY shift and yaw about Z) get that planar motion on the left.
+  if (o.follow) m.premultiply(o.follow);
+  return m;
 }
 
-function worldPositions(o) { return transformPositions(o.positions, worldMatrix(o).elements); }
+function worldPositions(o) {
+  if (o.followChunks && o.followChunks.length) return transformPositions(chunkFollowPositions(o), worldMatrix(o).elements);
+  return transformPositions(o.positions, worldMatrix(o).elements);
+}
+// Merged multi-part supports: each part's chunk rides that part's own planar motion.
+function chunkFollowPositions(o) {
+  const src = o.positions;
+  const out = src.slice();
+  for (const ch of o.followChunks) {
+    if (!ch.matrix || isIdentityMatrix(ch.matrix)) continue;
+    const end = Math.min(src.length, ch.start + ch.count);
+    const piece = transformPositions(src.subarray(ch.start, end), ch.matrix.elements);
+    out.set(piece, ch.start);
+  }
+  return out;
+}
+function refreshChunkGeometry(o) {
+  const pos = chunkFollowPositions(o);
+  const attr = o.mesh.geometry.getAttribute('position');
+  if (!attr || attr.array.length !== pos.length) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.computeVertexNormals();
+    o.mesh.geometry.dispose();
+    o.mesh.geometry = geo;
+    setBaseColors(o);
+  } else {
+    attr.array.set(pos);
+    attr.needsUpdate = true;
+    o.mesh.geometry.computeVertexNormals();
+    o.mesh.geometry.computeBoundingSphere();
+  }
+}
 
 function worldBounds(o) { return boundsOf(worldPositions(o)); }
 
+let syncingSupportFollow = false;
 function applyTransform(o) {
   o.mesh.matrixAutoUpdate = false;
   o.mesh.matrix.copy(worldMatrix(o));
   o.mesh.updateMatrixWorld(true);
   o.mesh.visible = objectShown(o);
+  // Every part pose change funnels through here, so supports follow the part in the same frame.
+  if (!syncingSupportFollow && o.role !== 'support' && typeof syncSupportFollow === 'function') syncSupportFollow();
+}
+
+// ---------------------------------------------------------------- supports follow their part
+// Generated (and imported) supports live in the plate frame they were built or placed in. When their part
+// slides in X/Y or yaws about Z, the same planar rigid motion is applied to the supports, so they stay
+// attached and their rafts stay on the plate. Lift (Z) and tilt are not followed: the supports stay on the
+// plate and the solve is marked out of date, as before. The motion is always recomputed from the anchor
+// pose recorded when the supports were built, never accumulated, so repeated moves and re-solves cannot
+// double-apply it.
+const supportFollow = { anchorPart: null, anchorMatrix: null, anchorQuat: null, anchorPivot: null };
+
+function recordSupportAnchor(part) {
+  if (!part) { supportFollow.anchorPart = null; supportFollow.anchorMatrix = null; supportFollow.anchorQuat = null; supportFollow.anchorPivot = null; return; }
+  supportFollow.anchorPart = part;
+  supportFollow.anchorMatrix = worldMatrix(part).clone();
+  supportFollow.anchorQuat = objectOrientationSafe(part);
+  supportFollow.anchorPivot = worldPivotSafe(part);
+}
+function objectOrientationSafe(o) {
+  try { return objectOrientation(o); } catch (e) { return new THREE.Quaternion(); }
+}
+function worldPivotSafe(o) {
+  return new THREE.Vector3(o.center.x + o.user.offset[0], o.center.y + o.user.offset[1], o.center.z + o.user.offset[2]);
+}
+// Twist of a rotation about the world Z axis (swing-twist decomposition).
+function twistAboutZ(q) {
+  const n = Math.hypot(q.z, q.w);
+  if (n < 1e-9) return new THREE.Quaternion();
+  return new THREE.Quaternion(0, 0, q.z / n, q.w / n);
+}
+// Planar motion that takes the anchor pose to the part's current pose: yaw about Z around the anchor
+// pivot, then the pivot's XY shift. Z shift is dropped so rafts stay on the plate.
+function planarFollowMatrix(part, anchorQuat, anchorPivot) {
+  const qNow = objectOrientationSafe(part);
+  const rel = qNow.clone().multiply(anchorQuat.clone().invert());
+  const twist = twistAboutZ(rel);
+  const pn = worldPivotSafe(part);
+  const m = new THREE.Matrix4().makeTranslation(pn.x, pn.y, anchorPivot.z);
+  m.multiply(new THREE.Matrix4().makeRotationFromQuaternion(twist));
+  m.multiply(new THREE.Matrix4().makeTranslation(-anchorPivot.x, -anchorPivot.y, -anchorPivot.z));
+  return m;
+}
+function isIdentityMatrix(m) {
+  if (!m) return true;
+  const e = m.elements, I = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  for (let i = 0; i < 16; i++) if (Math.abs(e[i] - I[i]) > 1e-9) return false;
+  return true;
+}
+function sameMatrix(a, b, tol = 1e-9) {
+  if (!a && !b) return true;
+  if (!a || !b) return isIdentityMatrix(a || b);
+  for (let i = 0; i < 16; i++) if (Math.abs(a.elements[i] - b.elements[i]) > tol) return false;
+  return true;
+}
+// Nearest part to a loose (imported) support, by XY bounds gap.
+function nearestPartFor(sup) {
+  const parts = state.objects.filter((o) => o.role !== 'support');
+  if (!parts.length) return null;
+  const sb = worldBounds(sup);
+  let best = null, bestD = Infinity;
+  for (const p of parts) {
+    const pb = worldBounds(p);
+    const dx = Math.max(0, pb.min[0] - sb.max[0], sb.min[0] - pb.max[0]);
+    const dy = Math.max(0, pb.min[1] - sb.max[1], sb.min[1] - pb.max[1]);
+    const d = Math.hypot(dx, dy);
+    if (d < bestD) { bestD = d; best = p; }
+  }
+  return best;
+}
+
+// A duplicated support keeps the placement it is shown at: bake its follow into the copy.
+function bakeFollowIntoCopy(src, copy) {
+  if (!src || !copy || !src.follow) return;
+  copy.follow = src.follow.clone();
+  const baked = worldPositions(copy);
+  copy.follow = null;
+  copy.positions = baked;
+  copy.base = new THREE.Matrix4();
+  copy.user = { rot: [0, 0, 0], offset: [0, 0, 0], scale: [1, 1, 1] };
+  const bb = boundsOf(baked);
+  copy.center = new THREE.Vector3((bb.min[0] + bb.max[0]) / 2, (bb.min[1] + bb.max[1]) / 2, (bb.min[2] + bb.max[2]) / 2);
+  copy.mesh.geometry.setAttribute('position', new THREE.BufferAttribute(baked.slice(), 3));
+  copy.mesh.geometry.computeVertexNormals();
+  copy.geomEdited = true;
+  copy.followOwner = null;
+}
+function bindLooseSupports() {
+  for (const s of state.objects) {
+    if (s.role !== 'support' || s.generated) continue;
+    if (s.followOwner && state.objects.includes(s.followOwner) && s.followOwner.role !== 'support') continue;
+    const owner = nearestPartFor(s);
+    s.followOwner = owner;
+    if (owner) {
+      s.anchorQuat = objectOrientationSafe(owner);
+      s.anchorPivot = worldPivotSafe(owner);
+      s.anchorMatrix = worldMatrix(owner).clone();
+    }
+  }
+}
+function setFollow(o, m) {
+  const next = m && !isIdentityMatrix(m) ? m : null;
+  if (sameMatrix(o.follow, next)) return false;
+  o.follow = next ? next.clone() : null;
+  return true;
+}
+function syncSupportFollow() {
+  if (syncingSupportFollow) return;
+  syncingSupportFollow = true;
+  try {
+    let changed = false;
+    const genSup = generated.support;
+    if (genSup && state.objects.includes(genSup) && genSup.followChunks && genSup.followChunks.length) {
+      let dirty = false;
+      for (const ch of genSup.followChunks) {
+        const owner = ch.part;
+        const m = owner && state.objects.includes(owner) && ch.anchorQuat ? planarFollowMatrix(owner, ch.anchorQuat, ch.anchorPivot) : null;
+        const next = m && !isIdentityMatrix(m) ? m : null;
+        if (!sameMatrix(ch.matrix, next)) { ch.matrix = next ? next.clone() : null; dirty = true; }
+      }
+      if (genSup.follow) { genSup.follow = null; dirty = true; }
+      // Always rewrite the displayed vertices from the canonical mesh so undo, touch-up, and re-slice
+      // cannot leave a chunk at its generation-frame coordinates.
+      refreshChunkGeometry(genSup);
+      if (dirty) changed = true;
+    } else if (genSup && state.objects.includes(genSup)) {
+      const part = generated.part;
+      let m = null;
+      if (part && state.objects.includes(part) && supportFollow.anchorPart === part && supportFollow.anchorQuat) {
+        m = planarFollowMatrix(part, supportFollow.anchorQuat, supportFollow.anchorPivot);
+      }
+      if (setFollow(genSup, m)) changed = true;
+    }
+    bindLooseSupports();
+    for (const s of state.objects) {
+      if (s.role !== 'support' || s.generated) continue;
+      const owner = s.followOwner;
+      const m = owner && s.anchorQuat ? planarFollowMatrix(owner, s.anchorQuat, s.anchorPivot) : null;
+      if (setFollow(s, m)) changed = true;
+    }
+    for (const s of state.objects) {
+      if (s.role !== 'support') continue;
+      s.mesh.matrixAutoUpdate = false;
+      s.mesh.matrix.copy(worldMatrix(s));
+      s.mesh.updateMatrixWorld(true);
+    }
+    syncFollowOverlays();
+    if (changed) requestRender();
+  } finally { syncingSupportFollow = false; }
+}
+// Overlay markers stored in the generation frame ride the same planar motion as the generated supports.
+function generatedFollowMatrix() {
+  const s = generated.support;
+  return s && state.objects.includes(s) && s.follow ? s.follow : null;
+}
+function applyGroupFollow(group, m) {
+  if (!group) return;
+  group.matrixAutoUpdate = false;
+  if (m) group.matrix.copy(m); else group.matrix.identity();
+  group.matrixWorldNeedsUpdate = true;
+  group.updateMatrixWorld(true);
+}
+function syncFollowOverlays() {
+  const m = generatedFollowMatrix();
+  applyGroupFollow(dimpleGroup, m);
+  for (const child of scene.children) if (child.name === 'peelHeatmapOverlay') applyGroupFollow(child, m);
+  try {
+   if (problemOverlayGroup) {
+    for (const c of problemOverlayGroup.children) {
+      if (c.userData.kind !== 'weakContact') continue;
+      if (!c.userData.basePos) c.userData.basePos = c.position.clone();
+      c.position.copy(c.userData.basePos);
+      if (m) c.position.applyMatrix4(m);
+    }
+   }
+  } catch (e) { /* overlay not initialized yet */ }
 }
 
 // Stage 2 view state lives below; these defaults apply until it is initialized.
@@ -557,6 +770,7 @@ function duplicateSelected() {
   const copy = addObject(o.name.replace(/\.stl$/i, '') + ' copy.stl', o.positions.slice(), { role: o.role, base: o.base, user: o.user, sourceKey: o.sourceKey });
   copy.source = o.source;
   if (o.faceTags) copy.faceTags = o.faceTags.slice();
+  bakeFollowIntoCopy(o, copy);
   copy.user.offset[0] += dx;
   applyTransform(copy);
   select(copy.id);
@@ -796,8 +1010,16 @@ function niceStep(v) {
 
 // ---------------------------------------------------------------- export
 function effectivePartWorldPositions(o) {
-  if (o.role === 'part' && generated.dimpledWorld && generated.part === o && generated.poseKey === poseKeyOf(o)) {
-    return generated.dimpledWorld;
+  if (o.role === 'part' && generated.dimpledWorld && generated.part === o) {
+    if (generated.poseKey === poseKeyOf(o)) return generated.dimpledWorld;
+    // Part slid or yawed since the solve: carry the carved dimples along with the same planar motion.
+    const m = generatedFollowMatrix();
+    if (m && supportFollow.anchorMatrix && supportFollow.anchorPart === o) {
+      const full = worldMatrix(o).clone().multiply(supportFollow.anchorMatrix.clone().invert());
+      let same = true;
+      for (let i = 0; i < 16; i++) if (Math.abs(full.elements[i] - m.elements[i]) > 1e-4) { same = false; break; }
+      if (same) return transformPositions(generated.dimpledWorld, m.elements);
+    }
   }
   return worldPositions(o);
 }
@@ -920,7 +1142,7 @@ async function saveNow() {
   const sources = {};
   const objects = state.objects.map((o) => {
     if (o.source && !sources[o.sourceKey]) sources[o.sourceKey] = o.source;
-    return { name: o.name, role: o.role, sourceKey: o.sourceKey, hasSource: !!o.source && !o.geomEdited, positions: o.source && !o.geomEdited ? null : o.positions.slice().buffer, base: Array.from(o.base.elements), user: o.user, geomEdited: Boolean(o.geomEdited) };
+    return { name: o.name, role: o.role, sourceKey: o.sourceKey, hasSource: !!o.source && !o.geomEdited, positions: o.source && !o.geomEdited ? null : (o.followChunks && o.followChunks.length ? chunkFollowPositions(o).buffer : o.positions.slice().buffer), base: Array.from(o.base.elements), user: o.user, geomEdited: Boolean(o.geomEdited), follow: o.follow ? Array.from(o.follow.elements) : null, chunkFollows: o.followChunks ? o.followChunks.map((ch) => ({ start: ch.start, count: ch.count, matrix: ch.matrix ? Array.from(ch.matrix.elements) : null })) : null };
   });
   const snap = {
     version: 1, savedAt: Date.now(), printerId: state.printer.id, layerHeight: state.layerHeight,
@@ -956,6 +1178,21 @@ async function restoreSession() {
       } else if (so.positions) positions = new Float32Array(so.positions);
       else continue;
       const o = addObject(so.name, positions, { role: so.role, base: new THREE.Matrix4().fromArray(so.base), user: so.user, sourceKey: so.sourceKey });
+      if (so.follow && so.follow.length === 16) {
+        // Bake the saved follow into the mesh so a reload shows the supports where they were, then track from there.
+        o.follow = new THREE.Matrix4().fromArray(so.follow);
+        const baked = worldPositions(o);
+        o.follow = null;
+        o.positions = baked;
+        o.base = new THREE.Matrix4();
+        o.user = { rot: [0, 0, 0], offset: [0, 0, 0], scale: [1, 1, 1] };
+        const bb = boundsOf(baked);
+        o.center = new THREE.Vector3((bb.min[0] + bb.max[0]) / 2, (bb.min[1] + bb.max[1]) / 2, (bb.min[2] + bb.max[2]) / 2);
+        o.mesh.geometry.setAttribute('position', new THREE.BufferAttribute(baked.slice(), 3));
+        o.mesh.geometry.computeVertexNormals();
+        o.geomEdited = true;
+        applyTransform(o);
+      }
       if (so.hasSource) o.source = snap.sources[so.sourceKey];
       if (so.geomEdited) o.geomEdited = true;
       const tg = (snap.tags || []).find((q) => q.index === state.objects.length - 1);
@@ -1140,10 +1377,12 @@ function installGeneratedSupports(res, inp) {
   state.objects = state.objects.filter((q) => q.role !== 'support');
   const sup = addObject('generated_supports.stl', res.positions.slice(), { role: 'support' });
   sup.generated = true;
+  sup.follow = null;
   generated.part = inp.part;
   generated.result = res;
   generated.poseKey = inp.poseKey;
   generated.support = sup;
+  recordSupportAnchor(inp.part);
   generated.dimpledWorld = null;
   generated.dimpleCarveInfo = null;
   if (res.dimples && res.dimples.length > 0) {
@@ -1167,6 +1406,7 @@ function installGeneratedSupports(res, inp) {
   refreshList();
   $('showSupports').checked = true;
   applyTransform(sup);
+  syncSupportFollow();
   showDimpleMarkers(supportUI && supportUI.elements.dimChk.checked);
   updateStiffnessJumpOverlay();
   scheduleSlice();
@@ -1244,6 +1484,7 @@ function applyTouchupResult(res, opts = {}) {
     generated.result.stats = { ...(generated.result.stats || {}), ...(res.stats || {}) };
   }
   state.generatedPeelContacts = res.peelContacts;
+  if (sup.followChunks && sup.followChunks.length) syncSupportFollow();
   if (supportUI && supportUI.setTouchupStatus && touchupSession) supportUI.setTouchupStatus(touchupStatusText(touchupSession));
   refreshTouchupMarkers();
   try { markSummaryStale(); } catch (e) { /* not initialized */ }
@@ -1826,15 +2067,8 @@ function applyPlateOffsets(offsets) {
       o.user.offset[1] += Number(off.dy) || 0;
       applyTransform(o);
     }
-    const oldSups = state.objects.filter((q) => q.role === 'support');
-    for (const q of oldSups) { modelGroup.remove(q.mesh); q.mesh.geometry.dispose(); }
-    if (oldSups.length) {
-      state.objects = state.objects.filter((q) => q.role !== 'support');
-      clearDimpleMarkers();
-      if (state.selected && !state.objects.some((q) => q.id === state.selected)) state.selected = state.objects[0]?.id || null;
-      refreshList();
-      onObjectsChanged();
-    }
+    // Supports stay with their parts: the planar follow keeps each support set under its own part.
+    syncSupportFollow();
     syncTransformInputs();
     scheduleSlice();
     scheduleSave();
@@ -2377,6 +2611,7 @@ function restoreScene(s) {
   touchupSession = s.touchupSession;
   state.generatedPeelContacts = s.peelContacts;
   if (generated.support && !state.objects.includes(generated.support)) { generated.support = null; }
+  syncSupportFollow();
   refreshList();
   syncTransformInputs();
   onObjectsChanged();
@@ -4190,6 +4425,7 @@ function duplicateArray(count, gap) {
         const copy = addObject(o.name.replace(/\.stl$/i, '') + ' copy.stl', o.positions.slice(), { role: o.role, base: o.base, user: cloneUser(o.user), sourceKey: o.sourceKey });
         copy.source = o.source;
         copy.geomEdited = o.geomEdited;
+        bakeFollowIntoCopy(o, copy);
         if (o.faceTags) copy.faceTags = o.faceTags.slice();
         copy.user.offset[0] += dx;
         copy.user.offset[1] += dy;
@@ -4209,6 +4445,7 @@ function duplicateArray(count, gap) {
           const copy = addObject(o.name.replace(/\.stl$/i, '') + ' copy.stl', o.positions.slice(), { role: o.role, base: o.base, user: cloneUser(o.user), sourceKey: o.sourceKey });
           copy.source = o.source;
           copy.geomEdited = o.geomEdited;
+          bakeFollowIntoCopy(o, copy);
           if (o.faceTags) copy.faceTags = o.faceTags.slice();
           copy.user.offset[0] += dx;
           applyTransform(copy);
@@ -5956,6 +6193,7 @@ function rebuildProblemOverlay() {
     }
   }
   updateStiffnessJumpOverlay();
+  syncFollowOverlays();
   requestRender();
 }
 function setProblemOverlay(on, manual = false) {
@@ -6409,7 +6647,7 @@ function initSimpleWorkflow() {
     return null;
   }
 
-  function mergeSupportMeshes(chunks, contacts) {
+  function mergeSupportMeshes(chunks, contacts, chunkParts) {
     const sup = generated.support;
     if (!sup || chunks.length < 2) return;
     const total = chunks.reduce((a, c) => a + c.length, 0);
@@ -6426,7 +6664,16 @@ function initSimpleWorkflow() {
     sup.mesh.geometry.dispose();
     sup.mesh.geometry = geo;
     setBaseColors(sup);
+    sup.follow = null;
+    sup.followChunks = [];
+    let start = 0;
+    for (let k = 0; k < chunks.length; k++) {
+      const owner = chunkParts && chunkParts[k];
+      sup.followChunks.push({ start, count: chunks[k].length, part: owner || null, anchorQuat: owner ? objectOrientationSafe(owner) : null, anchorPivot: owner ? worldPivotSafe(owner) : null, matrix: null });
+      start += chunks[k].length;
+    }
     applyTransform(sup);
+    syncSupportFollow();
     if (generated.result) generated.result = { ...generated.result, peelContacts: contacts };
     state.generatedPeelContacts = contacts;
   }
@@ -6477,6 +6724,7 @@ function initSimpleWorkflow() {
         try { await plateUI.balance(); } catch {}
         if (!alive()) return null;
         i = 0;
+        const chunkParts = [];
         for (const part of parts) {
           if (!alive()) return null;
           i++;
@@ -6488,10 +6736,11 @@ function initSimpleWorkflow() {
           if (!alive()) return null;
           if (res && generated.support) {
             chunks.push(generated.support.positions.slice());
+            chunkParts.push(part);
             if (Array.isArray(res.peelContacts)) contacts.push(...res.peelContacts);
           }
         }
-        mergeSupportMeshes(chunks, contacts);
+        mergeSupportMeshes(chunks, contacts, chunkParts);
         refreshList();
         setSimpleProgress(64, 'running');
         setSimpleStatus('Simulating peel forces and print confidence...');
