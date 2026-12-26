@@ -27,6 +27,13 @@ export function isLowMemoryDevice() {
 }
 const yieldToGc = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+// One confidence evaluator for screening, reinforcement, and final verification: the peel tab's
+// 3.5 mm membrane grid and its full-height layer sampling. Scores from every stage are comparable.
+export const CONFIDENCE_GRID_STEP_MM = 3.5;
+// Same slice pixel as the peel timeline (0.85 mm), so the Monte Carlo layers see the
+// same rasterized part and support sections as the deterministic peel check.
+const CONFIDENCE_EVAL = { gridStepMm: CONFIDENCE_GRID_STEP_MM, layerSampling: "peel", pixelMm: 0.85 };
+
 // ---------------------------------------------------------------- SO(3) orientation distance
 function rotMatrixXYZ(rxDeg, ryDeg, rzDeg) {
   const ax = rxDeg * DEG, ay = ryDeg * DEG, az = rzDeg * DEG;
@@ -170,6 +177,217 @@ function bottomFootprint(pos) {
   // Flat face start: the first 0.20 mm already covers a large two-dimensional patch.
   const face = !edge && major >= 6.0 && minor >= 3.0;
   return { major, minor, edge, face, flat: edge || face };
+}
+
+
+// ---------------------------------------------------------------- Step 2: 0%-basin ranking and compound-tilt pose search
+function matMul3(A, B) {
+  const C = new Array(9);
+  for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) C[i * 3 + j] = A[i * 3] * B[j] + A[i * 3 + 1] * B[3 + j] + A[i * 3 + 2] * B[6 + j];
+  return C;
+}
+
+function eulerFromRotXYZ(R) {
+  const sy = -R[6];
+  let rx, ry, rz;
+  if (Math.abs(sy) < 0.999999) {
+    ry = Math.asin(Math.max(-1, Math.min(1, sy)));
+    rx = Math.atan2(R[7], R[8]);
+    rz = Math.atan2(R[3], R[0]);
+  } else {
+    ry = sy > 0 ? Math.PI / 2 : -Math.PI / 2;
+    rz = 0;
+    rx = Math.atan2(-R[5], R[4]);
+  }
+  const d = (a) => {
+    let v = a / DEG;
+    while (v > 180) v -= 360;
+    while (v <= -180) v += 360;
+    return Math.round(v);
+  };
+  return { rx: d(rx), ry: d(ry), rz: d(rz) };
+}
+
+function principalFrameMatrix(pos) {
+  const n = Math.floor(pos.length / 3);
+  if (n < 3) return [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  const c = [0, 0, 0];
+  for (let i = 0; i < pos.length; i += 3) { c[0] += pos[i]; c[1] += pos[i + 1]; c[2] += pos[i + 2]; }
+  c[0] /= n; c[1] /= n; c[2] /= n;
+  let A = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+  for (let i = 0; i < pos.length; i += 3) {
+    const d = [pos[i] - c[0], pos[i + 1] - c[1], pos[i + 2] - c[2]];
+    for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) A[a][b] += d[a] * d[b];
+  }
+  let V = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  const mm = (X, Y) => X.map((row, i) => Y[0].map((_, j) => row.reduce((acc, _, k) => acc + X[i][k] * Y[k][j], 0)));
+  for (let it = 0; it < 60; it++) {
+    let p = 0, q = 1, mx = Math.abs(A[0][1]);
+    if (Math.abs(A[0][2]) > mx) { p = 0; q = 2; mx = Math.abs(A[0][2]); }
+    if (Math.abs(A[1][2]) > mx) { p = 1; q = 2; mx = Math.abs(A[1][2]); }
+    if (mx < 1e-12 * (Math.abs(A[0][0]) + Math.abs(A[1][1]) + Math.abs(A[2][2]) + 1e-30)) break;
+    const th = 0.5 * Math.atan2(2 * A[p][q], A[q][q] - A[p][p]);
+    const cs = Math.cos(th), sn = Math.sin(th);
+    const J = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    J[p][p] = cs; J[q][q] = cs; J[p][q] = sn; J[q][p] = -sn;
+    const JT = J[0].map((_, i) => J.map((r) => r[i]));
+    A = mm(mm(JT, A), J);
+    V = mm(V, J);
+  }
+  const idx = [0, 1, 2].sort((a, b) => A[b][b] - A[a][a]);
+  const ax = idx.map((i) => [V[0][i], V[1][i], V[2][i]]);
+  let F = [...ax[0], ...ax[1], ...ax[2]];
+  const det = F[0] * (F[4] * F[8] - F[5] * F[7]) - F[1] * (F[3] * F[8] - F[5] * F[6]) + F[2] * (F[3] * F[7] - F[4] * F[6]);
+  if (det < 0) F = [F[0], F[1], F[2], F[3], F[4], F[5], -F[6], -F[7], -F[8]];
+  return F;
+}
+
+function compoundTiltRotations(basePositions) {
+  const F = principalFrameMatrix(basePositions);
+  const out = [];
+  const quads = [[45, 45], [45, -45], [-45, 45], [-45, -45]];
+  for (const psi of [0, 30, 60, 90, 120, 150]) {
+    for (const [a, b] of quads) {
+      for (const yaw of [0, -20, 20]) {
+        const R = matMul3(rotMatrixXYZ(0, 0, yaw), matMul3(rotMatrixXYZ(a, b, 0), matMul3(rotMatrixXYZ(0, 0, psi), F)));
+        const e = eulerFromRotXYZ(R);
+        out.push({ rotationDeg: e, psi, a, b, yaw, label: "Compound tilt " + e.rx + "/" + e.ry + "/" + e.rz });
+      }
+    }
+  }
+  return out;
+}
+
+// Deterministic screening summary from the full-height peel timeline. Layer "survival" is a
+// smooth function of the nominal margin (0.5 at margin 1.0), so candidates that all sit at 0%
+// Monte Carlo confidence can still be ordered by how close their weak layers are to passing.
+const PEEL_SURVIVAL_WIDTH = 0.12;
+function marginSurvival(m) {
+  const x = (Number(m) - 1.0) / PEEL_SURVIVAL_WIDTH;
+  if (x > 40) return 1;
+  if (x < -40) return 0;
+  return 1 / (1 + Math.exp(-x));
+}
+function summarizePeel(peel, targetConfidence) {
+  const tl = Array.isArray(peel && peel.timeline) ? peel.timeline : [];
+  const layers = tl.map((l) => ({
+    zMm: Number(l.zMm),
+    successProb: marginSurvival(l.minMargin),
+    meanMargin: Number(l.minMargin) || 0,
+    dominantMode: l.dominantMode || "none",
+  }));
+  let worstLayer = null;
+  const weakBands = [];
+  for (const e of layers) {
+    if (!worstLayer || e.meanMargin < worstLayer.meanMargin) worstLayer = e;
+    if (e.successProb < targetConfidence) weakBands.push(e);
+  }
+  // Overall: geometric mean of layer survival (a stand-in for whole-print survival).
+  let logSum = 0;
+  for (const e of layers) logSum += Math.log(Math.max(1e-6, e.successProb));
+  const overallProb = layers.length ? Math.exp(logSum / layers.length) : 0;
+  const minZProb = worstLayer ? worstLayer.successProb : 0;
+  const margins = layers.map((e) => e.meanMargin).sort((a, b) => a - b);
+  const medianMargin = margins.length ? margins[Math.floor(margins.length / 2)] : 0;
+  const worstMode = (worstLayer && worstLayer.dominantMode && worstLayer.dominantMode !== "none")
+    ? worstLayer.dominantMode
+    : ((peel && peel.dominantFailureMode) || "none");
+  const worstZBand = worstLayer
+    ? "z = " + Math.floor(worstLayer.zMm / 8) * 8 + "-" + (Math.floor(worstLayer.zMm / 8) * 8 + 8) + " mm"
+    : "-";
+  return {
+    overallProb,
+    overallPct: Number((overallProb * 100).toFixed(1)),
+    minZProb,
+    minZPct: Number((minZProb * 100).toFixed(1)),
+    worstMode,
+    worstZBand,
+    weakBands,
+    medianMargin,
+    peelMinMargin: Number(peel && peel.minMargin),
+    proxy: true,
+    layers,
+    // Screening never declares the target met; only a Monte Carlo score can.
+    targetMet: false,
+  };
+}
+
+function layerProfile(mc, summary = null) {
+  const cbz = summary && Array.isArray(summary.layers) ? summary.layers : (Array.isArray(mc && mc.confidenceByZ) ? mc.confidenceByZ : []);
+  if (!cbz.length) return { meanLayerSurvival: 0, lowLayerSurvival: 0, lowLayerMargin: 0, worstLayerMargin: 0 };
+  const surv = cbz.map((e) => Number(e.successProb) || 0).sort((a, b) => a - b);
+  const mar = cbz.map((e) => Number(e.meanMargin) || 0).sort((a, b) => a - b);
+  const k = Math.max(1, Math.ceil(cbz.length * 0.25));
+  const mean = (arr) => arr.reduce((acc, v) => acc + v, 0) / Math.max(1, arr.length);
+  let worst = null;
+  for (const e of cbz) {
+    if (!worst || e.successProb < worst.successProb || (e.successProb === worst.successProb && e.meanMargin < worst.meanMargin)) worst = e;
+  }
+  return {
+    meanLayerSurvival: mean(surv),
+    lowLayerSurvival: mean(surv.slice(0, k)),
+    lowLayerMargin: mean(mar.slice(0, k)),
+    worstLayerMargin: worst ? Number(worst.meanMargin) || 0 : 0,
+  };
+}
+
+function contactSpreadMinor(contacts) {
+  const pts = [];
+  for (const c of contacts || []) {
+    const x = Number(c.longMm), y = Number(c.shortMm);
+    if (Number.isFinite(x) && Number.isFinite(y)) pts.push([x, y]);
+  }
+  if (pts.length < 2) return 0;
+  let mx = 0, my = 0;
+  for (const p of pts) { mx += p[0]; my += p[1]; }
+  mx /= pts.length; my /= pts.length;
+  let xx = 0, yy = 0, xy = 0;
+  for (const p of pts) { const dx = p[0] - mx, dy = p[1] - my; xx += dx * dx; yy += dy * dy; xy += dx * dy; }
+  xx /= pts.length; yy /= pts.length; xy /= pts.length;
+  const tr = xx + yy;
+  const disc = Math.sqrt(Math.max(0, (xx - yy) * (xx - yy) + 4 * xy * xy));
+  return Math.sqrt(12 * Math.max(0, 0.5 * (tr - disc)));
+}
+
+function projectedMinorSpan(pos) {
+  const n = Math.floor(pos.length / 3);
+  if (n < 2) return 0;
+  let mx = 0, my = 0;
+  for (let i = 0; i < pos.length; i += 3) { mx += pos[i]; my += pos[i + 1]; }
+  mx /= n; my /= n;
+  let xx = 0, yy = 0, xy = 0;
+  for (let i = 0; i < pos.length; i += 3) { const dx = pos[i] - mx, dy = pos[i + 1] - my; xx += dx * dx; yy += dy * dy; xy += dx * dy; }
+  xx /= n; yy /= n; xy /= n;
+  const ang = 0.5 * Math.atan2(2 * xy, xx - yy);
+  const ux = Math.cos(ang), uy = Math.sin(ang);
+  let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity;
+  for (let i = 0; i < pos.length; i += 3) {
+    const u = pos[i] * ux + pos[i + 1] * uy;
+    const v = -pos[i] * uy + pos[i + 1] * ux;
+    if (u < u0) u0 = u; if (u > u1) u1 = u;
+    if (v < v0) v0 = v; if (v > v1) v1 = v;
+  }
+  return Math.min(u1 - u0, v1 - v0);
+}
+
+function basinQuality(c) {
+  const p = c.profile || {};
+  const spread = Number(c.contactMinorMm) || 0;
+  const span = Number(c.projectedMinorMm) || 0;
+  const spreadScore = Math.max(0, Math.min(1, spread / 25));
+  const spanScore = Math.max(0, Math.min(1, span / 20));
+  const marginScore = Math.max(0, Math.min(1.5, Number(p.lowLayerMargin) || 0)) / 1.5;
+  return (
+    0.40 * (Number(p.meanLayerSurvival) || 0) +
+    0.30 * (Number(p.lowLayerSurvival) || 0) +
+    0.15 * marginScore +
+    0.10 * spreadScore +
+    0.05 * spanScore
+  );
+}
+
+function nearZero(c) {
+  return !c || (Number(c.summary && c.summary.overallProb) || 0) < 0.02;
 }
 
 function isBetterCandidate(a, b) {
@@ -388,6 +606,9 @@ export async function optimizeToTargetConfidence(input = {}) {
   const report = (pct, detail) => { if (onProgress) onProgress({ pct, detail }); };
 
   const supportEngine = input.supportEngine === "topo" ? "topo" : "organized";
+  // UI support density (Light / Balanced / Heavy) arrives as tipSpacingMm. Balanced leaves it blank.
+  const requestedTipSpacing = Number(input.tipSpacingMm ?? (input.supportOptions && input.supportOptions.tipSpacingMm));
+  const densityOpts = Number.isFinite(requestedTipSpacing) && requestedTipSpacing > 0 ? { tipSpacingMm: requestedTipSpacing } : {};
   const pbCopy = { minX: plateBounds.minX, maxX: plateBounds.maxX, minY: plateBounds.minY, maxY: plateBounds.maxY };
   const baseTopoOpts = supportEngine === "organized"
     ? {
@@ -395,6 +616,7 @@ export async function optimizeToTargetConfidence(input = {}) {
         autoGradePillarDiameters: true,
         plateBounds: pbCopy,
         calibration: cal,
+        ...densityOpts,
         overhangAngleDeg: Number(input.overhangAngleDeg ?? 45),
         cylinderSides: 8,
         enableSplitRafts: true,
@@ -410,6 +632,7 @@ export async function optimizeToTargetConfidence(input = {}) {
         ...DEFAULT_TOPO_OPTIONS,
         plateBounds: pbCopy,
         calibration: cal,
+        ...densityOpts,
         overhangAngleDeg: Number(input.overhangAngleDeg ?? 45),
         cylinderSides: 6,
         maxIterations: 4,
@@ -419,7 +642,7 @@ export async function optimizeToTargetConfidence(input = {}) {
         enableDimples: input.enableDimples ?? DEFAULT_TOPO_OPTIONS.enableDimples,
       };
 
-  const evaluatePoseWithSupports = (pose, topoOpts, trials, trialSeed, fullQuality = false) => {
+  const evaluatePoseWithSupports = (pose, topoOpts, trials, trialSeed, fullQuality = false, scoreMode = "mc") => {
     const posedPositions = pose
       ? transformPartPositions(basePositions, {
           rotationDeg: pose.rotationDeg,
@@ -428,40 +651,65 @@ export async function optimizeToTargetConfidence(input = {}) {
         })
       : currentWorldPositions;
 
+    // Same support generation for screening and final verification, so the same candidate
+    // gets the same geometry and the same score in every stage.
     let sup;
     if (supportEngine === "organized") {
+      // Residual-island closure only on full-quality (final) builds; screening and local
+      // search stay on the fast path.
       const runOrg = {
         ...topoOpts,
-        cylinderSides: fullQuality ? 10 : 8,
+        cylinderSides: 10,
+        closeResidualIslands: Boolean(fullQuality),
       };
       sup = generateSupports({ positions: posedPositions, tags: faceTags }, runOrg);
       sup.gate = runClearanceGate({ positions: posedPositions, tags: faceTags }, sup, { plateBounds: pbCopy });
     } else {
       const runTopo = {
         ...topoOpts,
-        cylinderSides: fullQuality ? 10 : 6,
-        maxIterations: fullQuality ? 6 : 4,
+        cylinderSides: 10,
+        maxIterations: 6,
       };
       sup = optimizeSupports({ positions: posedPositions, faceTags }, runTopo);
     }
-    const mc = runMonteCarloSim({
-      partPositions: posedPositions,
-      supportPositions: sup.positions,
-      contacts: sup.peelContacts,
-      printability: sup.printability,
-      supportGate: sup.gate,
-      calibration: cal,
-      vat,
-      trialCount: trials,
-      preset,
-      seed: trialSeed,
-      maxLayers: fullQuality ? 10 : 8,
-      gridStepMm: fullQuality ? 4.5 : 5.5,
-      workerCount: 1,
-    });
-    const summary = summarizeMc(mc, targetConfidence);
+    let mc;
+    let summary;
+    if (scoreMode === "peel") {
+      // Screening score: deterministic full-height peel check on the same 3.5 mm grid and
+      // layer set as the Monte Carlo evaluator, with no trial loop. The Monte Carlo
+      // confidence is computed later only for the finalists.
+      const peel = runPeelJob({
+        part: posedPositions,
+        supports: sup.positions,
+        contacts: sup.peelContacts,
+        vat: vat || {},
+        resin: {},
+        options: { includeFields: false },
+      });
+      summary = summarizePeel(peel, targetConfidence);
+      mc = { marginDistribution: { p50: summary.medianMargin }, sensitivityDrivers: [], peelTimeline: peel.timeline };
+    } else {
+      mc = runMonteCarloSim({
+        partPositions: posedPositions,
+        supportPositions: sup.positions,
+        contacts: sup.peelContacts,
+        printability: sup.printability,
+        supportGate: sup.gate,
+        calibration: cal,
+        vat,
+        trialCount: trials,
+        preset,
+        seed: trialSeed,
+        ...CONFIDENCE_EVAL,
+        workerCount: 1,
+      });
+      summary = summarizeMc(mc, targetConfidence);
+    }
     const volumeMm3 = Number(sup.stats?.volumeMm3 ?? sup.optimization?.finalVolumeMm3 ?? 0);
     const fp = bottomFootprint(posedPositions);
+    const profile = layerProfile(mc, summary);
+    const contactMinorMm = contactSpreadMinor(sup.peelContacts);
+    const projectedMinorMm = projectedMinorSpan(posedPositions);
     // Screening passes only need the summary, the median margin, and the options later.
     // Drop the support mesh and full Monte Carlo result right away so non-winning basins
     // do not pile up in memory (mobile Safari Jetsam). Stage 4 re-runs the winner at full quality.
@@ -473,7 +721,7 @@ export async function optimizeToTargetConfidence(input = {}) {
       } : mc;
       sup = null;
     }
-    const out = { pose, topoOpts, sup, mc: keptMc, summary, volumeMm3, edgeStart: fp.edge, faceStart: fp.face, bottomFootprint: fp };
+    const out = { pose, topoOpts, sup, mc: keptMc, summary, volumeMm3, edgeStart: fp.edge, faceStart: fp.face, bottomFootprint: fp, fullQuality, trials, trialSeed, profile, contactMinorMm, projectedMinorMm };
     evaluatedCandidates.push(out);
     return out;
   };
@@ -643,7 +891,10 @@ export async function optimizeToTargetConfidence(input = {}) {
     for (let bi = 0; bi < Math.min(4, baseBasinCount); bi++) screenIdx.push(bi);
     const screenedSoFar = () => screenIdx.map((i) => distinctBasins[i]);
     const distantQueue = distant.slice();
-    for (let bi = baseBasinCount; bi < distinctBasins.length; bi++) {
+    // Distant basins appended below are already queued in screenIdx; stop at the original end
+    // so they are not screened a second time.
+    const extraEnd = distinctBasins.length;
+    for (let bi = baseBasinCount; bi < extraEnd; bi++) {
       const cand = distinctBasins[bi];
       const nearDup = screenedSoFar().some((b) => orientationDistanceDeg(b.rotationDeg, cand.rotationDeg) < 20.0);
       if (nearDup && distantQueue.length) {
@@ -679,7 +930,7 @@ export async function optimizeToTargetConfidence(input = {}) {
     const basin = distinctBasins[bi];
     report(18 + Math.round((si / Math.max(1, screenCount)) * 28), "Stage 2: screening orientation basin " + (si + 1) + "/" + screenCount + " (" + basin.label + ")...");
     await yieldToGc();
-    const ev = evaluatePoseWithSupports(basin.keepCurrent ? null : basin, baseTopoOpts, screenTrials, seed + bi * 131, false);
+    const ev = evaluatePoseWithSupports(basin.keepCurrent ? null : basin, baseTopoOpts, screenTrials, seed + bi * 131, false, "peel");
     ev.basinIndex = bi;
     ev.basinLabel = basin.label;
     ev.reinforceSteps = 0;
@@ -703,6 +954,120 @@ export async function optimizeToTargetConfidence(input = {}) {
 
   // Sort screened basins by actual supported print confidence (keep top 3 alive for beam search)
   screened.sort((a, b) => (isBetterCandidate(a, b) ? -1 : 1));
+
+
+  // ---------------------------------------------------------------- Stage 2b: compound-tilt coverage + fine 3-axis local search
+  // When screening is below target, add principal-frame compound tilts with yaw diversity, then
+  // refine the best near-zero basins with a bounded pitch/roll/yaw search. The winner stays the
+  // best candidate by the unified confidence score; basin quality only breaks ties near 0%.
+  const poseSearch = { compoundEvaluated: 0, localEvaluated: 0, skipped: false };
+  if (allowOrientationChange && bestOverall && !bestOverall.summary.targetMet) {
+    const stuck = nearZero(bestOverall) || screened.every((c) => nearZero(c));
+    const compoundBudget = stuck ? (lowMem ? 4 : 8) : (lowMem ? 2 : 4);
+    const localBudget = stuck ? (lowMem ? 4 : 8) : (lowMem ? 2 : 4);
+    const knownRots = () => evaluatedCandidates.map((c) => (c.pose ? c.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 }));
+    const compound = compoundTiltRotations(basePositions);
+    const ordered = [];
+    for (const yaw of [0, -20, 20]) {
+      for (const psi of [60, 0, 120, 30, 90, 150]) {
+        for (const cand of compound) if (cand.yaw === yaw && cand.psi === psi) ordered.push(cand);
+      }
+    }
+    let added = 0;
+    for (const cand of ordered) {
+      if (added >= compoundBudget || bestOverall.summary.targetMet) break;
+      if (knownRots().some((r) => orientationDistanceDeg(r, cand.rotationDeg) < 12)) continue;
+      const p = cornerPlacementForOrientation(basePositions, origBounds, cand.rotationDeg, plateBounds, "front-left", 4.0);
+      if (!p) continue;
+      p.label = cand.label;
+      await yieldToGc();
+      const ev = evaluatePoseWithSupports(p, baseTopoOpts, screenTrials, seed + 3100 + added * 19, false, "peel");
+      ev.basinLabel = p.label;
+      ev.reinforceSteps = 0;
+      screened.push(ev);
+      added++;
+      poseSearch.compoundEvaluated++;
+      iterations.push({
+        step: iterations.length + 1,
+        stage: "compound",
+        basinLabel: p.label,
+        rotationDeg: p.rotationDeg,
+        overallPct: ev.summary.overallPct,
+        minZPct: ev.summary.minZPct,
+        worstZBand: ev.summary.worstZBand,
+        dominantMode: ev.summary.worstMode,
+        action: "Screened principal-frame compound tilt",
+        supportVolumeMm3: Number(ev.volumeMm3.toFixed(0)),
+      });
+      if (isBetterCandidate(ev, bestOverall)) bestOverall = ev;
+    }
+
+    if (!bestOverall.summary.targetMet && localBudget > 0) {
+      const ranked = screened.slice().sort((a, b) => {
+        if (nearZero(a) && nearZero(b)) return basinQuality(b) - basinQuality(a);
+        return isBetterCandidate(a, b) ? -1 : 1;
+      });
+      const centers = [];
+      for (const c of ranked) {
+        if (centers.length >= 2) break;
+        if (!c.pose) continue;
+        if (centers.some((o) => orientationDistanceDeg(o.pose.rotationDeg, c.pose.rotationDeg) < 18)) continue;
+        centers.push(c);
+      }
+      const deltas = [
+        { drx: 0, dry: 0, drz: -20 },
+        { drx: 0, dry: 0, drz: 20 },
+        { drx: 0, dry: 0, drz: -10 },
+        { drx: 0, dry: 0, drz: 10 },
+        { drx: 5, dry: 0, drz: -20 },
+        { drx: -5, dry: 0, drz: 20 },
+        { drx: 6, dry: 0, drz: 0 },
+        { drx: -6, dry: 0, drz: 0 },
+        { drx: 0, dry: 6, drz: 0 },
+        { drx: 0, dry: -6, drz: 0 },
+      ];
+      let localDone = 0;
+      for (let ci = 0; ci < centers.length && localDone < localBudget; ci++) {
+        const center = centers[ci];
+        const baseRot = center.pose.rotationDeg;
+        const corner = center.pose.posLabel || "front-left";
+        const perCenter = Math.max(2, Math.ceil(localBudget / centers.length));
+        let used = 0;
+        for (let di = 0; di < deltas.length && localDone < localBudget && used < perCenter; di++) {
+          const d = deltas[di];
+          const candRot = { rx: baseRot.rx + d.drx, ry: baseRot.ry + d.dry, rz: baseRot.rz + d.drz };
+          if (knownRots().some((r) => orientationDistanceDeg(r, candRot) < 4)) continue;
+          const p = cornerPlacementForOrientation(basePositions, origBounds, candRot, plateBounds, corner, 4.0);
+          if (!p) continue;
+          p.label = "Local pose " + candRot.rx + "/" + candRot.ry + "/" + candRot.rz;
+          await yieldToGc();
+          const ev = evaluatePoseWithSupports(p, center.topoOpts || baseTopoOpts, screenTrials, seed + 4200 + localDone * 23, false, "peel");
+          ev.basinLabel = p.label;
+          ev.reinforceSteps = 0;
+          screened.push(ev);
+          localDone++;
+          used++;
+          poseSearch.localEvaluated++;
+          iterations.push({
+            step: iterations.length + 1,
+            stage: "local_pose",
+            basinLabel: p.label,
+            rotationDeg: p.rotationDeg,
+            overallPct: ev.summary.overallPct,
+            minZPct: ev.summary.minZPct,
+            worstZBand: ev.summary.worstZBand,
+            dominantMode: ev.summary.worstMode,
+            action: "Fine pitch/roll/yaw search around " + (center.basinLabel || "basin"),
+            supportVolumeMm3: Number(ev.volumeMm3.toFixed(0)),
+          });
+          if (isBetterCandidate(ev, bestOverall)) bestOverall = ev;
+          if (bestOverall.summary.targetMet) break;
+        }
+      }
+    }
+  } else {
+    poseSearch.skipped = true;
+  }
 
   // ---------------------------------------------------------------- Stage 3: Closed-Loop Reinforcement + Basin Switching + Local Orientation Refinement
   let activeIdx = 0;
@@ -747,7 +1112,7 @@ export async function optimizeToTargetConfidence(input = {}) {
         const p = cornerPlacementForOrientation(basePositions, origBounds, candRot, plateBounds, corner, 4.0);
         if (!p) continue;
         await yieldToGc();
-        const ev = evaluatePoseWithSupports(p, bestOverall.topoOpts, screenTrials, seed + 500 + iter * 41 + di * 17, false);
+        const ev = evaluatePoseWithSupports(p, bestOverall.topoOpts, screenTrials, seed + 500 + iter * 41 + di * 17, false, "peel");
         ev.basinLabel = p.label;
         ev.reinforceSteps = 0;
         if (isBetterCandidate(ev, bestLocal)) bestLocal = ev;
@@ -793,33 +1158,88 @@ export async function optimizeToTargetConfidence(input = {}) {
       }
     }
 
-    // Apply failure-mode-targeted structural reinforcement to active basin
-    const prevMinZ = active.summary.minZProb;
-    const prevOverall = active.summary.overallProb;
-    const { topoOpts: nextTopo, action } = supportEngine === "organized"
-      ? reinforceOrganizedOptions(active.topoOpts, active.summary.worstMode, active.reinforceSteps + 1)
-      : reinforceTopoOptions(active.topoOpts, active.summary.worstMode, active.reinforceSteps + 1);
+    // Apply failure-mode-targeted structural reinforcement to active basin.
+    // Reversible: passes always start from the best intermediate state of this basin (by the
+    // unified score), never from a worse pass.
+    if (!active.basinBest) active.basinBest = active;
+    const source = active.basinBest;
+    const prevMinZ = source.summary.minZProb;
+    const prevOverall = source.summary.overallProb;
+    const mode = source.summary.worstMode;
+    const rocking = mode === "hinge_rocking" || mode === "hinge_rock";
+    let nextTopo, action;
+    if (rocking && supportEngine === "organized") {
+      // Hinge rocking depends on the XY spread of the attached contacts, not neck/trunk thickness.
+      // Widen the contact footprint across the narrow axis at the failing band instead.
+      nextTopo = { ...source.topoOpts };
+      const bands = Array.isArray(nextTopo.antiRockBands) ? nextTopo.antiRockBands.slice() : [];
+      const m = /z = (-?[\d.]+)-(-?[\d.]+) mm/.exec(String(source.summary.worstZBand || ""));
+      const zHi = m ? Number(m[2]) : null;
+      if (zHi !== null && !bands.some((b) => Math.abs(b.zMaxMm - zHi) < 3)) {
+        bands.push({ zMinMm: 0, zMaxMm: zHi });
+      } else {
+        const weak = (source.summary.weakBands || []).map((e) => Number(e.zMm)).filter((z) => Number.isFinite(z) && !bands.some((b) => Math.abs(b.zMaxMm - z) < 3));
+        if (weak.length) bands.push({ zMinMm: 0, zMaxMm: Number(weak[0].toFixed(2)) });
+      }
+      nextTopo.antiRockBands = bands;
+      action = "Widened contact footprint across the narrow axis for hinge rocking at " + source.summary.worstZBand + " (" + bands.length + " anti-rocking band" + (bands.length === 1 ? "" : "s") + ")";
+    } else {
+      ({ topoOpts: nextTopo, action } = supportEngine === "organized"
+        ? reinforceOrganizedOptions(source.topoOpts, mode, source.reinforceSteps + 1)
+        : reinforceTopoOptions(source.topoOpts, mode, source.reinforceSteps + 1));
+      // Do not keep tightening tip spacing once a tighter spacing has degraded the score.
+      if (source.spacingLocked && nextTopo.tipSpacingMm !== undefined && source.topoOpts.tipSpacingMm !== undefined &&
+          Number(nextTopo.tipSpacingMm) < Number(source.topoOpts.tipSpacingMm)) {
+        nextTopo.tipSpacingMm = source.topoOpts.tipSpacingMm;
+        action += "; kept tip spacing " + Number(source.topoOpts.tipSpacingMm).toFixed(1) + " mm (tighter spacing degraded confidence earlier)";
+      }
+    }
     await yieldToGc();
-    const nextEv = evaluatePoseWithSupports(
-      active.pose,
+    let nextEv = evaluatePoseWithSupports(
+      source.pose,
       nextTopo,
       Math.min(64, screenTrials + 8),
       seed + 900 + iter * 73,
-      false
+      false,
+      "peel"
     );
-    nextEv.basinLabel = active.basinLabel;
-    nextEv.reinforceSteps = active.reinforceSteps + 1;
+    nextEv.basinLabel = source.basinLabel;
+    nextEv.reinforceSteps = source.reinforceSteps + 1;
+    nextEv.spacingLocked = Boolean(source.spacingLocked);
+
+    // Hinge rocking: widening the footprint is tried first, but if it does not beat the best
+    // state of this basin, also try the ordinary stiffening pass and keep whichever scores better.
+    let rockFallbackNote = "";
+    if (rocking && supportEngine === "organized" && !isBetterCandidate(nextEv, source)) {
+      const fb = reinforceOrganizedOptions(source.topoOpts, mode, source.reinforceSteps + 1);
+      const fbTopo = { ...fb.topoOpts };
+      if (source.spacingLocked && fbTopo.tipSpacingMm !== undefined && source.topoOpts.tipSpacingMm !== undefined &&
+          Number(fbTopo.tipSpacingMm) < Number(source.topoOpts.tipSpacingMm)) fbTopo.tipSpacingMm = source.topoOpts.tipSpacingMm;
+      if (Array.isArray(source.topoOpts.antiRockBands)) fbTopo.antiRockBands = source.topoOpts.antiRockBands;
+      await yieldToGc();
+      const fbEv = evaluatePoseWithSupports(source.pose, fbTopo, Math.min(64, screenTrials + 8), seed + 900 + iter * 73, false, "peel");
+      fbEv.basinLabel = source.basinLabel;
+      fbEv.reinforceSteps = source.reinforceSteps + 1;
+      fbEv.spacingLocked = Boolean(source.spacingLocked);
+      if (isBetterCandidate(fbEv, nextEv)) {
+        nextEv = fbEv;
+        nextTopo = fbTopo;
+        rockFallbackNote = "; footprint widening did not help, used stiffening instead (" + fb.action + ")";
+      } else {
+        rockFallbackNote = "; also tried stiffening (" + fbEv.summary.overallPct + "%), kept widening result";
+      }
+    }
 
     iterations.push({
       step: iterations.length + 1,
       stage: "reinforce",
-      basinLabel: active.basinLabel,
-      rotationDeg: active.pose ? active.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 },
+      basinLabel: source.basinLabel,
+      rotationDeg: source.pose ? source.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 },
       overallPct: nextEv.summary.overallPct,
       minZPct: nextEv.summary.minZPct,
       worstZBand: nextEv.summary.worstZBand,
       dominantMode: nextEv.summary.worstMode,
-      action,
+      action: action + rockFallbackNote,
       supportVolumeMm3: Number(nextEv.volumeMm3.toFixed(0)),
     });
 
@@ -829,7 +1249,17 @@ export async function optimizeToTargetConfidence(input = {}) {
     } else {
       noImprovePasses++;
     }
-    active = nextEv;
+    if (isBetterCandidate(nextEv, source)) {
+      nextEv.basinBest = nextEv;
+      active = nextEv;
+    } else {
+      const srcSpacing = Number(source.topoOpts.tipSpacingMm);
+      const tightened = Number.isFinite(srcSpacing) && Number(nextTopo.tipSpacingMm) < srcSpacing - 1e-6;
+      if (tightened) source.spacingLocked = true;
+      source.basinBest = source;
+      active = source;
+      iterations[iterations.length - 1].action += "; reverted to best earlier state of this basin";
+    }
 
     // Early convergence stop once every screened basin and local refinement have been tried
     const allExplored = activeIdx + 1 >= screened.length && triedLocalPerturb;
@@ -870,6 +1300,191 @@ export async function optimizeToTargetConfidence(input = {}) {
     if (bestCorner && !(bestOverall.summary.minZProb > bestCorner.summary.minZProb + 0.05)) bestOverall = bestCorner;
   }
 
+
+  // If the best candidate is still near 0% overall confidence, prefer the near-zero candidate
+  // whose weak layers and contact footprint are least bad. Any candidate with real survival
+  // still wins on the unified score.
+  if (bestOverall && nearZero(bestOverall)) {
+    let bestBasin = bestOverall;
+    for (const c of evaluatedCandidates) {
+      if (!nearZero(c)) continue;
+      const worse = c.summary.minZProb < bestOverall.summary.minZProb - 0.005 ||
+        (Math.abs(c.summary.minZProb - bestOverall.summary.minZProb) <= 0.005 && c.summary.overallProb < bestOverall.summary.overallProb - 0.005);
+      if (worse) continue;
+      if (basinQuality(c) > basinQuality(bestBasin) + 1e-6) bestBasin = c;
+    }
+    if (bestBasin !== bestOverall) bestOverall = bestBasin;
+  }
+
+  // ---------------------------------------------------------------- Stage 3b: reinforce the chosen winner itself
+  // Compound tilts and local refinements are appended after the Stage 2 sort, so the basin the
+  // reinforcement loop starts from is not always the candidate that ends up winning. Give the
+  // winner up to 3 reversible, failure-mode-targeted reinforcement steps of its own. A step is
+  // kept only when it beats the winner on the unified score.
+  if (supportEngine === "organized" && bestOverall && !bestOverall.summary.targetMet) {
+    for (let w = 0; w < 3 && !bestOverall.summary.targetMet; w++) {
+      const source = bestOverall;
+      const mode = source.summary.worstMode;
+      const rocking = mode === "hinge_rocking" || mode === "hinge_rock";
+      let nextTopo, action;
+      if (rocking) {
+        nextTopo = { ...source.topoOpts };
+        const bands = Array.isArray(nextTopo.antiRockBands) ? nextTopo.antiRockBands.slice() : [];
+        const m = /z = (-?[\d.]+)-(-?[\d.]+) mm/.exec(String(source.summary.worstZBand || ""));
+        const zHi = m ? Number(m[2]) : null;
+        if (zHi !== null && !bands.some((b) => Math.abs(b.zMaxMm - zHi) < 3)) bands.push({ zMinMm: 0, zMaxMm: zHi });
+        else {
+          const weak = (source.summary.weakBands || []).map((e) => Number(e.zMm)).filter((z) => Number.isFinite(z) && !bands.some((b) => Math.abs(b.zMaxMm - z) < 3));
+          if (weak.length) bands.push({ zMinMm: 0, zMaxMm: Number(weak[0].toFixed(2)) });
+        }
+        nextTopo.antiRockBands = bands;
+        action = "Winner pass: widened contact footprint across the narrow axis for hinge rocking at " + source.summary.worstZBand;
+      } else {
+        ({ topoOpts: nextTopo, action } = reinforceOrganizedOptions(source.topoOpts, mode, (source.reinforceSteps || 0) + 1));
+        action = "Winner pass: " + action;
+      }
+      if (source.spacingLocked && nextTopo.tipSpacingMm !== undefined && source.topoOpts.tipSpacingMm !== undefined &&
+          Number(nextTopo.tipSpacingMm) < Number(source.topoOpts.tipSpacingMm)) nextTopo.tipSpacingMm = source.topoOpts.tipSpacingMm;
+      await yieldToGc();
+      let ev = evaluatePoseWithSupports(source.pose, nextTopo, Math.min(64, screenTrials + 8), seed + 900 + (w + 1) * 73, false, "peel");
+      ev.basinLabel = source.basinLabel;
+      ev.reinforceSteps = (source.reinforceSteps || 0) + 1;
+      ev.spacingLocked = Boolean(source.spacingLocked);
+      if (rocking && !isBetterCandidate(ev, source)) {
+        const fb = reinforceOrganizedOptions(source.topoOpts, mode, (source.reinforceSteps || 0) + 1);
+        const fbTopo = { ...fb.topoOpts };
+        if (source.spacingLocked && fbTopo.tipSpacingMm !== undefined && source.topoOpts.tipSpacingMm !== undefined &&
+            Number(fbTopo.tipSpacingMm) < Number(source.topoOpts.tipSpacingMm)) fbTopo.tipSpacingMm = source.topoOpts.tipSpacingMm;
+        if (Array.isArray(source.topoOpts.antiRockBands)) fbTopo.antiRockBands = source.topoOpts.antiRockBands;
+        await yieldToGc();
+        const fbEv = evaluatePoseWithSupports(source.pose, fbTopo, Math.min(64, screenTrials + 8), seed + 900 + (w + 1) * 73, false, "peel");
+        fbEv.basinLabel = source.basinLabel;
+        fbEv.reinforceSteps = (source.reinforceSteps || 0) + 1;
+        fbEv.spacingLocked = Boolean(source.spacingLocked);
+        if (isBetterCandidate(fbEv, ev)) { ev = fbEv; action += "; used stiffening instead"; }
+      }
+      const kept = isBetterCandidate(ev, source);
+      iterations.push({
+        step: iterations.length + 1,
+        stage: "winner_reinforce",
+        basinLabel: source.basinLabel,
+        rotationDeg: source.pose ? source.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 },
+        overallPct: ev.summary.overallPct,
+        minZPct: ev.summary.minZPct,
+        worstZBand: ev.summary.worstZBand,
+        dominantMode: ev.summary.worstMode,
+        action: action + (kept ? "" : "; reverted to winner"),
+        supportVolumeMm3: Number(ev.volumeMm3.toFixed(0)),
+      });
+      if (kept) bestOverall = ev;
+      else break;
+    }
+  }
+
+  // Pose follow-up: a pose that screens poorly before reinforcement can become the best one once
+  // its necks and pillars are stiffened (reinforcement gains differ a lot between poses). When the
+  // winner is still well short of the target, give the unreinforced pose with the highest overall
+  // screening score the same reversible reinforcement steps, and switch only if it beats the winner.
+  if (supportEngine === "organized" && bestOverall && bestOverall.summary.overallProb < 0.6) {
+    const key = (p) => p ? [p.rotationDeg.rx, p.rotationDeg.ry, p.rotationDeg.rz].map((v) => Number(v).toFixed(1)).join("/") : "current";
+    const altPool = [];
+    for (const c of evaluatedCandidates) {
+      if (c.fullQuality || (c.reinforceSteps || 0) !== 0) continue;
+      if (key(c.pose) === key(bestOverall.pose)) continue;
+      const dup = altPool.findIndex((a) => key(a.pose) === key(c.pose));
+      if (dup >= 0) { if (c.summary.overallProb > altPool[dup].summary.overallProb) altPool[dup] = c; continue; }
+      altPool.push(c);
+    }
+    altPool.sort((a, b) => b.summary.overallProb - a.summary.overallProb);
+    // Reinforcement gains differ a lot between poses, so try the three best unreinforced poses.
+    for (const alt of altPool.slice(0, 3)) {
+      let cur = alt;
+      for (let w = 0; w < 3; w++) {
+        const mode = cur.summary.worstMode;
+        const rocking = mode === "hinge_rocking" || mode === "hinge_rock";
+        let nextTopo, action;
+        if (rocking) {
+          nextTopo = { ...cur.topoOpts };
+          const bands = Array.isArray(nextTopo.antiRockBands) ? nextTopo.antiRockBands.slice() : [];
+          const m = /z = (-?[\d.]+)-(-?[\d.]+) mm/.exec(String(cur.summary.worstZBand || ""));
+          const zHi = m ? Number(m[2]) : null;
+          if (zHi !== null && !bands.some((b) => Math.abs(b.zMaxMm - zHi) < 3)) bands.push({ zMinMm: 0, zMaxMm: zHi });
+          nextTopo.antiRockBands = bands;
+          action = "Pose follow-up: widened contact footprint for hinge rocking at " + cur.summary.worstZBand;
+        } else {
+          ({ topoOpts: nextTopo, action } = reinforceOrganizedOptions(cur.topoOpts, mode, (cur.reinforceSteps || 0) + 1));
+          action = "Pose follow-up: " + action;
+        }
+        if (cur.spacingLocked && nextTopo.tipSpacingMm !== undefined && cur.topoOpts.tipSpacingMm !== undefined &&
+            Number(nextTopo.tipSpacingMm) < Number(cur.topoOpts.tipSpacingMm)) nextTopo.tipSpacingMm = cur.topoOpts.tipSpacingMm;
+        await yieldToGc();
+        let ev = evaluatePoseWithSupports(cur.pose, nextTopo, Math.min(64, screenTrials + 8), seed + 900 + (w + 1) * 73, false, "peel");
+        ev.basinLabel = cur.basinLabel;
+        ev.reinforceSteps = (cur.reinforceSteps || 0) + 1;
+        ev.spacingLocked = Boolean(cur.spacingLocked);
+        if (rocking && !isBetterCandidate(ev, cur)) {
+          const fb = reinforceOrganizedOptions(cur.topoOpts, mode, (cur.reinforceSteps || 0) + 1);
+          const fbTopo = { ...fb.topoOpts };
+          if (Array.isArray(cur.topoOpts.antiRockBands)) fbTopo.antiRockBands = cur.topoOpts.antiRockBands;
+          await yieldToGc();
+          const fbEv = evaluatePoseWithSupports(cur.pose, fbTopo, Math.min(64, screenTrials + 8), seed + 900 + (w + 1) * 73, false, "peel");
+          fbEv.basinLabel = cur.basinLabel;
+          fbEv.reinforceSteps = (cur.reinforceSteps || 0) + 1;
+          fbEv.spacingLocked = Boolean(cur.spacingLocked);
+          if (isBetterCandidate(fbEv, ev)) { ev = fbEv; action += "; used stiffening instead"; }
+        }
+        const kept = isBetterCandidate(ev, cur);
+        iterations.push({
+          step: iterations.length + 1,
+          stage: "pose_followup",
+          basinLabel: cur.basinLabel,
+          rotationDeg: cur.pose ? cur.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 },
+          overallPct: ev.summary.overallPct,
+          minZPct: ev.summary.minZPct,
+          worstZBand: ev.summary.worstZBand,
+          dominantMode: ev.summary.worstMode,
+          action: action + (kept ? "" : "; reverted"),
+          supportVolumeMm3: Number(ev.volumeMm3.toFixed(0)),
+        });
+        if (!kept) break;
+        cur = ev;
+      }
+      if (cur !== alt && isBetterCandidate(cur, bestOverall)) bestOverall = cur;
+    }
+  }
+
+  // Blade fracture necks: once the tip necks and pillars have been stiffened, a remaining
+  // neck-bending limit is often a notched blade whose thin fracture neck (0.16 mm) bends under
+  // the peel load. Try a moderately wider blade fracture neck (still well under the web
+  // thickness, so the V-notched teeth stay the break-off point) and keep it only if the winner
+  // scores better on the unified score.
+  if (supportEngine === "organized" && bestOverall && !bestOverall.summary.targetMet) {
+    const source = bestOverall;
+    const curNeck = Number(source.topoOpts.bladeNeckWidthMm ?? 0.16);
+    const trialNeck = Math.min(0.26, Number((curNeck + 0.08).toFixed(2)));
+    if (trialNeck > curNeck + 1e-6) {
+      await yieldToGc();
+      const ev = evaluatePoseWithSupports(source.pose, { ...source.topoOpts, bladeNeckWidthMm: trialNeck }, Math.min(64, screenTrials + 8), seed + 900 + 3 * 73, false, "peel");
+      ev.basinLabel = source.basinLabel;
+      ev.reinforceSteps = source.reinforceSteps || 0;
+      ev.spacingLocked = Boolean(source.spacingLocked);
+      const kept = isBetterCandidate(ev, source);
+      iterations.push({
+        step: iterations.length + 1,
+        stage: "blade_neck",
+        basinLabel: source.basinLabel,
+        rotationDeg: source.pose ? source.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 },
+        overallPct: ev.summary.overallPct,
+        minZPct: ev.summary.minZPct,
+        worstZBand: ev.summary.worstZBand,
+        dominantMode: ev.summary.worstMode,
+        action: "Tried wider blade fracture neck " + trialNeck.toFixed(2) + " mm for Neck buckle" + (kept ? "" : "; reverted to winner"),
+        supportVolumeMm3: Number(ev.volumeMm3.toFixed(0)),
+      });
+      if (kept) bestOverall = ev;
+    }
+  }
+
   // ---------------------------------------------------------------- Stage 4: Final High-Trial Verification + Slice Island Closure
   report(88, "Stage 4: running " + finalTrials + "-trial verification on winning solution...");
   let verifiedTopoOpts = { ...bestOverall.topoOpts };
@@ -881,6 +1496,22 @@ export async function optimizeToTargetConfidence(input = {}) {
     seed + 7777,
     true
   );
+  const screeningWinnerSummary = bestOverall.summary;
+  // Keep the best-scored candidate through the final-check passes: island seeding and later
+  // passes must not replace a better verified candidate with a worse one.
+  const scoreKey = (c) => c.summary;
+  const isWorseScore = (cand, ref) => {
+    const a = scoreKey(cand), b = scoreKey(ref);
+    if (a.minZProb < b.minZProb - 0.005) return true;
+    if (a.minZProb > b.minZProb + 0.005) return false;
+    return a.overallProb < b.overallProb - 0.005;
+  };
+  let bestVerified = verified;
+  const keepIfNotWorse = (cand) => {
+    if (isWorseScore(cand, bestVerified)) return false;
+    bestVerified = cand;
+    return true;
+  };
   // Catch any residual above-plate slice islands (including tiny 0.02 mm2 overhangs) and seed support tips for them
   const verifiedPartPos = bestOverall.pose
     ? transformPartPositions(basePositions, {
@@ -917,6 +1548,11 @@ export async function optimizeToTargetConfidence(input = {}) {
       seed + 7777,
       true
     );
+    verified.basinLabel = bestOverall.basinLabel;
+    if (!keepIfNotWorse(verified)) {
+      verified = bestVerified;
+      verifiedTopoOpts = { ...bestVerified.topoOpts };
+    }
   }
   verified.basinLabel = bestOverall.basinLabel;
   // Anti-rocking pass: when the verified winner is limited by hinge rocking, neck thickening does
@@ -979,16 +1615,23 @@ export async function optimizeToTargetConfidence(input = {}) {
           action: (better ? "Kept" : "Tried") + " anti-rocking outriggers (" + added + " stabilizer tips)",
           supportVolumeMm3: Number(ev.volumeMm3.toFixed(0)),
         });
-        if (better) {
+        if (better && !isWorseScore(ev, bestVerified)) {
           ev.basinLabel = verified.basinLabel;
           verified = ev;
+          bestVerified = ev;
           verifiedTopoOpts = { ...verifiedTopoOpts, antiRockBands: bands };
+        } else if (better) {
+          antiRock.kept = false;
+          antiRock.rejectedForScore = true;
         }
       }
     } catch (e) {
       antiRock = { error: String(e && e.message || e) };
     }
   }
+
+  if (isWorseScore(verified, bestVerified)) verified = bestVerified;
+  verified.basinLabel = verified.basinLabel || bestOverall.basinLabel;
 
   const targetAchieved = verified.summary.targetMet;
   const bottleneck = targetAchieved ? null : diagnoseBottleneck(verified, targetConfidence, cal);
@@ -1031,7 +1674,11 @@ export async function optimizeToTargetConfidence(input = {}) {
       source: input.source || "local-workers",
     },
     summary: verified.summary,
+    screeningSummary: screeningWinnerSummary,
+    evaluation: { gridStepMm: CONFIDENCE_GRID_STEP_MM, layerSampling: "peel" },
+    tipSpacingMm: Number(verified.topoOpts?.tipSpacingMm ?? densityOpts.tipSpacingMm ?? null),
     antiRock,
+    poseSearch,
     basinsExplored: screenCount,
     exploredOrientations: screened.map((s) => ({
       label: s.basinLabel,

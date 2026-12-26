@@ -179,8 +179,12 @@ export function evaluateLayerMechanics(layer, membrane, grid, contacts, contactS
   // Gather active contacts that have reached or support height z
   // A contact at zContact supports the growing part for all layers z >= zContact - 0.15 mm
   const activeIdx = [];
+  let nStrengthActive = 0;
   for (let i = 0; i < contacts.length; i++) {
-    if (contacts[i].zMm <= z + 0.15) activeIdx.push(i);
+    if (contacts[i].zMm <= z + 0.15) {
+      activeIdx.push(i);
+      if (!contacts[i].rockingOnly) nStrengthActive++;
+    }
   }
   const nActive = activeIdx.length;
 
@@ -212,7 +216,7 @@ export function evaluateLayerMechanics(layer, membrane, grid, contacts, contactS
   const rimStressMpa = (rimPeakForceN * 20.0) / Math.max(rimSectionMm2, 1.0);
   const rimMargin = rimStressMpa > 1e-9 ? (resin.partRimStrengthMpa / rimStressMpa) : 99.0;
 
-  if (nActive === 0) {
+  if (nActive === 0 || nStrengthActive === 0) {
     // Unsupported island or part layer before any support contact!
     return {
       zMm: z,
@@ -246,6 +250,7 @@ export function evaluateLayerMechanics(layer, membrane, grid, contacts, contactS
   for (let a = 0; a < nActive; a++) {
     const idx = activeIdx[a];
     const c = contacts[idx];
+    if (contacts[idx].rockingExclude) continue;
     const k = contactStiffnesses[idx].kAxial;
     sumK += k;
     sumKu += k * c.longMm;
@@ -261,6 +266,7 @@ export function evaluateLayerMechanics(layer, membrane, grid, contacts, contactS
   for (let a = 0; a < nActive; a++) {
     const idx = activeIdx[a];
     const c = contacts[idx];
+    if (c.rockingExclude) continue;
     const k = contactStiffnesses[idx].kAxial;
     const du = c.longMm - uc;
     const dv = c.shortMm - vc;
@@ -325,10 +331,11 @@ export function evaluateLayerMechanics(layer, membrane, grid, contacts, contactS
         if (fn <= 0) continue;
         const u = coordLong[i];
         // Find nearest active contact
-        let bestA = 0;
+        let bestA = -1;
         let bestD2 = Infinity;
         for (let a = 0; a < nActive; a++) {
           const c = contacts[activeIdx[a]];
+          if (c.rockingOnly) continue;
           const du = c.longMm - u;
           const dv = c.shortMm - v;
           const d2 = du * du + dv * dv;
@@ -337,6 +344,7 @@ export function evaluateLayerMechanics(layer, membrane, grid, contacts, contactS
             bestA = a;
           }
         }
+        if (bestA < 0) continue;
         localFrontForce[bestA] += fn;
         sumLocalFront += fn;
       }
@@ -409,7 +417,7 @@ export function evaluateLayerMechanics(layer, membrane, grid, contacts, contactS
 
     // Mode 4a: Thin-wall blade line force <= 1.0 N/mm on <= 2.0 mm walls
     let bladeM = 99.0;
-    if (st.kind === "blade") {
+    if (st.kind === "blade" && !c.rockingOnly) {
       const qBlade = fz / Math.max(st.bladeLen, 0.5);
       if (qBlade > maxBladeLineForceNPerMm) maxBladeLineForceNPerMm = qBlade;
       const limit = st.wallMm <= resin.thinWallThresholdMm
@@ -419,7 +427,10 @@ export function evaluateLayerMechanics(layer, membrane, grid, contacts, contactS
       if (bladeM < worstBladeMargin) worstBladeMargin = bladeM;
     }
 
-    const cMargin = Math.min(tipM, neckM, deflM, bladeM);
+    let cMargin = Math.min(tipM, neckM, deflM, bladeM);
+    // Distributed blade samples shape the rocking footprint only; blade strength is checked on
+    // the blade's own full-section strength contact, so samples never become the worst contact.
+    if (c.rockingOnly) cMargin = 99.0;
     const cStress = Math.max(sigmaTip, sigmaNeck);
 
     contactForceN[a] = fz;
@@ -427,9 +438,11 @@ export function evaluateLayerMechanics(layer, membrane, grid, contacts, contactS
     contactDeflectionMm[a] = deflMm;
     contactMargin[a] = cMargin;
 
-    if (tipM < worstTipMargin) worstTipMargin = tipM;
-    if (neckM < worstNeckMargin) worstNeckMargin = neckM;
-    if (deflMm > maxTipDeflectionMm) maxTipDeflectionMm = deflMm;
+    if (!c.rockingOnly) {
+      if (tipM < worstTipMargin) worstTipMargin = tipM;
+      if (neckM < worstNeckMargin) worstNeckMargin = neckM;
+      if (deflMm > maxTipDeflectionMm) maxTipDeflectionMm = deflMm;
+    }
   }
 
   const deflectionMargin = maxTipDeflectionMm > 1e-9

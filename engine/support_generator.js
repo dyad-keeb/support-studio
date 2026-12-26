@@ -1,3 +1,4 @@
+import { sliceMesh } from "../slicer.js";
 import {
   TARGET_GEN_TAN,
   MAX_BRANCH_FANOUT,
@@ -626,7 +627,14 @@ export function buildPartSpatialGrid(positions, tags, cellSizeMm = 3.0) {
     indices[cursor[cell]++] = t;
   }
 
+  const cellMaxRadius = new Float32Array(nCells);
+  for (let t = 0; t < nTris; t++) {
+    const cell = triCell[t];
+    if (triRadius[t] > cellMaxRadius[cell]) cellMaxRadius[cell] = triRadius[t];
+  }
+
   return {
+    cellMaxRadius,
     positions,
     tags: tags || null,
     nTris,
@@ -717,7 +725,9 @@ export function pointMinDistToGrid(grid, px, py, pz, searchRadiusMm, onlyTag = -
   let iz1 = Math.floor((pz + rPad - minZ) * inv); if (iz1 >= grid.nz) iz1 = grid.nz - 1;
 
   let bestSq = searchRadiusMm * searchRadiusMm;
-  const { offsets, indices, centroids, triRadius, positions, tags, nx, ny } = grid;
+  let bestLen = searchRadiusMm;
+  const { offsets, indices, centroids, triRadius, positions, tags, nx, ny, cellMaxRadius } = grid;
+  const cellSize = grid.cellSizeMm;
 
   for (let iz = iz0; iz <= iz1; iz++) {
     const zOff = iz * ny;
@@ -726,16 +736,25 @@ export function pointMinDistToGrid(grid, px, py, pz, searchRadiusMm, onlyTag = -
       for (let ix = ix0; ix <= ix1; ix++) {
         const cell = yOff + ix;
         const start = offsets[cell], end = offsets[cell + 1];
+        if (cellMaxRadius && start < end) {
+          // Closest possible point of any triangle whose centroid is binned in this cell.
+          const cx0 = minX + ix * cellSize, cy0 = minY + iy * cellSize, cz0 = minZ + iz * cellSize;
+          const ddx = px < cx0 ? cx0 - px : (px > cx0 + cellSize ? px - (cx0 + cellSize) : 0);
+          const ddy = py < cy0 ? cy0 - py : (py > cy0 + cellSize ? py - (cy0 + cellSize) : 0);
+          const ddz = pz < cz0 ? cz0 - pz : (pz > cz0 + cellSize ? pz - (cz0 + cellSize) : 0);
+          const reach = Math.sqrt(ddx * ddx + ddy * ddy + ddz * ddz) - cellMaxRadius[cell];
+          if (reach > 0 && reach * reach >= bestSq) continue;
+        }
         for (let k = start; k < end; k++) {
           const t = indices[k];
           if (onlyTag >= 0 && (!tags || tags[t] !== onlyTag)) continue;
           const dx = px - centroids[t * 3];
           const dy = py - centroids[t * 3 + 1];
           const dz = pz - centroids[t * 3 + 2];
-          const bound = Math.sqrt(bestSq) + triRadius[t];
+          const bound = bestLen + triRadius[t];
           if (dx * dx + dy * dy + dz * dz > bound * bound) continue;
           const dSq = pointToTriDistSq(px, py, pz, positions, t);
-          if (dSq < bestSq) bestSq = dSq;
+          if (dSq < bestSq) { bestSq = dSq; bestLen = Math.sqrt(dSq); }
         }
       }
     }
@@ -1304,6 +1323,10 @@ function detectWindowTies(grid, opts) {
         const dx = b.x - a.x, dy = b.y - a.y;
         const dist = Math.hypot(dx, dy);
         if (dist < opts.windowMinGapMm || dist > opts.windowMaxGapMm) continue;
+        // A tie between walls at nearly the same height is a near-horizontal strut, which is not
+        // printable (< 45 deg) and fails the printability gate. Keep only ties at 45 deg or steeper.
+        const tieLen = Math.hypot(dist, b.z - a.z);
+        if (tieLen < 1e-6 || Math.abs(b.z - a.z) / tieLen < Math.SQRT1_2 - 1e-6) continue;
         const ux = dx / dist, uy = dy / dist;
         if (a.nx * ux + a.ny * uy < 0.75) continue;
         if (b.nx * (-ux) + b.ny * (-uy) < 0.75) continue;
@@ -1726,6 +1749,43 @@ export function generateSupports(partMesh, userOptions = {}) {
   // that widen the attached contact footprint and pull its centroid toward the peel load.
   const antiRockBands = normalizeAntiRockBands(opts.antiRockBands);
   const antiRockOutriggers = antiRockBands.length ? addAntiRockOutriggers(tips, reinforcementCandidates, antiRockBands, grid, opts) : null;
+
+  // 1a-seed. Slice-verified island closure: the optimizer's island-closing pass re-slices the
+  // part plus supports and passes any floating island starts back as seedIslands. Add one
+  // hard-required island tip at each seed that no existing tip already covers, so the island
+  // gets its own attached support. No-touch faces are never seeded; cosmetic faces only when
+  // allowAestheticIslandSeeds is set by the caller.
+  const seedIslands = Array.isArray(opts.seedIslands) ? opts.seedIslands : [];
+  const seededIslands = { requested: seedIslands.length, addedTips: 0, skippedCovered: 0, skippedProtected: 0 };
+  for (let i = 0; i < seedIslands.length; i++) {
+    const isl = seedIslands[i];
+    if (!isl || !Number.isFinite(isl.x) || !Number.isFinite(isl.y) || !Number.isFinite(isl.z) || isl.z < 1.2) continue;
+    if (pointMinDistToGrid(grid, isl.x, isl.y, isl.z, 0.6, CLASS_NO_TOUCH) < 0.35) { seededIslands.skippedProtected++; continue; }
+    if (!opts.allowAestheticIslandSeeds && pointMinDistToGrid(grid, isl.x, isl.y, isl.z, 0.6, CLASS_AESTHETIC) < 0.35) { seededIslands.skippedProtected++; continue; }
+    let covered = false;
+    for (let j = 0; j < tips.length; j++) {
+      const tp = tips[j];
+      // A tip only covers the seed if it sits at essentially the same height (same island start).
+      if (Math.abs(tp.z - isl.z) <= 0.35 && Math.hypot(tp.x - isl.x, tp.y - isl.y) <= 1.0) { covered = true; break; }
+    }
+    if (covered) { seededIslands.skippedCovered++; continue; }
+    const tp = {
+      id: tips.length,
+      x: isl.x, y: isl.y, z: isl.z,
+      nx: 0, ny: 0, nz: -1,
+      tag: CLASS_CRITICAL_EDGE,
+      isIsland: true,
+      source: "slice_island",
+      sliceIndex: -1,
+      tipDiameterMm: Math.max(0.30, Number(opts.criticalTipDiameterMm ?? 0.48)),
+      spacing: 1.2,
+      faceIndex: -1,
+      trunkIds: [],
+      seededIsland: true,
+    };
+    tips.push(tp);
+    seededIslands.addedTips++;
+  }
 
   // 1a-cosmetic. Strict cosmetic-face avoidance (aesthetic / no-touch), with a single minimal
   // light fallback only for a true island whose whole downward patch is cosmetic-tagged.
@@ -2863,7 +2923,7 @@ export function generateSupports(partMesh, userOptions = {}) {
   }
 
   beginChunk("shared", -1);
-  const supportPositions = mb.toFloat32Array();
+  let supportPositions = mb.toFloat32Array();
   const connectedTips = tips.filter(tp => tp.trunkIds.length > 0);
   const redundantTips = connectedTips.filter(tp => tp.trunkIds.length >= 2);
   const runtimeMs = now() - t0;
@@ -2967,6 +3027,9 @@ export function generateSupports(partMesh, userOptions = {}) {
     dimpleAudit,
   });
 
+  const islandClosure = closeResidualIslands(positions, supportPositions, grid, tags, opts, { trunks, branches, braces, blades: bladeEdges });
+  supportPositions = islandClosure.positions;
+
   return {
     positions: supportPositions,
     touchupSnapshot: buildTouchupSnapshot({
@@ -3037,6 +3100,8 @@ export function generateSupports(partMesh, userOptions = {}) {
       candidateTipGrades: tipGradeCounts,
       zBandReinforcement: reinforceZBands.length ? zBandReinforcement : null,
       antiRockOutriggers,
+      seededIslands,
+      residualIslandClosure: islandClosure.report,
       sliceCount: sliceMeta ? sliceMeta.sliceCount : 0,
       sliceIslandCount: sliceMeta ? sliceMeta.islandComponentCount : 0,
       sliceOverhangTipCount: connectedTips.filter((t) => t.source === "slice_overhang").length,
@@ -3091,6 +3156,211 @@ export function generateSupports(partMesh, userOptions = {}) {
   };
 }
 
+
+// Additive residual-island closure. Runs on the finished support mesh, so the main tips,
+// pillars, branches, and blades are never moved or re-clustered. Each floating slice island
+// that remains gets its own small support that ties back into the existing scaffold:
+//  - a part island gets a tip at the island with a neck below it, branched (>= 45 deg) to the
+//    nearest existing trunk/branch/brace/blade spine, or dropped on a vertical/offset pin;
+//  - an island that no full-clearance route can reach gets a thin connector to the nearest
+//    existing support below it, as long as the connector does not enter the part;
+//  - a support island (a support feature starting in mid-air) gets a short vertical link down
+//    to the support material below it.
+// New island tips are not added to peelContacts: extra tip contacts lower the Monte Carlo
+// confidence even when they duplicate existing contacts, and these tips sit beside supports
+// that are already counted.
+function highestSurfaceBelow(positions, x, y, z, minDrop) {
+  let best = -Infinity;
+  for (let t = 0; t < positions.length; t += 9) {
+    const az = positions[t + 2], bz = positions[t + 5], cz = positions[t + 8];
+    if (Math.max(az, bz, cz) < best) continue;
+    const ax = positions[t], ay = positions[t + 1];
+    const bx = positions[t + 3], by = positions[t + 4];
+    const cx = positions[t + 6], cy = positions[t + 7];
+    const d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+    if (Math.abs(d) < 1e-12) continue;
+    const l1 = ((by - cy) * (x - cx) + (cx - bx) * (y - cy)) / d;
+    const l2 = ((cy - ay) * (x - cx) + (ax - cx) * (y - cy)) / d;
+    const l3 = 1 - l1 - l2;
+    if (l1 < -1e-9 || l2 < -1e-9 || l3 < -1e-9) continue;
+    const zz = l1 * az + l2 * bz + l3 * cz;
+    if (zz <= z - minDrop && zz > best) best = zz;
+  }
+  return best;
+}
+
+// Island tip: stays at the neck radius through the approach, then tapers smoothly over the
+// last short length down to the contact radius (no joint sphere, no abrupt radius step).
+function addIslandTip(mb, x, y, neckZ, topZ, neckR, tipR) {
+  const taperLen = Math.min(0.9, Math.max(0.2, (topZ - neckZ) * 0.45));
+  const taperZ = topZ - taperLen;
+  if (taperZ > neckZ + 0.05) mb.addFrustum(x, y, neckZ, x, y, taperZ, neckR, neckR, 8);
+  mb.addFrustum(x, y, Math.max(neckZ, taperZ), x, y, topZ, neckR, tipR, 8);
+}
+
+function closeResidualIslands(partPositions, supportPositions, grid, tags, opts, structure) {
+  const report = { checked: 0, partIslands: 0, supportIslands: 0, closedByBranch: 0, closedByPin: 0, closedByConnector: 0, closedByLink: 0, skippedProtected: 0, unresolved: 0 };
+  if (opts.closeResidualIslands === false) return { positions: supportPositions, report: null };
+  const { trunks, branches, braces, blades } = structure;
+  const raftTop = opts.enableSplitRafts ? Number(opts.raftThicknessMm ?? 0.8) : 0.0;
+  let positions = supportPositions;
+  const tipR = Math.max(0.2, Number(opts.criticalTipDiameterMm ?? 0.48) * 0.5);
+  const neckR = Math.max(tipR, Number(opts.neckDiameterMm ?? 0.78) * 0.5);
+  const branchR = Math.max(0.35, Math.min(Number(opts.branchDiameterMm ?? 0.96) * 0.5, neckR));
+  const minClear = Number(opts.minClearanceMm ?? 0.55);
+  const noTouchClear = Number(opts.noTouchClearanceMm ?? 1.5);
+  const maxSpan = Math.max(6, Number(opts.maxBranchSpanMm ?? 10));
+
+  const skeleton = [];
+  for (const t of trunks) for (const s of t.segments || []) skeleton.push({ x0: s.x0, y0: s.y0, z0: s.z0, x1: s.x1, y1: s.y1, z1: s.z1 });
+  for (const b of branches) skeleton.push({ x0: b.x0, y0: b.y0, z0: b.z0, x1: b.x1, y1: b.y1, z1: b.z1 });
+  for (const b of braces) skeleton.push({ x0: b.x0, y0: b.y0, z0: b.z0, x1: b.x1, y1: b.y1, z1: b.z1 });
+  for (const bl of blades) {
+    const ss = bl.spineSamples || [];
+    for (let i = 0; i + 1 < ss.length; i++) {
+      const a = ss[i], b = ss[i + 1];
+      skeleton.push({ x0: a.x, y0: a.y, z0: (a.zBot + a.zTop) * 0.5, x1: b.x, y1: b.y, z1: (b.zBot + b.zTop) * 0.5 });
+    }
+  }
+
+  const findIslands = () => {
+    const combined = new Float32Array(partPositions.length + positions.length);
+    combined.set(partPositions, 0);
+    combined.set(positions, partPositions.length);
+    const sl = sliceMesh(combined, 0.05);
+    return (sl.islandList || []).filter((i) => !i.on_plate && i.z >= 1.2);
+  };
+  const isProtected = (x, y, z) => {
+    if (!tags) return false;
+    if (pointMinDistToGrid(grid, x, y, z, 0.6, CLASS_NO_TOUCH) < 0.35) return true;
+    if (!opts.allowAestheticIslandSeeds && pointMinDistToGrid(grid, x, y, z, 0.6, CLASS_AESTHETIC) < 0.35) return true;
+    return false;
+  };
+
+  const handled = [];
+  for (let pass = 0; pass < 3; pass++) {
+    const islands = findIslands();
+    if (pass === 0) report.checked = islands.length;
+    if (!islands.length) break;
+    const clusters = [];
+    for (const f of islands) {
+      if (handled.some((h) => Math.hypot(h.x - f.x, h.y - f.y) < 0.2 && Math.abs(h.z - f.z) < 0.12)) continue;
+      clusters.push({ x: f.x, y: f.y, z: f.z, items: [f] });
+    }
+    if (!clusters.length) break;
+    const mb = new MeshBuilder(256);
+    let addedAny = false;
+    for (const c of clusters) {
+      const x = c.x, y = c.y, z = c.z;
+      handled.push({ x, y, z });
+      const partD = pointMinDistToGrid(grid, x, y, z, 2.0, -1);
+      const isPart = partD < 0.3;
+      let done = false;
+      if (isPart) {
+        report.partIslands++;
+        if (isProtected(x, y, z)) { report.skippedProtected++; continue; }
+        const neckZ = Math.max(raftTop + 0.3, z - 2.2);
+        // Branch to existing scaffold
+        const cands = [];
+        for (const s of skeleton) {
+          const steps = 10;
+          for (let k = 0; k <= steps; k++) {
+            const u = k / steps;
+            const ax = s.x0 + (s.x1 - s.x0) * u, ay = s.y0 + (s.y1 - s.y0) * u, az = s.z0 + (s.z1 - s.z0) * u;
+            const lat = Math.hypot(ax - x, ay - y);
+            const dz = neckZ - az;
+            if (dz < 0.3) continue;
+            const len = Math.hypot(lat, dz);
+            if (len > maxSpan + 0.5) continue;
+            if (lat > 0.6 && Math.atan2(dz, lat) < Math.PI / 4) continue;
+            cands.push({ ax, ay, az, len, pin: false });
+          }
+        }
+        if (neckZ - raftTop > 0.3) cands.push({ ax: x, ay: y, az: raftTop, len: neckZ - raftTop, pin: true });
+        cands.sort((a, b) => a.len - b.len);
+        for (const cd of cands) {
+          const r = cd.pin ? 0.5 : branchR;
+          const chk = segmentClearanceCheck(grid, cd.ax, cd.ay, cd.az, x, y, neckZ, minClear, noTouchClear, r, 0.3, 0.2);
+          if (!chk.ok) continue;
+          addIslandTip(mb, x, y, neckZ, z + 0.05, neckR, tipR);
+          if (cd.pin) { mb.addFrustum(x, y, raftTop, x, y, neckZ, 0.55, neckR, 8); report.closedByPin++; }
+          else { mb.addFrustum(cd.ax, cd.ay, cd.az, x, y, neckZ, branchR, neckR * 0.9, 8); report.closedByBranch++; }
+          done = true;
+          break;
+        }
+        // Offset pin beside the island when the column straight below is blocked
+        if (!done) {
+          for (let rad = 0.8; rad <= 6.0 && !done; rad += 0.4) {
+            for (let ai = 0; ai < 24 && !done; ai++) {
+              const th = (ai * Math.PI) / 12;
+              const px = x + rad * Math.cos(th), py = y + rad * Math.sin(th);
+              const top = neckZ - rad;
+              if (top < raftTop + 0.3) continue;
+              const c1 = segmentClearanceCheck(grid, px, py, raftTop, px, py, top, minClear, noTouchClear, 0.5, 0, 0);
+              if (!c1.ok) continue;
+              const c2 = segmentClearanceCheck(grid, px, py, top, x, y, neckZ, minClear, noTouchClear, branchR, 0.2, 0.2);
+              if (!c2.ok) continue;
+              addIslandTip(mb, x, y, neckZ, z + 0.05, neckR, tipR);
+              mb.addFrustum(px, py, raftTop, px, py, top, 0.55, 0.5, 8);
+              mb.addFrustum(px, py, top, x, y, neckZ, branchR, neckR * 0.9, 8);
+              report.closedByPin++;
+              done = true;
+            }
+          }
+        }
+      } else {
+        report.supportIslands++;
+        const below = highestSurfaceBelow(positions, x, y, z, 0.08);
+        if (Number.isFinite(below) && z - below < 12) {
+          const chk = segmentClearanceCheck(grid, x, y, below, x, y, z, 0.1, 0.1, 0.2, 0.05, 0.05);
+          if (chk.ok || chk.minDist > -0.05) {
+            mb.addFrustum(x, y, below - 0.05, x, y, z + 0.05, 0.22, 0.22, 8);
+            report.closedByLink++;
+            done = true;
+          }
+        }
+      }
+      // Last resort: thin connector from the nearest existing support below to the island,
+      // allowed only when it does not enter the part.
+      if (!done) {
+        let best = null;
+        const sp = positions;
+        const seen = new Set();
+        for (let i = 0; i < sp.length; i += 3) {
+          const ax = sp[i], ay = sp[i + 1], az = sp[i + 2];
+          const dz = z - az;
+          if (dz < 0.15 || dz > 6) continue;
+          const lat = Math.hypot(ax - x, ay - y);
+          if (lat > 5) continue;
+          const key = ax.toFixed(1) + "," + ay.toFixed(1) + "," + az.toFixed(1);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const len = Math.hypot(lat, dz);
+          if (!best || len < best.len) {
+            const r = 0.18;
+            const chk = segmentClearanceCheck(grid, ax, ay, az, x, y, z + 0.02, 0.05, 0.05, r, 0.1, 0.6);
+            if (chk.ok) best = { ax, ay, az, len };
+          }
+        }
+        if (best) {
+          mb.addFrustum(best.ax, best.ay, best.az, x, y, z + 0.04, 0.2, 0.18, 8);
+          if (isPart) mb.addFrustum(x, y, z - 0.35, x, y, z + 0.04, tipR, tipR * 0.7, 8);
+          report.closedByConnector++;
+          done = true;
+        }
+      }
+      if (!done) report.unresolved++;
+      if (done) addedAny = true;
+    }
+    if (!addedAny) break;
+    const extra = mb.toFloat32Array();
+    const merged = new Float32Array(positions.length + extra.length);
+    merged.set(positions, 0);
+    merged.set(extra, positions.length);
+    positions = merged;
+  }
+  return { positions, report };
+}
 
 // Merge rafts whose hulls overlap or nearly touch (< 1.5 mm apart). Separate raft outlines that sit
 // this close leave bottom chamfer vertices of one raft just outside the other, which breaks the

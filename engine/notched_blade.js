@@ -557,7 +557,19 @@ function buildBladeEdgeTable(positions) {
   const nTris = Math.floor(positions.length / 9);
   const normals = new Float32Array(nTris * 3);
   const map = new Map();
-  const vk = (i) => Math.round(positions[i] * 1000) + "," + Math.round(positions[i + 1] * 1000) + "," + Math.round(positions[i + 2] * 1000);
+  // Vertex ids keyed by quantized coordinates (same 0.001 mm quantization as the old string keys).
+  const vid = new Map();
+  const vkeyStr = [];
+  const vk = (i) => {
+    const qx = Math.round(positions[i] * 1000), qy = Math.round(positions[i + 1] * 1000), qz = Math.round(positions[i + 2] * 1000);
+    let m = vid.get(qx);
+    if (!m) { m = new Map(); vid.set(qx, m); }
+    let m2 = m.get(qy);
+    if (!m2) { m2 = new Map(); m.set(qy, m2); }
+    let id = m2.get(qz);
+    if (id === undefined) { id = vkeyStr.length; m2.set(qz, id); vkeyStr.push(qx + "," + qy + "," + qz); }
+    return id;
+  };
   for (let t = 0; t < nTris; t++) {
     const b = t * 9;
     const ux = positions[b + 3] - positions[b], uy = positions[b + 4] - positions[b + 1], uz = positions[b + 5] - positions[b + 2];
@@ -572,13 +584,13 @@ function buildBladeEdgeTable(positions) {
     for (let e = 0; e < 3; e++) {
       const a = ks[e], c = ks[(e + 1) % 3];
       if (a === c) continue;
-      const key = a < c ? a + "|" + c : c + "|" + a;
+      const key = vkeyStr[a] < vkeyStr[c] ? a * 4194304 + c : c * 4194304 + a;
       let arr = map.get(key);
       if (!arr) { arr = []; map.set(key, arr); }
       arr.push(t * 3 + e);
     }
   }
-  return { map, normals, nTris };
+  return { map, normals, nTris, vkeyStr };
 }
 
 function buildDownRayIndex(positions, bounds, cell) {
@@ -643,14 +655,14 @@ export function detectGeometricEdgeRuns(grid, rawOpts = {}, pointMinDistFn = nul
   const minLen = Math.max(1.0, Number(opts.bladeMinRunLengthMm ?? 4.0));
   const straightTol = 0.35;
   const noTouchClear = Number(opts.noTouchClearanceMm ?? 1.2);
-  const { map, normals } = buildBladeEdgeTable(positions);
+  const { map, normals, vkeyStr } = buildBladeEdgeTable(positions);
   const rayIdx = buildDownRayIndex(positions, bounds, 2.0);
   const edges = [];
   for (const [key, arr] of map) {
     const tris = [];
     for (const v of arr) { const t = Math.floor(v / 3); if (!tris.includes(t)) tris.push(t); }
     if (tris.length < 2) continue;
-    const [kA, kB] = key.split("|");
+    const kA = vkeyStr[Math.floor(key / 4194304)], kB = vkeyStr[key % 4194304];
     const p0 = kA.split(",").map((v) => Number(v) / 1000);
     const p1 = kB.split(",").map((v) => Number(v) / 1000);
     const dx = p1[0] - p0[0], dy = p1[1] - p0[1], dz = p1[2] - p0[2];
@@ -2512,7 +2524,7 @@ export function dropUnlinkedGeometricBlades({ blades, trunks, roots, branches })
 }
 
 // Convert planned notched blades into accurate peelContacts reflecting true fracture-neck area.
-export function bladePeelContacts(blades, opts = {}) {
+function bladePeelContactSingle(blades, opts = {}) {
   const out = [];
   const braceSpacing = Number(opts.braceSpacingZMm ?? 11.0);
   for (let i = 0; i < (blades || []).length; i++) {
@@ -2546,6 +2558,58 @@ export function bladePeelContacts(blades, opts = {}) {
       dutyCycle: duty,
       effectiveNeckAreaMm2: Number(bl.effectiveNeckAreaMm2 ?? 0),
     });
+  }
+  return out;
+}
+
+// Peel / Monte Carlo contact accounting for notched blades.
+// A blade touches the part along its whole edge, starting at its bottom (low) end, but a single
+// contact at the blade midpoint only becomes active once the layer passes the midpoint, and it
+// puts the blade's whole stiffness at one XY point. Represent each blade as several contacts
+// distributed along its length from the bottom edge up to the top edge. Load sharing: the
+// blade's contact length, tooth count and effective neck area are split evenly across the
+// samples and every sample keeps the full blade's height for stiffness, so the summed area and
+// stiffness of a blade are unchanged once the whole blade is printed (no artificial weakening
+// or strengthening), while the lower samples engage as soon as their part of the edge exists.
+const BLADE_CONTACT_SPACING_MM = 4.0;
+const BLADE_CONTACT_MAX_SAMPLES = 8;
+
+export function bladePeelContacts(blades, opts = {}) {
+  const singles = bladePeelContactSingle(blades, opts);
+  if (opts.distributeBladeContacts === false) return singles;
+  const out = [];
+  for (let i = 0; i < singles.length; i++) {
+    const c = singles[i];
+    const bl = blades[i];
+    const pts = [bl && bl.x0, bl && bl.y0, bl && bl.z0, bl && bl.x1, bl && bl.y1, bl && bl.z1].map(Number);
+    if (!bl || !pts.every(Number.isFinite)) { out.push(c); continue; }
+    let [x0, y0, z0, x1, y1, z1] = pts;
+    if (z1 < z0) { [x0, x1] = [x1, x0]; [y0, y1] = [y1, y0]; [z0, z1] = [z1, z0]; }
+    const len = Math.hypot(x1 - x0, y1 - y0, z1 - z0);
+    const n = Math.max(1, Math.min(BLADE_CONTACT_MAX_SAMPLES, Math.ceil(len / BLADE_CONTACT_SPACING_MM)));
+    if (n <= 1) { out.push(c); continue; }
+    // Strength contact: the original single blade contact (full section, active from the midpoint),
+    // kept unchanged so splitting never weakens the blade's own capacity check.
+    out.push({ ...c, bladeStrengthContact: true, bladeGroup: i, rockingExclude: true });
+    for (let k = 0; k < n; k++) {
+      // Sample centers of n equal segments, ordered from the bottom edge upward.
+      const t = (k + 0.5) / n;
+      const z = z0 + (z1 - z0) * t;
+      out.push({
+        ...c,
+        longMm: x0 + (x1 - x0) * t,
+        shortMm: y0 + (y1 - y0) * t,
+        zMm: z,
+        bladeLengthMm: Number(c.bladeLengthMm) / n,
+        toothCount: Number(c.toothCount || 0) / n,
+        effectiveNeckAreaMm2: Number(c.effectiveNeckAreaMm2 || 0) / n,
+        bladeSampleIndex: k,
+        bladeGroup: i,
+        rockingOnly: true,
+        bladeSampleCount: n,
+        bladeMidZMm: c.zMm,
+      });
+    }
   }
   return out;
 }

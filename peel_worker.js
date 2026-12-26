@@ -162,12 +162,14 @@ export function applyPose(mesh, pose) {
 }
 
 // ---------------------------------------------------------------- layers + contacts
-function sampleHeights(partMesh, opt) {
+export function sampleHeights(partMesh, opt) {
   const step = Math.max(0.5, Number(opt.zStepMm ?? 4));
   const zTop = partMesh.bounds.zMax;
   const zBot = partMesh.bounds.zMin;
   let start = Number(opt.zStartMm ?? 8);
-  let end = Number(opt.zEndMm ?? 76);
+  // Cover the full part height. An explicit zEndMm still caps the timeline; otherwise the
+  // last sample sits just below the top of the part (tall parts are no longer cut off at 76 mm).
+  let end = opt.zEndMm !== undefined && opt.zEndMm !== null ? Number(opt.zEndMm) : zTop - 0.25 * step;
   // Models whose height range differs from the Ripple case calibration range: cover the part span instead.
   if (!(zTop > start + step)) { start = zBot + 0.5 * step; end = zTop - 0.25 * step; }
   else if (zTop < end) end = zTop - 0.25 * step;

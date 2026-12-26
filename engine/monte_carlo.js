@@ -32,7 +32,7 @@ import {
   REFERENCE_TRANSITION_KT,
 } from "./support_mechanics.js";
 
-import { runPeelJob, zBandLabel } from "../peel_worker.js";
+import { runPeelJob, zBandLabel, sampleHeights } from "../peel_worker.js";
 
 import {
   sliceMeshAtZ,
@@ -220,7 +220,11 @@ export function prepareMonteCarloModel(input = {}) {
   const baseVat = normalizeVatConfig(input.vat ? { ...simParams.vat, ...input.vat } : simParams.vat);
   const baseResin = normalizeResinParams(input.resin ? { ...simParams.resin, ...input.resin } : simParams.resin);
   const isLcdOrigin = input.isLcdOrigin !== undefined ? Boolean(input.isLcdOrigin) : true;
-  const maxLayers = Math.max(4, Math.min(18, Number(input.maxLayers ?? 10)));
+  // "peel" layer sampling evaluates the same full-height layer set as the peel timeline.
+  const peelLayers = input.layerSampling === "peel";
+  const maxLayers = peelLayers
+    ? Math.max(4, Math.min(64, Number(input.maxLayers ?? 64)))
+    : Math.max(4, Math.min(18, Number(input.maxLayers ?? 10)));
 
   let layers = input.layers || null;
   let contacts = input.contacts || null;
@@ -243,11 +247,14 @@ export function prepareMonteCarloModel(input = {}) {
     const span = Math.max(1.0, zTop - zBot);
     const nSlice = Math.max(6, Math.min(maxLayers, Math.round(span / 6.0) + 2));
     const pixelMm = Number(input.pixelMm ?? 1.0);
-    const zHeights = [];
-    for (let i = 0; i < nSlice; i++) {
-      const frac = nSlice === 1 ? 0.5 : i / (nSlice - 1);
-      const z = zBot + (0.06 + 0.88 * frac) * span;
-      zHeights.push(Number(z.toFixed(3)));
+    let zHeights = [];
+    if (peelLayers) zHeights = sampleHeights(partMesh, input.peelOptions || {});
+    if (!zHeights.length) {
+      for (let i = 0; i < nSlice; i++) {
+        const frac = nSlice === 1 ? 0.5 : i / (nSlice - 1);
+        const z = zBot + (0.06 + 0.88 * frac) * span;
+        zHeights.push(Number(z.toFixed(3)));
+      }
     }
 
     layers = [];
