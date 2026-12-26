@@ -19,6 +19,7 @@ import { createPlateLayoutUI } from './plate_ui.js';
 import { createMonteCarloUI } from './mc_ui.js';
 import { selfHealZBands } from './engine/confidence_optimizer.js';
 import { subsampleForAnalysis, subsamplePairForAnalysis } from './engine/mesh_subsample.js';
+import { detectMeshLocalMinima } from './engine/slice_tips.js';
 
 const $ = (id) => document.getElementById(id);
 const DEG = Math.PI / 180;
@@ -4757,32 +4758,19 @@ function s4MeshMinimaCompute() {
   const out = [];
   for (const o of state.objects.filter((x) => x.role !== 'support')) {
     const wp = worldPositions(o);
-    const ids = new Map();
-    const verts = [];
-    const vid = new Int32Array(wp.length / 3);
-    for (let i = 0, k = 0; i < wp.length; i += 3, k++) {
-      const key = Math.round(wp[i] * 100) + '_' + Math.round(wp[i + 1] * 100) + '_' + Math.round(wp[i + 2] * 100);
-      let id = ids.get(key);
-      if (id === undefined) { id = verts.length; ids.set(key, id); verts.push([wp[i], wp[i + 1], wp[i + 2]]); }
-      vid[k] = id;
-    }
-    const nbr = verts.map(() => []);
-    for (let t = 0; t < vid.length; t += 3) {
-      const a = vid[t], b = vid[t + 1], c = vid[t + 2];
-      nbr[a].push(b, c); nbr[b].push(a, c); nbr[c].push(a, b);
-    }
+    const nTris = Math.floor(wp.length / 9);
+    if (nTris < 1) continue;
     let zMin = Infinity;
-    for (const v of verts) zMin = Math.min(zMin, v[2]);
-    for (let i = 0; i < verts.length; i++) {
-      const v = verts[i];
-      if (v[2] <= zMin + 0.3 || !nbr[i].length) continue;
-      let isMin = true, strict = false;
-      for (const j of nbr[i]) {
-        if (verts[j][2] < v[2] - 1e-4) { isMin = false; break; }
-        if (verts[j][2] > v[2] + 1e-4) strict = true;
-      }
-      if (isMin && strict) out.push({ x: v[0], y: v[1], z: v[2], source: 'mesh', area: 0 });
-    }
+    for (let i = 2; i < wp.length; i += 3) if (wp[i] < zMin) zMin = wp[i];
+    if (!Number.isFinite(zMin)) continue;
+    // Reuse the engine's welded plateau/normal-aware local-minimum detector (0.005 mm weld,
+    // equal-Z plateau BFS, downward-normal filter) so curved descending edges and upward-facing
+    // concave pocket floors are not flagged as floating islands.
+    const mins = detectMeshLocalMinima(
+      { positions: wp, tags: null, nTris, bounds: { minZ: zMin } },
+      { minSliceSupportZMm: zMin + 0.45 }
+    );
+    for (const m of mins) out.push({ x: m.mx, y: m.my, z: m.mz, source: 'mesh', area: 0 });
   }
   // Merge minima that sit within 1.5 mm of each other.
   const merged = [];
