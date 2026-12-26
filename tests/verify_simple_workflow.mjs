@@ -58,7 +58,9 @@ try {
     status: document.getElementById('sfStatus').textContent,
     solveDisabled: document.getElementById('sfSolveBtn').disabled,
     bar: Boolean(document.getElementById('sfProgress') && document.getElementById('sfProgress').offsetParent),
-    sliders: ['sfPasses', 'sfConfidence', 'sfDensity'].map((id) => document.getElementById(id).type),
+    sliders: ['sfPasses', 'sfConfidence'].map((id) => document.getElementById(id).type),
+    densityInSimple: Boolean(document.getElementById('sfDensity')) || [...document.querySelectorAll('#sfSolver label')].some((l) => /density/i.test(l.textContent)),
+    densityMode: (() => { const d = document.querySelector('#supportHost [data-el="densityMode"]'); return d ? { value: d.value, options: [...d.options].map((o) => o.value) } : null; })(),
   }));
   check('default_advanced_unchecked', dflt.checked === false && dflt.simple, JSON.stringify(dflt));
   check('default_shows_three_steps', (await vis(page, '#simpleFlow')) && JSON.stringify(dflt.heads) === JSON.stringify(['1. Models', '2. Solver', '3. Solve']), dflt.heads.join(' | '));
@@ -67,7 +69,9 @@ try {
   check('default_hides_detailed_tabs', tabsShown.length === 0, tabsShown.join(' '));
   check('default_progress_bar_and_status_visible', dflt.bar && (await vis(page, '#sfStatus')) && dflt.status === 'Ready. Add a model to begin.', dflt.status);
   check('default_solve_disabled_until_model', dflt.solveDisabled === true);
-  check('solver_has_three_sliders', dflt.sliders.every((t) => t === 'range'), dflt.sliders.join(','));
+  check('solver_has_passes_and_confidence_sliders', dflt.sliders.every((t) => t === 'range'), dflt.sliders.join(','));
+  check('simple_solver_has_no_density_input', dflt.densityInSimple === false, JSON.stringify(dflt.densityInSimple));
+  check('advanced_density_defaults_to_auto', Boolean(dflt.densityMode) && dflt.densityMode.value === 'auto' && dflt.densityMode.options.join(',') === 'auto,light,balanced,heavy', JSON.stringify(dflt.densityMode));
   check('add_models_button_visible', await vis(page, '#sfAddLabel'));
   await page.screenshot({ path: path.join(shotDir, 'simple_workflow_1440.png') });
 
@@ -89,15 +93,26 @@ try {
   const c3 = await page.evaluate(() => ({ s: document.getElementById('sfConfidence').value, label: document.getElementById('sfConfidenceVal').textContent }));
   check('advanced_target_updates_confidence_slider', c3.s === '80' && c3.label === '80%', JSON.stringify(c3));
 
-  await page.evaluate(() => { const s = document.getElementById('sfDensity'); s.value = '2'; s.dispatchEvent(new Event('input', { bubbles: true })); });
-  const d1 = await page.evaluate(() => ({ adv: document.querySelector('#supportHost [data-el="tipSpacing"]').value, label: document.getElementById('sfDensityVal').textContent, opt: window.SupportStudio.supportUI.readOptions().tipSpacingMm }));
-  check('density_slider_updates_tip_spacing', Number(d1.adv) === 4 && d1.label === 'Heavy' && d1.opt === 4, JSON.stringify(d1));
-  await page.evaluate(() => { const s = document.getElementById('sfDensity'); s.value = '0'; s.dispatchEvent(new Event('input', { bubbles: true })); });
-  const d2 = await page.evaluate(() => ({ adv: document.querySelector('#supportHost [data-el="tipSpacing"]').value, label: document.getElementById('sfDensityVal').textContent, opt: window.SupportStudio.supportUI.readOptions().tipSpacingMm }));
-  check('density_light_sets_wider_tip_spacing', Number(d2.adv) === 7.5 && d2.label === 'Light' && d2.opt === 7.5, JSON.stringify(d2));
-  await page.evaluate(() => { const s = document.querySelector('#supportHost [data-el="tipSpacing"]'); s.value = ''; s.dispatchEvent(new Event('change', { bubbles: true })); });
-  const d3 = await page.evaluate(() => ({ s: document.getElementById('sfDensity').value, label: document.getElementById('sfDensityVal').textContent, opt: window.SupportStudio.supportUI.readOptions().tipSpacingMm }));
-  check('advanced_tip_spacing_auto_returns_balanced', d3.s === '1' && d3.label === 'Balanced' && d3.opt === undefined, JSON.stringify(d3));
+  const setDensity = (v) => page.evaluate((val) => { const d = document.querySelector('#supportHost [data-el="densityMode"]'); d.value = val; d.dispatchEvent(new Event('change', { bubbles: true })); }, v);
+  const readDensity = () => page.evaluate(() => { const o = window.SupportStudio.supportUI.readOptions(); return { mode: o.densityMode, spacing: document.querySelector('#supportHost [data-el="tipSpacing"]').value, opt: o.tipSpacingMm, simpleDensity: Boolean(document.getElementById('sfDensity')) }; });
+  await setDensity('heavy');
+  const d1 = await readDensity();
+  check('advanced_density_heavy_sets_tip_spacing', Number(d1.spacing) === 4 && d1.opt === 4 && d1.mode === 'heavy', JSON.stringify(d1));
+  await setDensity('light');
+  const d2 = await readDensity();
+  check('advanced_density_light_sets_wider_tip_spacing', Number(d2.spacing) === 7.5 && d2.opt === 7.5 && d2.mode === 'light', JSON.stringify(d2));
+  await setDensity('balanced');
+  const d3 = await readDensity();
+  check('advanced_density_balanced_uses_default_spacing', d3.spacing === '' && d3.opt === undefined && d3.mode === 'balanced', JSON.stringify(d3));
+  await setDensity('auto');
+  const d4 = await readDensity();
+  check('advanced_density_auto_clears_tip_spacing', d4.spacing === '' && d4.opt === undefined && d4.mode === 'auto', JSON.stringify(d4));
+  await page.evaluate(() => { const t = document.querySelector('#supportHost [data-el="tipSpacing"]'); t.value = '5.2'; t.dispatchEvent(new Event('change', { bubbles: true })); });
+  const d5 = await readDensity();
+  check('advanced_tip_spacing_override_kept_with_auto', d5.opt === 5.2 && d5.mode === 'auto', JSON.stringify(d5));
+  await page.evaluate(() => { const t = document.querySelector('#supportHost [data-el="tipSpacing"]'); t.value = ''; t.dispatchEvent(new Event('change', { bubbles: true })); });
+  const d6 = await readDensity();
+  check('clearing_tip_spacing_returns_to_auto', d6.opt === undefined && d6.mode === 'auto', JSON.stringify(d6));
 
   // reset solver defaults for the solve
   await page.evaluate(() => {
@@ -177,6 +192,10 @@ try {
     statusLines: Math.round(document.getElementById('sfStatus').getBoundingClientRect().height / parseFloat(getComputedStyle(document.getElementById('sfStatus')).lineHeight)),
   }));
   check('post_solve_status_reports_confidence', /^Solved: \d+(\.\d+)?% confidence/.test(post.status) && post.pct === '100%', post.status + ' (' + post.pct + ')');
+  check('post_solve_status_reports_chosen_density', /Density: (Light|Balanced|Heavy) \(auto\)/.test(post.status), post.status);
+  check('auto_density_progress_mentions_density_trial', log.some((l) => /Auto density: trying (Light|Balanced|Heavy)/.test(l.s)), [...new Set(log.map((l) => l.s))].filter((x) => /density/i.test(x)).join(' | '));
+  const densSummary = await page.evaluate(() => ({ meta: document.getElementById('ssMeta').textContent, density: (window.SupportStudio.autoRun.lastSummary || {}).density || null }));
+  check('summary_reports_chosen_density', /Density: (Light|Balanced|Heavy) \(auto\)/.test(densSummary.meta) && Boolean(densSummary.density && densSummary.density.auto), JSON.stringify(densSummary));
   check('post_solve_export_row_available', post.exportVisible);
   check('post_solve_supports_generated', post.generated && post.supports >= 1, JSON.stringify(post));
   check('post_solve_readiness_chip_updated', post.chip && post.chip !== 'No part', post.chip);

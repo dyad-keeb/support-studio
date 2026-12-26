@@ -126,6 +126,14 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
       '<div class="grid2 supsizes supstd">' +
         SIZES.map(([k, label, v, mn, mx, st]) => '<label>' + label + '<input type="number" data-size="' + k + '" value="' + v.toFixed(2) + '" min="' + mn + '" max="' + mx + '" step="' + st + '"></label>').join("") +
       "</div>" +
+      '<div class="supdensity">' +
+        '<label>Support density<select data-el="densityMode">' +
+          '<option value="auto" selected>Auto</option>' +
+          '<option value="light">Light</option>' +
+          '<option value="balanced">Balanced</option>' +
+          '<option value="heavy">Heavy</option>' +
+        '</select></label>' +
+      '</div>' +
       '<div class="suptopo" data-el="topoCtl" hidden>' +
         '<label class="supslider">Removability priority <span data-el="remVal">0.75</span>' +
           '<input type="range" data-el="rem" min="0" max="1.5" step="0.05" value="0.75"></label>' +
@@ -327,6 +335,8 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
     // Optional tip spacing override (blank = engine or style default).
     const ts = el.tipSpacing ? parseFloat(el.tipSpacing.value) : NaN;
     if (Number.isFinite(ts) && ts > 0) o.tipSpacingMm = ts;
+    // Support density: Auto (default) lets the confidence optimizer pick Light, Balanced, or Heavy.
+    o.densityMode = el.densityMode ? String(el.densityMode.value || "auto") : "auto";
     return o;
   }
 

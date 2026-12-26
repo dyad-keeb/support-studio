@@ -577,7 +577,7 @@ function diagnoseBottleneck(best, targetConfidence, cal) {
  * @param {number} [input.seed=20261221]
  * @param {Function} [input.onProgress]
  */
-export async function optimizeToTargetConfidence(input = {}) {
+async function optimizeSingleDensity(input = {}) {
   const t0 = now();
   const cal = mergeCalibration(undefined, input.calibration || {});
   const simParams = toPeelSimParams(cal);
@@ -735,7 +735,8 @@ export async function optimizeToTargetConfidence(input = {}) {
   let distant = [];
 
   // ---------------------------------------------------------------- Stage 1: Diverse Orientation Basin Discovery
-  if (allowOrientationChange) {
+  const seedOnlyEarly = input.seedOnly === true && Array.isArray(input.seedPoses) && input.seedPoses.length > 0;
+  if (allowOrientationChange && !seedOnlyEarly) {
     report(8, "Stage 1: discovering diverse orientation basins...");
     const ap = searchAutoPose(
       { positions: basePositions, faceTags },
@@ -923,6 +924,53 @@ export async function optimizeToTargetConfidence(input = {}) {
       }
     }
   } else screenIdx.push(0);
+  // Auto density fast Light check: screen only the poses handed in from the Balanced solve,
+  // with no new orientation search.
+  const seedOnly = input.seedOnly === true && Array.isArray(input.seedPoses) && input.seedPoses.length > 0;
+  if (seedOnly) {
+    screenIdx.length = 0;
+    for (const sp of input.seedPoses.slice(0, 3)) {
+      if (!sp) continue;
+      if (sp.keepCurrent || !sp.rotationDeg) {
+        distinctBasins.push({ label: "Current pose", posLabel: "current", rotationDeg: { rx: 0, ry: 0, rz: 0 }, offsetMm: { x: 0, y: 0, z: Math.max(0, origBounds.minZ) }, keepCurrent: true });
+      } else {
+        distinctBasins.push({
+          label: sp.label ? "Seeded: " + sp.label : "Seeded pose",
+          posLabel: sp.posLabel || "seed",
+          rotationDeg: { rx: Number(sp.rotationDeg.rx) || 0, ry: Number(sp.rotationDeg.ry) || 0, rz: Number(sp.rotationDeg.rz) || 0 },
+          offsetMm: sp.offsetMm ? { x: Number(sp.offsetMm.x) || 0, y: Number(sp.offsetMm.y) || 0, z: Number(sp.offsetMm.z) || 0 } : { x: 0, y: 0, z: Math.max(0.5, origBounds.minZ) },
+          seededPose: true,
+        });
+      }
+      screenIdx.push(distinctBasins.length - 1);
+    }
+  }
+  // Auto density: poses that earlier density trials already found useful are screened first,
+  // ahead of the usual basins, so later densities do not have to rediscover them.
+  if (!seedOnly && allowOrientationChange && Array.isArray(input.seedPoses) && input.seedPoses.length) {
+    const seededIdx = [];
+    for (const sp of input.seedPoses.slice(0, 3)) {
+      if (!sp || !sp.rotationDeg) continue;
+      const rot = { rx: Number(sp.rotationDeg.rx) || 0, ry: Number(sp.rotationDeg.ry) || 0, rz: Number(sp.rotationDeg.rz) || 0 };
+      let idx = distinctBasins.findIndex((b) => orientationDistanceDeg(b.rotationDeg, rot) < 2.0);
+      if (idx < 0) {
+        distinctBasins.push({
+          label: sp.label ? "Seeded: " + sp.label : "Seeded pose",
+          posLabel: sp.posLabel || "seed",
+          rotationDeg: rot,
+          offsetMm: sp.offsetMm ? { x: Number(sp.offsetMm.x) || 0, y: Number(sp.offsetMm.y) || 0, z: Number(sp.offsetMm.z) || 0 } : { x: 0, y: 0, z: Math.max(0.5, origBounds.minZ) },
+          seededPose: true,
+        });
+        idx = distinctBasins.length - 1;
+      }
+      if (!seededIdx.includes(idx)) seededIdx.push(idx);
+    }
+    if (seededIdx.length) {
+      const rest = screenIdx.filter((i) => !seededIdx.includes(i));
+      screenIdx.length = 0;
+      screenIdx.push(...seededIdx, ...rest);
+    }
+  }
   const screenCount = screenIdx.length;
   const screened = [];
   for (let si = 0; si < screenCount; si++) {
@@ -961,7 +1009,7 @@ export async function optimizeToTargetConfidence(input = {}) {
   // refine the best near-zero basins with a bounded pitch/roll/yaw search. The winner stays the
   // best candidate by the unified confidence score; basin quality only breaks ties near 0%.
   const poseSearch = { compoundEvaluated: 0, localEvaluated: 0, skipped: false };
-  if (allowOrientationChange && bestOverall && !bestOverall.summary.targetMet) {
+  if (!seedOnly && allowOrientationChange && bestOverall && !bestOverall.summary.targetMet) {
     const stuck = nearZero(bestOverall) || screened.every((c) => nearZero(c));
     const compoundBudget = stuck ? (lowMem ? 4 : 8) : (lowMem ? 2 : 4);
     const localBudget = stuck ? (lowMem ? 4 : 8) : (lowMem ? 2 : 4);
@@ -1679,6 +1727,12 @@ export async function optimizeToTargetConfidence(input = {}) {
     tipSpacingMm: Number(verified.topoOpts?.tipSpacingMm ?? densityOpts.tipSpacingMm ?? null),
     antiRock,
     poseSearch,
+    // Poses worth trying first at another support density: the winner, then the best screened poses.
+    screenedPoses: [bestOverall, ...screened]
+      .filter((c) => c && c.pose && !c.pose.keepCurrent)
+      .map((c) => ({ label: c.basinLabel || c.pose.label, posLabel: c.pose.posLabel, rotationDeg: { ...c.pose.rotationDeg }, offsetMm: { ...c.pose.offsetMm } }))
+      .filter((p, i, arr) => arr.findIndex((q) => orientationDistanceDeg(q.rotationDeg, p.rotationDeg) < 2.0) === i)
+      .slice(0, 3),
     basinsExplored: screenCount,
     exploredOrientations: screened.map((s) => ({
       label: s.basinLabel,
@@ -1887,4 +1941,211 @@ export function selfHealZBands(input = {}) {
     monteCarlo: best.mc,
     elapsedMs: Number((now() - t0).toFixed(1)),
   };
+}
+
+// ---------------------------------------------------------------- Auto support density
+/** Tip spacing used by each named support density. Balanced uses the engine default (blank). */
+export const DENSITY_TIP_SPACING_MM = Object.freeze({ light: 7.5, balanced: null, heavy: 4.0 });
+const DENSITY_ORDER = ["light", "balanced", "heavy"];
+const DENSITY_RANK = { light: 0, balanced: 1, heavy: 2, custom: 1 };
+
+function requestedSpacingOf(input) {
+  const v = Number(input.tipSpacingMm ?? (input.supportOptions && input.supportOptions.tipSpacingMm));
+  return Number.isFinite(v) && v > 0 ? v : null;
+}
+
+/**
+ * Resolve the density mode. An explicit densityMode wins; otherwise an explicit tip spacing
+ * means a manual spacing (custom, or the matching Light/Heavy preset) and a blank spacing
+ * means Auto.
+ */
+export function resolveDensityMode(input = {}) {
+  const mode = String(input.densityMode || "").toLowerCase();
+  const sp = requestedSpacingOf(input);
+  if (mode === "light" || mode === "balanced" || mode === "heavy") {
+    // A tip spacing that does not match the chosen preset is an explicit override.
+    const preset = DENSITY_TIP_SPACING_MM[mode];
+    if (sp !== null && (preset === null || Math.abs(sp - preset) > 0.05)) return "custom";
+    return mode;
+  }
+  if (mode === "custom") return "custom";
+  if (sp !== null) {
+    if (Math.abs(sp - 7.5) < 0.05) return "light";
+    if (Math.abs(sp - 4.0) < 0.05) return "heavy";
+    return "custom";
+  }
+  return "auto";
+}
+
+function gateRank(v) {
+  const s = String(v || "PASS").toUpperCase();
+  if (s === "PASS") return 3;
+  if (s === "WARN") return 2;
+  if (s === "FAIL") return 1;
+  return 0; // STOP or unknown
+}
+
+function countFloatingIslands(res, input) {
+  try {
+    const base = input.basePositions instanceof Float32Array ? input.basePositions : Float32Array.from(input.basePositions || input.worldPositions || []);
+    const cur = input.worldPositions ? (input.worldPositions instanceof Float32Array ? input.worldPositions : Float32Array.from(input.worldPositions)) : base;
+    const pose = res.winningPose;
+    const posed = pose && !pose.keepCurrent
+      ? transformPartPositions(base, { rotationDeg: pose.rotationDeg, offsetMm: pose.offsetMm, absoluteZ: true })
+      : cur;
+    const sup = res.winningSupports && res.winningSupports.positions;
+    if (!sup || !sup.length) return 0;
+    const combined = new Float32Array(posed.length + sup.length);
+    combined.set(posed, 0);
+    combined.set(sup, posed.length);
+    const sl = sliceMesh(combined, 0.05);
+    return (sl.islandList || []).filter((i) => !i.on_plate && i.z >= 1.2).length;
+  } catch (e) {
+    return 0;
+  }
+}
+
+function trialMetrics(density, res, input, secs) {
+  const gate = res.winningSupports && res.winningSupports.gate ? res.winningSupports.gate.verdict : "PASS";
+  const vol = Number(res.winningSupports && res.winningSupports.stats && res.winningSupports.stats.volumeMm3);
+  return {
+    density,
+    tipSpacingMm: DENSITY_TIP_SPACING_MM[density] ?? null,
+    overallPct: Number(res.summary.overallPct),
+    weakestLayerPct: Number(res.summary.minZPct),
+    islands: countFloatingIslands(res, input),
+    gate: String(gate || "PASS"),
+    supportVolumeMm3: Number.isFinite(vol) ? Math.round(vol) : Math.round(supportMeshVolumeMm3(res.winningSupports && res.winningSupports.positions)),
+    pose: res.winningPose ? res.winningPose.rotationDeg : null,
+    secs: Number(secs.toFixed(1)),
+  };
+}
+
+/**
+ * Strict ranking: verified MC overall, weakest layer, fewer islands, better gate, lighter density,
+ * lower volume. When overall confidence is tied at 0%, the clearance gate is ranked ahead of the
+ * weakest layer so a STOP gate never beats a PASS gate.
+ */
+export function compareDensityTrials(a, b) {
+  if (a.overallPct !== b.overallPct) return b.overallPct - a.overallPct;
+  if (a.overallPct === 0) {
+    const g0a = gateRank(a.gate), g0b = gateRank(b.gate);
+    if (g0a !== g0b) return g0b - g0a;
+  }
+  if (a.weakestLayerPct !== b.weakestLayerPct) return b.weakestLayerPct - a.weakestLayerPct;
+  if (a.islands !== b.islands) return a.islands - b.islands;
+  const ga = gateRank(a.gate), gb = gateRank(b.gate);
+  if (ga !== gb) return gb - ga;
+  const ra = DENSITY_RANK[a.density] ?? 1, rb = DENSITY_RANK[b.density] ?? 1;
+  if (ra !== rb) return ra - rb;
+  return (a.supportVolumeMm3 || 0) - (b.supportVolumeMm3 || 0);
+}
+
+function trialIsHighConfidence(m, highPct) {
+  const g = String(m.gate).toUpperCase();
+  return m.overallPct >= highPct && m.islands === 0 && g !== "FAIL" && g !== "STOP";
+}
+
+function seedsFromResult(res) {
+  const seeds = [];
+  if (res.winningPose && !res.winningPose.keepCurrent) seeds.push(res.winningPose);
+  for (const s of res.screenedPoses || []) seeds.push(s);
+  return seeds.slice(0, 3);
+}
+
+function densityTrialInput(input, density) {
+  const trialInput = { ...input, __densityTrial: true, densityMode: density };
+  delete trialInput.tipSpacingMm;
+  if (trialInput.supportOptions) {
+    trialInput.supportOptions = { ...trialInput.supportOptions };
+    delete trialInput.supportOptions.tipSpacingMm;
+  }
+  if (DENSITY_TIP_SPACING_MM[density] !== null) trialInput.tipSpacingMm = DENSITY_TIP_SPACING_MM[density];
+  return trialInput;
+}
+
+/**
+ * Confidence optimizer with automatic support density selection.
+ *
+ * densityMode "auto" (default when no density or tip spacing is given) solves from lighter to
+ * heavier density (Light, Balanced, Heavy), ranks the trials by the final verified Monte Carlo
+ * confidence, and stops early once a lighter density already reaches high confidence with no
+ * islands and no failed clearance gate. Later densities screen the best poses from earlier
+ * densities first. Manual modes ("light", "balanced", "heavy") and an explicit tip spacing run
+ * the single solve exactly as before.
+ */
+export async function optimizeToTargetConfidence(input = {}) {
+  const mode = resolveDensityMode(input);
+  if (mode !== "auto" || input.__densityTrial) {
+    let single = input;
+    if (!input.__densityTrial && (mode === "light" || mode === "heavy" || mode === "balanced")) {
+      single = { ...input };
+      delete single.tipSpacingMm;
+      if (single.supportOptions) {
+        single.supportOptions = { ...single.supportOptions };
+        delete single.supportOptions.tipSpacingMm;
+      }
+      if (DENSITY_TIP_SPACING_MM[mode] !== null) single.tipSpacingMm = DENSITY_TIP_SPACING_MM[mode];
+    }
+    const res = await optimizeSingleDensity(single);
+    if (!input.__densityTrial) {
+      res.chosenDensity = mode;
+      res.autoDensity = false;
+    }
+    return res;
+  }
+  const t0 = now();
+  const target = Math.max(0.5, Math.min(0.99, Number(input.targetConfidence ?? 0.90)));
+  const highPct = Math.max(90, Math.round(target * 100));
+  const onProgress = typeof input.onProgress === "function" ? input.onProgress : null;
+  const trials = [];
+  const results = [];
+  const runTrial = async (density, verb, seeds, seedOnly) => {
+    const label = density[0].toUpperCase() + density.slice(1);
+    const trialInput = densityTrialInput(input, density);
+    if (seeds && seeds.length) trialInput.seedPoses = seeds;
+    if (seedOnly) trialInput.seedOnly = true;
+    const slot = trials.length;
+    trialInput.onProgress = onProgress
+      ? (info) => onProgress({ pct: Math.min(99, Math.round((slot + (Number(info && info.pct) || 0) / 100) / 2 * 100)), detail: "Auto density: " + verb + " " + label + ". " + ((info && info.detail) || "") })
+      : null;
+    const ts = now();
+    const res = await optimizeSingleDensity(trialInput);
+    const m = trialMetrics(density, res, input, (now() - ts) / 1000);
+    trials.push(m);
+    results.push(res);
+    return m;
+  };
+  let stopReason;
+  // Step 1: Balanced first.
+  const balanced = await runTrial("balanced", "trying", null, false);
+  if (trialIsHighConfidence(balanced, highPct)) {
+    // Step 2a: Balanced already passes. Check Light only at the Balanced winning pose(s).
+    const seeds = seedsFromResult(results[0]);
+    if (!seeds.length && results[0].winningPose) seeds.push({ ...results[0].winningPose, keepCurrent: true });
+    const light = await runTrial("light", "checking", seeds, true);
+    const lightOk = trialIsHighConfidence(light, highPct) && light.overallPct >= balanced.overallPct - 3;
+    stopReason = lightOk
+      ? "Balanced reached " + balanced.overallPct + "% and Light reached " + light.overallPct + "% at the Balanced pose"
+      : "Balanced reached " + balanced.overallPct + "%; Light check reached " + light.overallPct + "%, kept Balanced and skipped Heavy";
+  } else {
+    // Step 2b: Balanced fell short. Skip Light and try Heavy.
+    const heavy = await runTrial("heavy", "trying", seedsFromResult(results[0]), false);
+    stopReason = "Balanced reached " + balanced.overallPct + "%, below target; skipped Light and tried Heavy (" + heavy.overallPct + "%)";
+  }
+  let best = 0;
+  for (let i = 1; i < trials.length; i++) if (compareDensityTrials(trials[i], trials[best]) < 0) best = i;
+  // Light check: prefer Light when it meets the target and is within 3 points of Balanced.
+  const li = trials.findIndex((t) => t.density === "light");
+  const bi = trials.findIndex((t) => t.density === "balanced");
+  if (li >= 0 && bi >= 0 && trialIsHighConfidence(trials[bi], highPct) && trialIsHighConfidence(trials[li], highPct) &&
+      trials[li].overallPct >= trials[bi].overallPct - 3) best = li;
+  const winner = results[best];
+  winner.chosenDensity = trials[best].density;
+  winner.autoDensity = true;
+  winner.densityTrials = trials;
+  winner.densityStopReason = stopReason;
+  winner.elapsedMs = Number((now() - t0).toFixed(1));
+  if (onProgress) onProgress({ pct: 100, detail: "Auto density chose " + winner.chosenDensity + "." });
+  return winner;
 }

@@ -2236,6 +2236,40 @@ function scheduleAutoWorkflow(partObj) {
   }, 60);
 }
 
+function densityModeNow() {
+  try {
+    const o = supportUI && typeof supportUI.readOptions === 'function' ? supportUI.readOptions() : {};
+    const mode = String(o.densityMode || 'auto');
+    const sp = Number(o.tipSpacingMm);
+    if (Number.isFinite(sp) && sp > 0) {
+      const preset = mode === 'light' ? 7.5 : mode === 'heavy' ? 4.0 : null;
+      if (preset === null || Math.abs(sp - preset) > 0.05) return 'custom';
+    }
+    return mode;
+  } catch (e) { return 'auto'; }
+}
+function densityLabel(d) {
+  const s = String(d || '');
+  return s ? s[0].toUpperCase() + s.slice(1) : '';
+}
+function densityChoiceFromResult(optRes) {
+  if (optRes && optRes.chosenDensity) {
+    return {
+      chosen: optRes.chosenDensity,
+      auto: Boolean(optRes.autoDensity),
+      trials: Array.isArray(optRes.densityTrials) ? optRes.densityTrials.map((t) => ({ density: t.density, overallPct: t.overallPct, weakestLayerPct: t.weakestLayerPct, islands: t.islands, gate: t.gate, secs: t.secs })) : null,
+      stopReason: optRes.densityStopReason || null,
+    };
+  }
+  const mode = densityModeNow();
+  return { chosen: mode === 'auto' ? 'balanced' : mode, auto: false, trials: null, stopReason: null };
+}
+function densityText(choice) {
+  if (!choice || !choice.chosen) return '';
+  if (choice.chosen === 'custom') return 'Density: custom tip spacing';
+  return 'Density: ' + densityLabel(choice.chosen) + (choice.auto ? ' (auto)' : '');
+}
+
 async function runAutoWorkflow(partObj, runIdOverride = null) {
   const runId = runIdOverride !== null ? runIdOverride : ++autoRunId;
   const part = partObj || tagTarget() || state.objects.find((o) => o.role === 'part');
@@ -2262,6 +2296,13 @@ async function runAutoWorkflow(partObj, runIdOverride = null) {
     }
     if (!alive()) return null;
 
+    // Auto density: the optimizer tries each density itself, so skip the separate first
+    // support build, peel check, and confidence run that it would replace anyway.
+    const autoDensityFirst = densityModeNow() === 'auto';
+    let peelRes = null, mcRes = null;
+    const targetConf = Number(mcUI.elements?.optTarget?.value ?? document.querySelector('#mcHost [data-el="optTarget"]')?.value) || 0.90;
+    let gateVerdict = 'PASS', printableOk = true, initProb = 0;
+    if (!autoDensityFirst) {
     // 2. Generate printable supports
     setAutoRunBanner({
       visible: true, title: 'Auto workflow (2/5)',
@@ -2276,16 +2317,16 @@ async function runAutoWorkflow(partObj, runIdOverride = null) {
       visible: true, title: 'Auto workflow (3/5)',
       detail: 'Simulating peel forces and print confidence...', pct: 62, btnText: 'Cancel',
     });
-    const peelRes = await peelUI.run({ signal });
+    peelRes = await peelUI.run({ signal });
     if (!alive()) return null;
-    const mcRes = await mcUI.run({ trialCount: 120, signal });
+    mcRes = await mcUI.run({ trialCount: 120, signal });
     if (!alive()) return null;
 
-    const targetConf = Number(mcUI.elements?.optTarget?.value ?? document.querySelector('#mcHost [data-el="optTarget"]')?.value) || 0.90;
-    const gateVerdict = generated.result?.gate?.verdict || 'PASS';
-    const printableOk = generated.result?.printability ? generated.result.printability.printable : true;
-    const initProb = mcRes ? Number(mcRes.successProbability || 0) : 0;
-    const initPassed = initProb >= targetConf && peelRes && peelRes.verdict === 'PASS' && gateVerdict !== 'STOP' && printableOk;
+    gateVerdict = generated.result?.gate?.verdict || 'PASS';
+    printableOk = generated.result?.printability ? generated.result.printability.printable : true;
+    initProb = mcRes ? Number(mcRes.successProbability || 0) : 0;
+    }
+    const initPassed = !autoDensityFirst && initProb >= targetConf && peelRes && peelRes.verdict === 'PASS' && gateVerdict !== 'STOP' && printableOk;
 
     let finalPeel = peelRes;
     let finalMc = mcRes;
@@ -2294,7 +2335,7 @@ async function runAutoWorkflow(partObj, runIdOverride = null) {
 
     // 3b. Z-band support self-healing: reinforce only the failing or low-margin Z-bands and re-verify.
     const initMargin = peelRes && Number.isFinite(Number(peelRes.minMargin)) ? Number(peelRes.minMargin) : null;
-    if (!initPassed && generated.result && generated.part === part) {
+    if (!autoDensityFirst && !initPassed && generated.result && generated.part === part) {
       setAutoRunBanner({
         visible: true, title: 'Auto workflow (4/5)',
         detail: 'Self-healing weak support Z-bands (min margin ' + (initMargin !== null ? initMargin.toFixed(2) + 'x' : '-') + ')...', pct: 70, btnText: 'Cancel',
@@ -2332,12 +2373,17 @@ async function runAutoWorkflow(partObj, runIdOverride = null) {
     const healedPrintable = generated.result?.printability ? generated.result.printability.printable : true;
     const healedPassed = Boolean(healRes && healRes.improved) && healedProb >= targetConf && finalPeel && finalPeel.verdict === 'PASS' && healedGate !== 'STOP' && healedPrintable;
 
-    // 4. Iterate orientation & supports until target confidence + printable gate pass
-    if (!initPassed && !healedPassed) {
+    // 4. Iterate orientation & supports until target confidence + printable gate pass.
+    // Auto density always runs the optimizer, which tries Light, Balanced, and Heavy and keeps
+    // the density with the highest verified confidence (lighter on ties).
+    const autoDensity = densityModeNow() === 'auto';
+    if (autoDensity || (!initPassed && !healedPassed)) {
       setAutoRunBanner({
         visible: true, title: 'Auto workflow (5/5)',
         detail: 'Iterating orientation and supports toward ' + Math.round(targetConf * 100) + '% confidence...', pct: 76, btnText: 'Cancel',
       });
+      const baselinePassed = autoDensity && (initPassed || healedPassed);
+      const beforeOpt = baselinePassed ? { scene: captureScene(), mc: finalMc, peel: finalPeel, prob: initPassed ? initProb : healedProb } : null;
       optRes = await mcUI.optimize({
         signal,
         targetConfidence: targetConf,
@@ -2355,6 +2401,14 @@ async function runAutoWorkflow(partObj, runIdOverride = null) {
       if (!alive()) return null;
       finalMc = optRes?.monteCarlo || mcUI.result || finalMc;
       finalPeel = peelUI.result || finalPeel;
+      // Keep the earlier passing result if the density search did not beat its confidence.
+      if (beforeOpt && (!optRes || Number(finalMc?.successProbability || 0) < beforeOpt.prob - 1e-9)) {
+        restoreScene(beforeOpt.scene);
+        finalMc = beforeOpt.mc;
+        finalPeel = (await peelUI.run({ signal })) || beforeOpt.peel;
+        if (!alive()) return null;
+        optRes = null;
+      }
     }
 
     if (!alive()) return null;
@@ -2396,6 +2450,7 @@ async function runAutoWorkflow(partObj, runIdOverride = null) {
       peelVerdict: finalVerdict,
       gateVerdict: finalGate,
       optimized: Boolean(optRes),
+      density: optRes ? densityChoiceFromResult(optRes) : (autoDensity && (initPassed || healedPassed) ? { chosen: 'balanced', auto: true, trials: null, stopReason: 'kept the earlier passing result' } : densityChoiceFromResult(null)),
       zBandHeal: healSummary,
       islandsAbovePlate: islandsAbove,
     };
@@ -6322,7 +6377,7 @@ function computeSolveSummary() {
   else if (score >= 50) { verdict = 'Review recommended'; tone = 'warn'; }
   else { verdict = 'Needs work'; tone = 'bad'; }
   const weakestPct = prof.length ? Math.round(Math.min(...prof.map((e) => e.successProb)) * 100) : null;
-  return { score, verdict, tone, confPct, weakestPct, targetPct, tips, good, bad, minMargin, uncovered: uncovered.length, totalIsl, jumps: jumps.length, fits, stale: postSolve.stale };
+  return { score, verdict, tone, confPct, weakestPct, targetPct, tips, density: sum.density || null, good, bad, minMargin, uncovered: uncovered.length, totalIsl, jumps: jumps.length, fits, stale: postSolve.stale };
 }
 function renderSolveSummary() {
   const d = computeSolveSummary();
@@ -6331,7 +6386,8 @@ function renderSolveSummary() {
   $('ssScoreBadge').dataset.tone = d.tone;
   $('ssVerdict').textContent = d.verdict;
   const weakestTxt = Number.isFinite(d.weakestPct) ? 'Weakest layer ' + d.weakestPct + '%' : '';
-  $('ssMeta').textContent = 'Print confidence ' + d.confPct + '%' + (weakestTxt ? ' | ' + weakestTxt : '') + (d.tips !== null ? '\n' + d.tips + ' support tips' : '');
+  const densTxt = densityText(d.density);
+  $('ssMeta').textContent = 'Print confidence ' + d.confPct + '%' + (weakestTxt ? ' | ' + weakestTxt : '') + (d.tips !== null ? '\n' + d.tips + ' support tips' : '') + (densTxt ? (d.tips !== null ? ', ' : '\n') + densTxt : '');
   $('ssGood').innerHTML = d.good.length ? d.good.map((g) => '<li>' + escapeHtml(g.text) + '</li>').join('') : '<li class="ssnone">Nothing stood out.</li>';
   $('ssBad').innerHTML = d.bad.length ? d.bad.map((b, i) => '<li>' + (b.at ? '<button type="button" data-ssbad="' + i + '">' + escapeHtml(b.text) + '</button>' : escapeHtml(b.text)) + (b.hint ? '<span class="sshint">' + escapeHtml(b.hint) + '</span>' : '') + '</li>').join('') : '<li class="ssnone">No issues flagged.</li>';
   const st = $('ssStale');
@@ -6438,7 +6494,7 @@ function initSolveSummary() {
   if (rbMain) rbMain.addEventListener('click', () => { const b = $('sfSolveBtn'); showSolveSummary(false); if (b && !b.disabled) b.click(); });
   const rb = $('ssResolveBtn');
   if (rb) rb.addEventListener('click', () => { const b = $('sfSolveBtn'); showSolveSummary(false); if (b && !b.disabled) b.click(); });
-  const staleSel = '#sfPasses, #sfConfidence, #sfDensity, #mcHost [data-el="optTarget"], #mcHost [data-el="optPasses"], #supportHost [data-el="tipSpacing"]';
+  const staleSel = '#sfPasses, #sfConfidence, #mcHost [data-el="optTarget"], #mcHost [data-el="optPasses"], #supportHost [data-el="tipSpacing"], #supportHost [data-el="densityMode"]';
   const markStale = (e) => {
     const t = e.target;
     if (!t || !t.matches || !t.matches(staleSel) || !postSolve.solved || postSolve.stale) return;
@@ -6474,11 +6530,7 @@ function initSolveSummary() {
 function initSimpleWorkflow() {
   const toggle = $('advancedSettingsToggle');
   if (!toggle) return;
-  const DENSITY = [
-    { label: 'Light', spacing: 7.5 },
-    { label: 'Balanced', spacing: null },
-    { label: 'Heavy', spacing: 4.0 },
-  ];
+  const DENSITY_SPACING = { light: 7.5, heavy: 4.0 };
   const optTarget = () => document.querySelector('#mcHost [data-el="optTarget"]');
   const optPasses = () => document.querySelector('#mcHost [data-el="optPasses"]');
   const tipSpacing = () => document.querySelector('#supportHost [data-el="tipSpacing"]');
@@ -6557,18 +6609,11 @@ function initSimpleWorkflow() {
     const p = optPasses(), c = optTarget(), t = tipSpacing();
     if (p) { $('sfPasses').value = String(Math.max(1, Math.min(20, Number(p.value) || 5))); }
     if (c) { $('sfConfidence').value = String(Math.round((Number(c.value) || 0.9) * 100)); }
-    if (t) {
-      const v = parseFloat(t.value);
-      let idx = 1;
-      if (Number.isFinite(v)) idx = v >= 6.5 ? 0 : v <= 4.6 ? 2 : 1;
-      $('sfDensity').value = String(idx);
-    }
     updateSliderLabels();
   }
   function updateSliderLabels() {
     $('sfPassesVal').textContent = $('sfPasses').value;
     $('sfConfidenceVal').textContent = $('sfConfidence').value + '%';
-    $('sfDensityVal').textContent = DENSITY[Number($('sfDensity').value)].label;
   }
   $('sfPasses').addEventListener('input', () => {
     const p = optPasses();
@@ -6580,10 +6625,26 @@ function initSimpleWorkflow() {
     if (c) { const v = (Number($('sfConfidence').value) / 100).toFixed(2); ensureOption(c, v, $('sfConfidence').value + '%'); c.value = v; c.dispatchEvent(new Event('change', { bubbles: true })); }
     updateSliderLabels();
   });
-  $('sfDensity').addEventListener('input', () => {
-    const t = tipSpacing();
-    if (t) { const sp = DENSITY[Number($('sfDensity').value)].spacing; t.value = sp === null ? '' : sp.toFixed(1); t.dispatchEvent(new Event('change', { bubbles: true })); }
-    updateSliderLabels();
+  // Advanced support density override (Auto, Light, Balanced, Heavy) and the tip spacing override.
+  const densitySel = () => document.querySelector('#supportHost [data-el="densityMode"]');
+  {
+    const dsel = densitySel();
+    if (dsel) dsel.addEventListener('change', () => {
+      const t = tipSpacing();
+      if (!t) return;
+      const sp = DENSITY_SPACING[dsel.value];
+      t.value = sp ? sp.toFixed(1) : '';
+    });
+  }
+  document.addEventListener('change', (e) => {
+    const t = e.target;
+    if (!t || !t.matches || !t.matches('#supportHost [data-el="tipSpacing"]')) return;
+    const dsel = densitySel();
+    if (!dsel) return;
+    const v = parseFloat(t.value);
+    if (!Number.isFinite(v) || v <= 0) { if (dsel.value === 'light' || dsel.value === 'heavy') dsel.value = 'auto'; }
+    else if (Math.abs(v - 7.5) < 0.05) dsel.value = 'light';
+    else if (Math.abs(v - 4.0) < 0.05) dsel.value = 'heavy';
   });
   document.addEventListener('change', (e) => {
     const t = e.target;
@@ -6624,7 +6685,7 @@ function initSimpleWorkflow() {
     $('sfSolveBtn').disabled = on || !state.objects.some((o) => o.role === 'part');
     $('sfSolveBtn').textContent = on ? 'Solving...' : 'Solve';
     $('sfCancelBtn').hidden = !on;
-    for (const id of ['sfPasses', 'sfConfidence', 'sfDensity']) $(id).disabled = on;
+    for (const id of ['sfPasses', 'sfConfidence']) $(id).disabled = on;
   }
   function humanizeDetail(detail, title) {
     let d = String(detail || '').replace(/(\.\.\.|\.)\s*$/, '');
@@ -6771,6 +6832,8 @@ function initSimpleWorkflow() {
       setSimpleProgress(100, ready ? 'done' : 'warn');
       const bits = ['Solved: ' + summary.confidencePct + '% confidence'];
       if (tips !== null) bits.push(tips + (tips === 1 ? ' tip' : ' tips'));
+      const densTxt = densityText(summary.density);
+      if (densTxt) bits.push(densTxt);
       let uncIsl = summary.islandsAbovePlate;
       try { uncIsl = s4Uncovered().length; } catch (e) { /* keep slice count */ }
       if (!ready) bits.push(uncIsl > 0 ? uncIsl + (uncIsl === 1 ? ' island to review' : ' islands to review') : 'needs review');
