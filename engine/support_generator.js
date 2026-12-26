@@ -2494,6 +2494,151 @@ export function generateSupports(partMesh, userOptions = {}) {
   });
   dropUnlinkedGeometricBlades({ blades: bladeEdges, trunks, roots, branches });
 
+  // 4c-2. Post-blade fan-out & trunk-top trim guard: guarantee <= MAX_BRANCH_FANOUT unique
+  // tipIds per trunk and trim any dangling stub above the trunk's highest active attachment.
+  {
+    const fanoutMap = new Map();
+    const recordAllFanout = () => {
+      fanoutMap.clear();
+      for (let i = 0; i < branches.length; i++) {
+        const br = branches[i];
+        let s = fanoutMap.get(br.trunkId);
+        if (!s) { s = new Set(); fanoutMap.set(br.trunkId, s); }
+        s.add(br.tipId);
+      }
+    };
+    const fanoutOf = (tid) => {
+      const s = fanoutMap.get(tid);
+      return s ? s.size : 0;
+    };
+    recordAllFanout();
+    const guardPad = Math.max(0.5, Number(opts.raftMarginMm ?? 3.0) + 0.5);
+    const guardMinAttachZ = Math.max(rootZ0 + 0.35, minAttachZ - 0.55);
+    for (let ti = 0; ti < trunks.length; ti++) {
+      const tr = trunks[ti];
+      const tSet = fanoutMap.get(tr.id);
+      if (!tSet || tSet.size <= MAX_BRANCH_FANOUT) continue;
+      // Prefer rerouting blade_feed entries first, then longest tip legs.
+      const entries = [];
+      for (const tipId of tSet) {
+        let isBlade = false;
+        let lenSum = 0;
+        let topBr = null;
+        for (let bi = 0; bi < branches.length; bi++) {
+          const br = branches[bi];
+          if (br.trunkId !== tr.id || br.tipId !== tipId) continue;
+          if (br.kind === "blade_feed" || br.bladeId !== undefined) isBlade = true;
+          lenSum += Math.hypot(br.x1 - br.x0, br.y1 - br.y0, br.z1 - br.z0);
+          if (!topBr || br.z1 > topBr.z1) topBr = br;
+        }
+        if (topBr) entries.push({ tipId, isBlade, lenSum, topBr });
+      }
+      entries.sort((a, b) => (a.isBlade === b.isBlade ? b.lenSum - a.lenSum : (a.isBlade ? -1 : 1)));
+      const excessCount = tSet.size - MAX_BRANCH_FANOUT;
+      let moved = 0;
+      for (let ei = 0; ei < entries.length && moved < excessCount; ei++) {
+        const entry = entries[ei];
+        const targetX = entry.topBr.x1;
+        const targetY = entry.topBr.y1;
+        const targetZ = entry.topBr.z1;
+        const brR = Math.max(0.30, Number(entry.topBr.r0 ?? 0.35));
+        // Only single-segment branches can be cleanly rerouted without breaking an elbow chain.
+        const segIdxs = [];
+        for (let bi = 0; bi < branches.length; bi++) {
+          if (branches[bi].trunkId === tr.id && branches[bi].tipId === entry.tipId) segIdxs.push(bi);
+        }
+        if (segIdxs.length !== 1) continue;
+        const brObj = branches[segIdxs[0]];
+        let newTid = -1;
+        let attPt = null;
+        let bestD = Infinity;
+        for (let oj = 0; oj < trunks.length; oj++) {
+          const otr = trunks[oj];
+          if (otr.id === tr.id || fanoutOf(otr.id) >= MAX_BRANCH_FANOUT) continue;
+          if (fanoutMap.get(otr.id)?.has(entry.tipId)) continue;
+          const att = findSteepAttachmentOnTrunk(otr, targetX, targetY, targetZ, guardMinAttachZ, TARGET_GEN_TAN);
+          if (!att) continue;
+          const dxy = Math.hypot(targetX - att.x, targetY - att.y);
+          if (dxy > maxBranchSpanMm + 2.0 || dxy >= bestD) continue;
+          const chk = segmentClearanceCheck(grid, att.x, att.y, att.z, targetX, targetY, targetZ, opts.minClearanceMm, opts.noTouchClearanceMm, brR, 0, 1.0);
+          if (!chk.ok) continue;
+          bestD = dxy;
+          newTid = otr.id;
+          attPt = att;
+        }
+        if (newTid < 0) {
+          // Plant a fresh short vertical pillar strictly inside plateBounds.
+          for (let rad = 1.2; rad <= 3.6 && newTid < 0; rad += 0.4) {
+            for (let k = 0; k < 16; k++) {
+              const a = (k / 16) * Math.PI * 2;
+              const rx = targetX + rad * Math.cos(a);
+              const ry = targetY + rad * Math.sin(a);
+              if (rx < pb.minX + guardPad || rx > pb.maxX - guardPad || ry < pb.minY + guardPad || ry > pb.maxY - guardPad) continue;
+              let tooClose = false;
+              for (let oj = 0; oj < trunks.length; oj++) {
+                if (Math.hypot(trunks[oj].rootX - rx, trunks[oj].rootY - ry) < 1.2) { tooClose = true; break; }
+              }
+              if (tooClose) continue;
+              const dz = Math.max(0.9, rad * TARGET_GEN_TAN);
+              let zTop = Math.max(rootZ0 + 0.35, targetZ - dz);
+              if (zTop >= targetZ - 0.4) continue;
+              const deg = segmentElevationDeg(rx, ry, zTop, targetX, targetY, targetZ, true);
+              if (deg < 45.0) continue;
+              const pinD = autoGrade ? computePillarDiameterMm(Math.max(0.1, zTop - rootZ0), opts, { loadCount: 1, hasHeavy: entry.isBlade }) : opts.trunkDiameterMm;
+              const pinR = pinD * 0.5;
+              if (!segmentClearanceCheck(grid, rx, ry, rootZ0, rx, ry, zTop, opts.minClearanceMm, opts.noTouchClearanceMm, pinR, 0, 0).ok) continue;
+              if (!segmentClearanceCheck(grid, rx, ry, zTop, targetX, targetY, targetZ, opts.minClearanceMm, opts.noTouchClearanceMm, brR, 0, 1.0).ok) continue;
+              const newRootId = roots.length;
+              newTid = trunks.length;
+              roots.push({ id: newRootId, x: rx, y: ry, z: 0, clusterId: tr.clusterId, bayId: tr.bayId });
+              trunks.push({
+                id: newTid, rootId: newRootId, clusterId: tr.clusterId, bayId: tr.bayId,
+                isVertical: true, rootX: rx, rootY: ry, hubX: rx, hubY: ry, hubZ: zTop,
+                diameterMm: pinD,
+                segments: [{ x0: rx, y0: ry, z0: rootZ0, x1: rx, y1: ry, z1: zTop }],
+                tipIds: [], bladeId: brObj.bladeId,
+              });
+              attPt = { x: rx, y: ry, z: zTop, angleDeg: deg };
+              break;
+            }
+          }
+        }
+        if (newTid >= 0 && attPt) {
+          brObj.trunkId = newTid;
+          brObj.x0 = attPt.x;
+          brObj.y0 = attPt.y;
+          brObj.z0 = attPt.z;
+          brObj.angleDeg = Number(attPt.angleDeg.toFixed(1));
+          if (!entry.isBlade && tips[entry.tipId]) {
+            const tpObj = tips[entry.tipId];
+            if (Array.isArray(tpObj.trunkIds)) {
+              tpObj.trunkIds = tpObj.trunkIds.filter((id) => id !== tr.id);
+              if (!tpObj.trunkIds.includes(newTid)) tpObj.trunkIds.push(newTid);
+            }
+          }
+          recordAllFanout();
+          moved++;
+        }
+      }
+    }
+    // Re-trim any trunk that ended up with a dangling stub above its highest trunk-attached branch.
+    for (let ti = 0; ti < trunks.length; ti++) {
+      const tr = trunks[ti];
+      const segs = tr.segments || [];
+      let maxSegZ = Number(tr.hubZ ?? 0);
+      for (let s = 0; s < segs.length; s++) if (segs[s].z1 > maxSegZ) maxSegZ = segs[s].z1;
+      let maxAttZ = -Infinity;
+      for (let bi = 0; bi < branches.length; bi++) {
+        const br = branches[bi];
+        if (br.trunkId !== tr.id) continue;
+        if (Math.hypot(br.x0 - tr.hubX, br.y0 - tr.hubY) <= 2.5 && br.z0 > maxAttZ) maxAttZ = br.z0;
+      }
+      if (Number.isFinite(maxAttZ) && maxSegZ - maxAttZ > 0.70) {
+        trimTrunkToZ(tr, Math.max(rootZ0 + 0.8, maxAttZ));
+      }
+    }
+  }
+
   // Tag any blade-spawned trunks/roots with a deterministic blade bayId (separate from tip bays)
   for (let i = 0; i < trunks.length; i++) {
     const tr = trunks[i];

@@ -2338,14 +2338,15 @@ export function connectBladesWithTreeFeeds({
       if (connected.size < wantPerAnchor) tryDedicatedPass(true);
 
       // Last resort for an anchor the normal tiers could not feed (often a low end anchor
-      // boxed in by nearby pillars): reuse any nearby trunk whose hub gives a 47-80 deg feed,
-      // ignoring fan-out, or plant a short dedicated pillar close to the anchor, allowing
-      // tighter pillar spacing. Keeps every spine anchor fed.
+      // boxed in by nearby pillars): reuse any nearby under-capacity trunk whose hub gives a
+      // 47-80 deg feed (respecting MAX_BRANCH_FANOUT), or plant a short dedicated pillar close
+      // to the anchor allowing tighter pillar spacing. Keeps every spine anchor fed.
       if (connected.size === 0) {
         let bestReuse = null;
         for (let ti = 0; ti < trunks.length; ti++) {
           const tr = trunks[ti];
           if (!tr || !Number.isFinite(Number(tr.hubZ))) continue;
+          if (getFanout(tr.id) >= MAX_BRANCH_FANOUT) continue;
           const lat = Math.hypot(tr.hubX - anc.x, tr.hubY - anc.y);
           if (lat < 1.0) continue;
           const deg = segmentElevationDeg(tr.hubX, tr.hubY, tr.hubZ, anc.x, anc.y, anc.z, true);

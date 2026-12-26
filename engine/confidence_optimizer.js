@@ -109,8 +109,8 @@ function cornerPlacementForOrientation(basePos, origBounds, rot, plateBounds, co
     posLabel: corner,
     rotationDeg: { rx: rot.rx, ry: rot.ry, rz: rot.rz },
     offsetMm: {
-      x: Number((cx - origBounds.cx).toFixed(2)),
-      y: Number((cy - origBounds.cy).toFixed(2)),
+      x: Number((cx - b.cx).toFixed(2)),
+      y: Number((cy - b.cy).toFixed(2)),
       z: Number(targetMinZ.toFixed(2)),
     },
   };
@@ -132,6 +132,12 @@ function summarizeMc(mc, targetConfidence) {
   }
 
   const overallProb = Number(mc?.successProbability ?? 0);
+  let geoMeanProb = overallProb;
+  if (cbz.length) {
+    let mcLogSum = 0;
+    for (const e of cbz) mcLogSum += Math.log(Math.max(1e-6, Number(e.successProb) || 0));
+    geoMeanProb = Math.exp(mcLogSum / cbz.length);
+  }
   const worstMode =
     (worstLayer && worstLayer.dominantMode && worstLayer.dominantMode !== "none" ? worstLayer.dominantMode : null) ||
     (mc?.failureModesByZ && mc.failureModesByZ[0] ? mc.failureModesByZ[0].mode : "none");
@@ -143,6 +149,8 @@ function summarizeMc(mc, targetConfidence) {
   return {
     overallProb,
     overallPct: Number((overallProb * 100).toFixed(1)),
+    geoMeanProb,
+    geoMeanPct: Number((geoMeanProb * 100).toFixed(1)),
     minZProb,
     minZPct: Number((minZProb * 100).toFixed(1)),
     worstMode,
@@ -282,11 +290,14 @@ function summarizePeel(peel, targetConfidence) {
     if (!worstLayer || e.meanMargin < worstLayer.meanMargin) worstLayer = e;
     if (e.successProb < targetConfidence) weakBands.push(e);
   }
-  // Overall: geometric mean of layer survival (a stand-in for whole-print survival).
+  // Overall: correlated whole-print survival bound (cannot exceed the weakest layer).
   let logSum = 0;
   for (const e of layers) logSum += Math.log(Math.max(1e-6, e.successProb));
-  const overallProb = layers.length ? Math.exp(logSum / layers.length) : 0;
   const minZProb = worstLayer ? worstLayer.successProb : 0;
+  const geoMeanProb = layers.length ? Math.exp(logSum / layers.length) : 0;
+  const minMargin = worstLayer ? Number(worstLayer.meanMargin) || 0 : 0;
+  const rawCorrProb = layers.length ? Math.exp(logSum / Math.sqrt(layers.length)) : 0;
+  const overallProb = layers.length ? Math.min(minZProb, rawCorrProb) : 0;
   const margins = layers.map((e) => e.meanMargin).sort((a, b) => a - b);
   const medianMargin = margins.length ? margins[Math.floor(margins.length / 2)] : 0;
   const worstMode = (worstLayer && worstLayer.dominantMode && worstLayer.dominantMode !== "none")
@@ -298,11 +309,14 @@ function summarizePeel(peel, targetConfidence) {
   return {
     overallProb,
     overallPct: Number((overallProb * 100).toFixed(1)),
+    geoMeanProb,
+    geoMeanPct: Number((geoMeanProb * 100).toFixed(1)),
     minZProb,
     minZPct: Number((minZProb * 100).toFixed(1)),
     worstMode,
     worstZBand,
     weakBands,
+    minMargin,
     medianMargin,
     peelMinMargin: Number(peel && peel.minMargin),
     proxy: true,
@@ -386,8 +400,14 @@ function basinQuality(c) {
   );
 }
 
+function proxyRankProb(s) {
+  if (!s) return 0;
+  if (s.proxy && Number.isFinite(Number(s.geoMeanProb))) return Number(s.geoMeanProb);
+  return Number(s.overallProb) || 0;
+}
+
 function nearZero(c) {
-  return !c || (Number(c.summary && c.summary.overallProb) || 0) < 0.02;
+  return !c || proxyRankProb(c.summary) < 0.02;
 }
 
 function isBetterCandidate(a, b) {
@@ -410,23 +430,45 @@ function isBetterCandidate(a, b) {
       // a is flat and clearly better: fall through to the usual comparison
     }
   }
-  // 0% overall print survival must never outrank a candidate that actually completes prints
-  if ((a.summary.overallProb > 0) !== (b.summary.overallProb > 0)) {
-    return a.summary.overallProb > b.summary.overallProb;
+  const bothProxy = Boolean(a.summary.proxy && b.summary.proxy);
+  if (bothProxy) {
+    // Primary: maximize weakest-layer survival with a fixed tight tolerance so fine local pose
+    // gradients survive even when one layer sits near 0%.
+    if (Math.abs(a.summary.minZProb - b.summary.minZProb) > 0.008) {
+      return a.summary.minZProb > b.summary.minZProb;
+    }
+    // Secondary: full-height geometric-mean survival (unclamped by a single weak layer).
+    const gA = proxyRankProb(a.summary);
+    const gB = proxyRankProb(b.summary);
+    if (Math.abs(gA - gB) > 0.008) {
+      return gA > gB;
+    }
+    // Tertiary: worst-layer nominal margin, then median layer margin.
+    const minMA = Number(a.summary.minMargin ?? a.summary.peelMinMargin ?? 0);
+    const minMB = Number(b.summary.minMargin ?? b.summary.peelMinMargin ?? 0);
+    if (Math.abs(minMA - minMB) > 0.03) return minMA > minMB;
+    const medA = Number(a.summary.medianMargin ?? 0);
+    const medB = Number(b.summary.medianMargin ?? 0);
+    if (Math.abs(medA - medB) > 0.03) return medA > medB;
+  } else {
+    // 0% overall print survival must never outrank a candidate that actually completes prints
+    if ((a.summary.overallProb > 0) !== (b.summary.overallProb > 0)) {
+      return a.summary.overallProb > b.summary.overallProb;
+    }
+    // Primary: maximize minZBandConfidence (eliminate weak Z bands), ignoring tiny 1-trial screen noise
+    const minZTol = Math.max(a.summary.overallProb, b.summary.overallProb) < 0.05 ? 0.03 : 0.008;
+    if (Math.abs(a.summary.minZProb - b.summary.minZProb) > minZTol) {
+      return a.summary.minZProb > b.summary.minZProb;
+    }
+    // Secondary: maximize overall successProbability
+    if (Math.abs(a.summary.overallProb - b.summary.overallProb) > 0.008) {
+      return a.summary.overallProb > b.summary.overallProb;
+    }
+    // Tertiary: higher median margin
+    const mA = Number(a.mc?.marginDistribution?.p50 ?? 0);
+    const mB = Number(b.mc?.marginDistribution?.p50 ?? 0);
+    if (Math.abs(mA - mB) > 0.03) return mA > mB;
   }
-  // Primary: maximize minZBandConfidence (eliminate weak Z bands), ignoring tiny 1-trial screen noise
-  const minZTol = Math.max(a.summary.overallProb, b.summary.overallProb) < 0.05 ? 0.03 : 0.008;
-  if (Math.abs(a.summary.minZProb - b.summary.minZProb) > minZTol) {
-    return a.summary.minZProb > b.summary.minZProb;
-  }
-  // Secondary: maximize overall successProbability
-  if (Math.abs(a.summary.overallProb - b.summary.overallProb) > 0.008) {
-    return a.summary.overallProb > b.summary.overallProb;
-  }
-  // Tertiary: higher median margin
-  const mA = Number(a.mc?.marginDistribution?.p50 ?? 0);
-  const mB = Number(b.mc?.marginDistribution?.p50 ?? 0);
-  if (Math.abs(mA - mB) > 0.03) return mA > mB;
   // Corner-first preference: when confidence is essentially tied, prefer the pose that does not
   // start on a dead-horizontal flat edge line or a flat face.
   if (Boolean(a.edgeStart) !== Boolean(b.edgeStart)) return !a.edgeStart;
@@ -706,6 +748,7 @@ async function optimizeSingleDensity(input = {}) {
       summary = summarizeMc(mc, targetConfidence);
     }
     const volumeMm3 = Number(sup.stats?.volumeMm3 ?? sup.optimization?.finalVolumeMm3 ?? 0);
+    const gateVerdict = sup && sup.gate && sup.gate.verdict ? String(sup.gate.verdict) : "PASS";
     const fp = bottomFootprint(posedPositions);
     const profile = layerProfile(mc, summary);
     const contactMinorMm = contactSpreadMinor(sup.peelContacts);
@@ -721,7 +764,7 @@ async function optimizeSingleDensity(input = {}) {
       } : mc;
       sup = null;
     }
-    const out = { pose, topoOpts, sup, mc: keptMc, summary, volumeMm3, edgeStart: fp.edge, faceStart: fp.face, bottomFootprint: fp, fullQuality, trials, trialSeed, profile, contactMinorMm, projectedMinorMm };
+    const out = { pose, topoOpts, sup, mc: keptMc, summary, volumeMm3, gateVerdict, edgeStart: fp.edge, faceStart: fp.face, bottomFootprint: fp, fullQuality, trials, trialSeed, profile, contactMinorMm, projectedMinorMm };
     evaluatedCandidates.push(out);
     return out;
   };
@@ -1055,8 +1098,19 @@ async function optimizeSingleDensity(input = {}) {
         if (nearZero(a) && nearZero(b)) return basinQuality(b) - basinQuality(a);
         return isBetterCandidate(a, b) ? -1 : 1;
       });
+      // Pair the best weakest-layer basin with the best distinct full-height (geoMean) basin
+      // so a 1-2% single-layer noise blip at minZ ~ 0% cannot crowd out a strong overall pose.
+      const byGeo = screened.slice().sort((a, b) => {
+        if (nearZero(a) && nearZero(b)) return basinQuality(b) - basinQuality(a);
+        return (proxyRankProb(b.summary) - proxyRankProb(a.summary)) || (b.summary.minZProb - a.summary.minZProb);
+      });
       const centers = [];
       for (const c of ranked) {
+        if (centers.length >= 1) break;
+        if (!c.pose) continue;
+        centers.push(c);
+      }
+      for (const c of [...byGeo, ...ranked]) {
         if (centers.length >= 2) break;
         if (!c.pose) continue;
         if (centers.some((o) => orientationDistanceDeg(o.pose.rotationDeg, c.pose.rotationDeg) < 18)) continue;
@@ -1440,10 +1494,10 @@ async function optimizeSingleDensity(input = {}) {
       if (c.fullQuality || (c.reinforceSteps || 0) !== 0) continue;
       if (key(c.pose) === key(bestOverall.pose)) continue;
       const dup = altPool.findIndex((a) => key(a.pose) === key(c.pose));
-      if (dup >= 0) { if (c.summary.overallProb > altPool[dup].summary.overallProb) altPool[dup] = c; continue; }
+      if (dup >= 0) { if (proxyRankProb(c.summary) > proxyRankProb(altPool[dup].summary)) altPool[dup] = c; continue; }
       altPool.push(c);
     }
-    altPool.sort((a, b) => b.summary.overallProb - a.summary.overallProb);
+    altPool.sort((a, b) => proxyRankProb(b.summary) - proxyRankProb(a.summary));
     // Reinforcement gains differ a lot between poses, so try the three best unreinforced poses.
     for (const alt of altPool.slice(0, 3)) {
       let cur = alt;
@@ -1533,14 +1587,131 @@ async function optimizeSingleDensity(input = {}) {
     }
   }
 
+  // ---------------------------------------------------------------- Stage 3c: Fast Real-MC Finalist Re-ranking
+  // Re-rank the top diverse finalists using real Monte Carlo (not the peel stand-in), stopping
+  // immediately if the #1 finalist already hits target confidence.
+  if (supportEngine === "organized" && bestOverall && bestOverall.summary && bestOverall.summary.proxy) {
+    const mcCheckTrials = isLowMemoryDevice() ? 20 : 24;
+    const pool = [bestOverall, ...screened.filter((c) => c && c !== bestOverall)];
+    const byMinZ = screened.slice().sort((a, b) => (b.summary.minZProb - a.summary.minZProb) || (proxyRankProb(b.summary) - proxyRankProb(a.summary)));
+    const byGeoMean = screened.slice().sort((a, b) => (proxyRankProb(b.summary) - proxyRankProb(a.summary)) || (b.summary.minZProb - a.summary.minZProb));
+    const byQual = screened.slice().sort((a, b) => basinQuality(b) - basinQuality(a));
+    const pickOrder = [bestOverall, byMinZ[0], byGeoMean[0], byQual[0], ...pool].filter(Boolean);
+    const finalists = [];
+    for (const cand of pickOrder) {
+      if (finalists.length >= 2) break;
+      const rot = cand.pose ? cand.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 };
+      const dup = finalists.some((f) => {
+        const fr = f.pose ? f.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 };
+        return orientationDistanceDeg(fr, rot) < 10.0;
+      });
+      if (!dup) finalists.push(cand);
+    }
+    // When the #1 finalist already has a non-STOP gate and a strong peel proxy (>= 0.65) with no
+    // viable distinct-orientation challenger (>= 0.15), go straight to Stage 4's full-trial MC
+    // verification instead of regenerating the same support mesh twice.
+    const hasViableAlt = finalists.length > 1 && finalists[1].summary.overallProb >= 0.15;
+    const topIsStop = finalists.length > 0 && String(finalists[0].gateVerdict || "").toUpperCase() === "STOP";
+    const skipStage3c = finalists.length > 0 && !hasViableAlt && !topIsStop && finalists[0].summary.overallProb >= 0.65;
+    let bestMc = null;
+    for (let fi = 0; !skipStage3c && fi < finalists.length; fi++) {
+      const f = finalists[fi];
+      if (bestMc && ((bestMc.summary.overallProb >= 0.50 && f.summary.overallProb < 0.15) || (bestMc.summary.overallProb >= 0.10 && f.summary.overallProb < 0.05))) continue;
+      report(82 + Math.round((fi / Math.max(1, finalists.length)) * 5), "Stage 3c: real MC check on finalist " + (fi + 1) + "/" + finalists.length + " (" + (f.basinLabel || "pose") + ")...");
+      await yieldToGc();
+      const ev = evaluatePoseWithSupports(f.pose, f.topoOpts, mcCheckTrials, seed + 6100 + fi * 197, false, "mc");
+      ev.basinLabel = f.basinLabel;
+      ev.reinforceSteps = f.reinforceSteps || 0;
+      ev.spacingLocked = Boolean(f.spacingLocked);
+      iterations.push({
+        step: iterations.length + 1,
+        stage: "mc_finalist",
+        basinLabel: ev.basinLabel,
+        rotationDeg: ev.pose ? ev.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 },
+        overallPct: ev.summary.overallPct,
+        minZPct: ev.summary.minZPct,
+        worstZBand: ev.summary.worstZBand,
+        dominantMode: ev.summary.worstMode,
+        action: "Real MC finalist check (" + mcCheckTrials + " trials; peel proxy was " + f.summary.overallPct + "%)",
+        supportVolumeMm3: Number(ev.volumeMm3.toFixed(0)),
+      });
+      if (!bestMc) {
+        bestMc = ev;
+      } else {
+        const bestStop = String(bestMc.gateVerdict || "").toUpperCase() === "STOP";
+        const evStop = String(ev.gateVerdict || "").toUpperCase() === "STOP";
+        if (bestStop && !evStop && ev.summary.overallProb >= Math.max(0.50, bestMc.summary.overallProb - 0.05)) {
+          bestMc = ev;
+        } else if (!bestStop && evStop && bestMc.summary.overallProb >= Math.max(0.50, ev.summary.overallProb - 0.05)) {
+          // Keep the non-STOP finalist when confidence is close.
+        } else if (isBetterCandidate(ev, bestMc)) {
+          bestMc = ev;
+        }
+      }
+      // Fast exit: if the #1 finalist already meets target cleanly (without a STOP gate), skip extra checks.
+      const bestGateStop = String(bestMc.gateVerdict || "").toUpperCase() === "STOP";
+      if (fi === 0 && bestMc.summary.targetMet && !bestGateStop) break;
+    }
+    // If real MC winner still misses target, allow up to 2 reversible steps driven by real MC worstMode.
+    // Skip redundant raft-only churn when already within 4 pts of target on base_adhesion (Stage 4
+    // resolves 40-trial sampling noise at full trial count).
+    const skipBaseNoiseReinforce = bestMc &&
+      String(bestMc.gateVerdict || "").toUpperCase() !== "STOP" &&
+      bestMc.summary.worstMode === "base_adhesion" &&
+      bestMc.summary.overallProb >= targetConfidence - 0.04;
+    if (bestMc && !bestMc.summary.targetMet && !skipBaseNoiseReinforce) {
+      for (let mr = 0; mr < 1 && !bestMc.summary.targetMet; mr++) {
+        const mode = bestMc.summary.worstMode;
+        if (!mode || mode === "none") break;
+        const { topoOpts: nextTopo, action } = reinforceOrganizedOptions(bestMc.topoOpts, mode, (bestMc.reinforceSteps || 0) + 1);
+        if (bestMc.spacingLocked && nextTopo.tipSpacingMm !== undefined && bestMc.topoOpts.tipSpacingMm !== undefined &&
+            Number(nextTopo.tipSpacingMm) < Number(bestMc.topoOpts.tipSpacingMm)) {
+          nextTopo.tipSpacingMm = bestMc.topoOpts.tipSpacingMm;
+        }
+        await yieldToGc();
+        const ev = evaluatePoseWithSupports(bestMc.pose, nextTopo, mcCheckTrials, seed + 6700 + mr * 89, false, "mc");
+        ev.basinLabel = bestMc.basinLabel;
+        ev.reinforceSteps = (bestMc.reinforceSteps || 0) + 1;
+        ev.spacingLocked = Boolean(bestMc.spacingLocked);
+        const kept = isBetterCandidate(ev, bestMc);
+        iterations.push({
+          step: iterations.length + 1,
+          stage: "mc_reinforce",
+          basinLabel: ev.basinLabel,
+          rotationDeg: ev.pose ? ev.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 },
+          overallPct: ev.summary.overallPct,
+          minZPct: ev.summary.minZPct,
+          worstZBand: ev.summary.worstZBand,
+          dominantMode: ev.summary.worstMode,
+          action: "MC-driven reinforce: " + action + (kept ? "" : "; reverted"),
+          supportVolumeMm3: Number(ev.volumeMm3.toFixed(0)),
+        });
+        if (!kept) break;
+        bestMc = ev;
+      }
+    }
+    if (bestMc) bestOverall = bestMc;
+  }
+
   // ---------------------------------------------------------------- Stage 4: Final High-Trial Verification + Slice Island Closure
-  report(88, "Stage 4: running " + finalTrials + "-trial verification on winning solution...");
+  // During Auto density's initial Balanced probe, if the candidate is clearly below target
+  // (< target - 0.15), run a fast 48-trial verification since Auto will escalate to Heavy.
+  // If Balanced still ends up winning (or unexpectedly clears target), optimizeToTargetConfidence
+  // re-runs full finalTrials MC on the winning mesh before returning.
+  const stage4FastProbe = Boolean(
+    input.__allowFastStage4Probe &&
+    bestOverall &&
+    bestOverall.summary &&
+    bestOverall.summary.overallProb < targetConfidence - 0.15
+  );
+  const stage4Trials = stage4FastProbe ? Math.min(finalTrials, 48) : finalTrials;
+  report(88, "Stage 4: running " + stage4Trials + "-trial verification on winning solution...");
   let verifiedTopoOpts = { ...bestOverall.topoOpts };
   await yieldToGc();
   let verified = evaluatePoseWithSupports(
     bestOverall.pose,
     verifiedTopoOpts,
-    finalTrials,
+    stage4Trials,
     seed + 7777,
     true
   );
@@ -1592,7 +1763,7 @@ async function optimizeSingleDensity(input = {}) {
     verified = evaluatePoseWithSupports(
       bestOverall.pose,
       verifiedTopoOpts,
-      finalTrials,
+      stage4Trials,
       seed + 7777,
       true
     );
@@ -1633,7 +1804,7 @@ async function optimizeSingleDensity(input = {}) {
         const ev = evaluatePoseWithSupports(
           bestOverall.pose,
           { ...verifiedTopoOpts, antiRockBands: bands },
-          finalTrials,
+          stage4Trials,
           seed + 7777,
           true
         );
@@ -1746,6 +1917,10 @@ async function optimizeSingleDensity(input = {}) {
     maxIterations,
     bottleneck,
     elapsedMs,
+    stage4FastProbe,
+    stage4TrialsUsed: stage4Trials,
+    finalTrialsRequested: finalTrials,
+    __reverifySeed: seed + 7777,
   };
 }
 
@@ -2012,6 +2187,7 @@ function trialMetrics(density, res, input, secs) {
     density,
     tipSpacingMm: DENSITY_TIP_SPACING_MM[density] ?? null,
     overallPct: Number(res.summary.overallPct),
+    geoMeanPct: Number(res.summary.geoMeanPct ?? res.summary.overallPct),
     weakestLayerPct: Number(res.summary.minZPct),
     islands: countFloatingIslands(res, input),
     gate: String(gate || "PASS"),
@@ -2100,11 +2276,55 @@ export async function optimizeToTargetConfidence(input = {}) {
   const onProgress = typeof input.onProgress === "function" ? input.onProgress : null;
   const trials = [];
   const results = [];
-  const runTrial = async (density, verb, seeds, seedOnly) => {
+  const reverifyFullTrials = (slot) => {
+    const res = results[slot];
+    if (!res || !res.stage4FastProbe || !res.winningSupports || !res.winningSupports.positions) return;
+    const fullTrials = Number(res.finalTrialsRequested) || Math.max(80, Math.min(300, Math.round(Number(input.finalTrials ?? (isLowMemoryDevice() ? 96 : 160)))));
+    if (onProgress) onProgress({ pct: 97, detail: "Auto density: running full " + fullTrials + "-trial verification on " + (trials[slot]?.density || "winning") + " solution..." });
+    const base = input.basePositions instanceof Float32Array ? input.basePositions : Float32Array.from(input.basePositions || input.worldPositions || []);
+    const cur = input.worldPositions ? (input.worldPositions instanceof Float32Array ? input.worldPositions : Float32Array.from(input.worldPositions)) : base;
+    const pose = res.winningPose;
+    const posedPositions = pose && !pose.keepCurrent
+      ? transformPartPositions(base, { rotationDeg: pose.rotationDeg, offsetMm: pose.offsetMm, absoluteZ: true })
+      : cur;
+    const cal = mergeCalibration(undefined, input.calibration || {});
+    const simParams = toPeelSimParams(cal);
+    const preset = input.preset || "typical";
+    const vat = input.vat ? { ...simParams.vat, ...input.vat } : simParams.vat;
+    const mc = runMonteCarloSim({
+      partPositions: posedPositions,
+      supportPositions: res.winningSupports.positions,
+      contacts: res.winningSupports.peelContacts,
+      printability: res.winningSupports.printability,
+      supportGate: res.winningSupports.gate,
+      calibration: cal,
+      vat,
+      trialCount: fullTrials,
+      preset,
+      seed: Number(res.__reverifySeed) || (Number(input.seed ?? 20261221) + 7777),
+      ...CONFIDENCE_EVAL,
+      workerCount: 1,
+    });
+    const summary = summarizeMc(mc, target);
+    const targetAchieved = summary.targetMet;
+    res.monteCarlo = { ...mc, source: input.source || "local-workers" };
+    res.summary = summary;
+    res.targetAchieved = targetAchieved;
+    res.bottleneck = targetAchieved ? null : diagnoseBottleneck({ summary, mc, pose, sup: res.winningSupports }, target, cal);
+    res.stage4FastProbe = false;
+    res.stage4TrialsUsed = fullTrials;
+    if (trials[slot]) {
+      trials[slot].overallPct = Number(summary.overallPct);
+      trials[slot].geoMeanPct = Number(summary.geoMeanPct ?? summary.overallPct);
+      trials[slot].weakestLayerPct = Number(summary.minZPct);
+    }
+  };
+  const runTrial = async (density, verb, seeds, seedOnly, allowFastStage4Probe = false) => {
     const label = density[0].toUpperCase() + density.slice(1);
     const trialInput = densityTrialInput(input, density);
     if (seeds && seeds.length) trialInput.seedPoses = seeds;
     if (seedOnly) trialInput.seedOnly = true;
+    if (allowFastStage4Probe) trialInput.__allowFastStage4Probe = true;
     const slot = trials.length;
     trialInput.onProgress = onProgress
       ? (info) => onProgress({ pct: Math.min(99, Math.round((slot + (Number(info && info.pct) || 0) / 100) / 2 * 100)), detail: "Auto density: " + verb + " " + label + ". " + ((info && info.detail) || "") })
@@ -2117,9 +2337,12 @@ export async function optimizeToTargetConfidence(input = {}) {
     return m;
   };
   let stopReason;
-  // Step 1: Balanced first.
-  const balanced = await runTrial("balanced", "trying", null, false);
-  if (trialIsHighConfidence(balanced, highPct)) {
+  // Step 1: Balanced first (fast Stage 4 probe when clearly below target).
+  const balanced = await runTrial("balanced", "trying", null, false, true);
+  if (trialIsHighConfidence(balanced, highPct) && results[0].stage4FastProbe) {
+    reverifyFullTrials(0);
+  }
+  if (trialIsHighConfidence(trials[0], highPct)) {
     // Step 2a: Balanced already passes. Check Light only at the Balanced winning pose(s).
     const seeds = seedsFromResult(results[0]);
     if (!seeds.length && results[0].winningPose) seeds.push({ ...results[0].winningPose, keepCurrent: true });
@@ -2129,8 +2352,10 @@ export async function optimizeToTargetConfidence(input = {}) {
       ? "Balanced reached " + balanced.overallPct + "% and Light reached " + light.overallPct + "% at the Balanced pose"
       : "Balanced reached " + balanced.overallPct + "%; Light check reached " + light.overallPct + "%, kept Balanced and skipped Heavy";
   } else {
-    // Step 2b: Balanced fell short. Skip Light and try Heavy.
-    const heavy = await runTrial("heavy", "trying", seedsFromResult(results[0]), false);
+    // Step 2b: Balanced fell short. Skip Light and try Heavy. Only drop seeds when Balanced
+    // had both weak-layer survival < 10% and full-height geoMean survival < 25%.
+    const heavySeeds = (balanced.weakestLayerPct >= 10 || (balanced.geoMeanPct ?? 0) >= 25) ? seedsFromResult(results[0]) : null;
+    const heavy = await runTrial("heavy", "trying", heavySeeds, false);
     stopReason = "Balanced reached " + balanced.overallPct + "%, below target; skipped Light and tried Heavy (" + heavy.overallPct + "%)";
   }
   let best = 0;
@@ -2140,6 +2365,9 @@ export async function optimizeToTargetConfidence(input = {}) {
   const bi = trials.findIndex((t) => t.density === "balanced");
   if (li >= 0 && bi >= 0 && trialIsHighConfidence(trials[bi], highPct) && trialIsHighConfidence(trials[li], highPct) &&
       trials[li].overallPct >= trials[bi].overallPct - 3) best = li;
+  if (results[best] && results[best].stage4FastProbe) {
+    reverifyFullTrials(best);
+  }
   const winner = results[best];
   winner.chosenDensity = trials[best].density;
   winner.autoDensity = true;
