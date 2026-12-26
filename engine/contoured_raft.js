@@ -110,9 +110,9 @@ export function buildContouredRafts(anchors, clusters, opts, plateBounds) {
   for (const a of anchors) stampDisk(a.x, a.y, seatR, flare + h);
   for (const [a, b] of ties) stampSeg(a, b, tieW, flare + h);
 
-  // Cell classes: 1 = core, 2 = skirt (top only), 0 = outside. Clip to plate (keep 0.25 mm inset).
+  // Cell classes: 1 = core, 2 = skirt (top only), 0 = outside. Clip cell corners to plate (>= 0.2 mm inset).
   const cls = new Uint8Array(nx * ny);
-  const inset = 0.25;
+  const inset = Math.max(0.25, 0.5 * h + 0.2);
   for (let j = 0; j < ny; j++) {
     const y = minY + (j + 0.5) * h;
     for (let i = 0; i < nx; i++) {

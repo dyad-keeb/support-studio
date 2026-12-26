@@ -151,7 +151,7 @@ export function transformPartPositions(positions, pose = {}) {
  * Transform positions and build an engine mesh object { triCount, verts, triZMin, triZMax, bounds }
  * in a single pass.
  */
-function transformToEngineMesh(positions, origBounds, rx, ry, rz, targetCx, targetCy, targetMinZ) {
+function transformToEngineMesh(positions, origBounds, rx, ry, rz, targetCx, targetCy, targetMinZ, clampBounds = null) {
   const [r00, r01, r02, r10, r11, r12, r20, r21, r22] = buildRotMatrixXYZ(rx, ry, rz);
   const nFloats = positions.length;
   const triCount = Math.floor(nFloats / 9);
@@ -160,8 +160,6 @@ function transformToEngineMesh(positions, origBounds, rx, ry, rz, targetCx, targ
   const triZMax = new Float32Array(triCount);
 
   const cx = origBounds.cx, cy = origBounds.cy, cz = origBounds.cz;
-  const ox = targetCx - cx;
-  const oy = targetCy - cy;
 
   let minX = Infinity, maxX = -Infinity;
   let minY = Infinity, maxY = -Infinity;
@@ -171,8 +169,8 @@ function transformToEngineMesh(positions, origBounds, rx, ry, rz, targetCx, targ
     const px = positions[i] - cx;
     const py = positions[i + 1] - cy;
     const pz = positions[i + 2] - cz;
-    const nx = r00 * px + r01 * py + r02 * pz + cx + ox;
-    const ny = r10 * px + r11 * py + r12 * pz + cy + oy;
+    const nx = r00 * px + r01 * py + r02 * pz + cx;
+    const ny = r10 * px + r11 * py + r12 * pz + cy;
     const nz = r20 * px + r21 * py + r22 * pz + cz;
     verts[i] = nx;
     verts[i + 1] = ny;
@@ -182,9 +180,31 @@ function transformToEngineMesh(positions, origBounds, rx, ry, rz, targetCx, targ
     if (nz < minZ) minZ = nz; if (nz > maxZ) maxZ = nz;
   }
 
+  const rotCx = 0.5 * (minX + maxX);
+  const rotCy = 0.5 * (minY + maxY);
+  let ox = targetCx - cx;
+  let oy = targetCy - cy;
+  if (clampBounds) {
+    const pad = Number.isFinite(clampBounds.pad) ? clampBounds.pad : 4.0;
+    const limMinX = clampBounds.minX + pad;
+    const limMaxX = clampBounds.maxX - pad;
+    const limMinY = clampBounds.minY + pad;
+    const limMaxY = clampBounds.maxY - pad;
+    if ((maxX - minX) <= (limMaxX - limMinX)) {
+      if (minX + ox < limMinX) ox = limMinX - minX;
+      else if (maxX + ox > limMaxX) ox = limMaxX - maxX;
+    }
+    if ((maxY - minY) <= (limMaxY - limMinY)) {
+      if (minY + oy < limMinY) oy = limMinY - minY;
+      else if (maxY + oy > limMaxY) oy = limMaxY - maxY;
+    }
+  }
   const dz = targetMinZ - minZ;
   for (let t = 0; t < triCount; t++) {
     const o = t * 9;
+    verts[o] += ox; verts[o + 1] += oy;
+    verts[o + 3] += ox; verts[o + 4] += oy;
+    verts[o + 6] += ox; verts[o + 7] += oy;
     const z0 = verts[o + 2] + dz;
     const z1 = verts[o + 5] + dz;
     const z2 = verts[o + 8] + dz;
@@ -200,11 +220,15 @@ function transformToEngineMesh(positions, origBounds, rx, ry, rz, targetCx, targ
     verts,
     triZMin,
     triZMax,
+    rotCx,
+    rotCy,
+    offsetX: ox,
+    offsetY: oy,
     bounds: {
-      longMin: minX,
-      longMax: maxX,
-      shortMin: minY,
-      shortMax: maxY,
+      longMin: minX + ox,
+      longMax: maxX + ox,
+      shortMin: minY + oy,
+      shortMax: maxY + oy,
       zMin: targetMinZ,
       zMax: maxZ + dz,
     },
@@ -942,12 +966,14 @@ function measureFirstLayerStartMesh(mesh, pixelMm = 0.85) {
  */
 function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParams, opts) {
   const cosOverhang = Math.cos(opts.overhangAngleDeg * DEG);
+  const pb = opts.plateBounds || { minX: 0, maxX: simParams.vat.lcd_long_mm, minY: 0, maxY: simParams.vat.lcd_short_mm };
   const mesh = transformToEngineMesh(
     positions,
     origBounds,
     cand.rx, cand.ry, cand.rz,
     cand.plateCenterX, cand.plateCenterY,
-    cand.targetMinZ
+    cand.targetMinZ,
+    { minX: pb.minX ?? 0, maxX: pb.maxX ?? simParams.vat.lcd_long_mm, minY: pb.minY ?? 0, maxY: pb.maxY ?? simParams.vat.lcd_short_mm, pad: Math.max(2.0, Number(opts.plateMarginMm ?? 4.0)) }
   );
 
   const zLo = mesh.bounds.zMin + 2.0;
@@ -1141,13 +1167,13 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
     posLabel: cand.posLabel,
     rotationDeg: { rx: cand.rx, ry: cand.ry, rz: cand.rz },
     offsetMm: {
-      x: Number((cand.plateCenterX - origBounds.cx).toFixed(2)),
-      y: Number((cand.plateCenterY - origBounds.cy).toFixed(2)),
+      x: Number(mesh.offsetX.toFixed(2)),
+      y: Number(mesh.offsetY.toFixed(2)),
       z: Number(cand.targetMinZ.toFixed(2)),
     },
     plateCenterMm: {
-      x: Number(cand.plateCenterX.toFixed(2)),
-      y: Number(cand.plateCenterY.toFixed(2)),
+      x: Number((mesh.rotCx + mesh.offsetX).toFixed(2)),
+      y: Number((mesh.rotCy + mesh.offsetY).toFixed(2)),
     },
     peelMargin: Number(peelMargin.toFixed(3)),
     verdict: peel.verdict,

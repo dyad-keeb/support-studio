@@ -497,22 +497,30 @@ class MeshBuilder {
   // Watertight split island raft with 45-degree undercut chamfered pry edge.
   // Scraper lip: the footprint hull sits on the plate at zBot, and the sides flare OUTWARD at 45 degrees
   // toward zTop, so a scraper can wedge under the overhanging top lip. Trunks stand on the top face.
-  addChamferedRaft(hullCCW, zBot, zTop, chamferMm) {
+  addChamferedRaft(hullCCW, zBot, zTop, chamferMm, plateBounds = null) {
     const k = hullCCW.length;
     if (k < 3) return;
+    const pad = 0.2;
+    const clampXY = plateBounds
+      ? (p) => [
+          Math.max(plateBounds.minX + pad, Math.min(plateBounds.maxX - pad, p[0])),
+          Math.max(plateBounds.minY + pad, Math.min(plateBounds.maxY - pad, p[1])),
+        ]
+      : (p) => [p[0], p[1]];
+    const base = hullCCW.map(clampXY);
     let cx = 0, cy = 0;
-    for (let i = 0; i < k; i++) { cx += hullCCW[i][0]; cy += hullCCW[i][1]; }
+    for (let i = 0; i < k; i++) { cx += base[i][0]; cy += base[i][1]; }
     cx /= k; cy /= k;
     const flare = Math.max(0, Math.min(chamferMm, zTop - zBot));
-    const top = offsetHullOutward(hullCCW, cx, cy, flare);
+    const top = offsetHullOutward(base, cx, cy, flare).map(clampXY);
     this._ensure(k * 4);
     for (let i = 0; i < k; i++) {
       const j = (i + 1) % k;
       // Bottom cap (-Z)
-      this.addTri(cx, cy, zBot, hullCCW[j][0], hullCCW[j][1], zBot, hullCCW[i][0], hullCCW[i][1], zBot);
+      this.addTri(cx, cy, zBot, base[j][0], base[j][1], zBot, base[i][0], base[i][1], zBot);
       // 45-degree outward flare from the plate up to the top lip
-      this.addTri(hullCCW[i][0], hullCCW[i][1], zBot, hullCCW[j][0], hullCCW[j][1], zBot, top[j][0], top[j][1], zTop);
-      this.addTri(hullCCW[i][0], hullCCW[i][1], zBot, top[j][0], top[j][1], zTop, top[i][0], top[i][1], zTop);
+      this.addTri(base[i][0], base[i][1], zBot, base[j][0], base[j][1], zBot, top[j][0], top[j][1], zTop);
+      this.addTri(base[i][0], base[i][1], zBot, top[j][0], top[j][1], zTop, top[i][0], top[i][1], zTop);
       // Top cap (+Z)
       this.addTri(cx, cy, zTop, top[i][0], top[i][1], zTop, top[j][0], top[j][1], zTop);
     }
@@ -2833,7 +2841,7 @@ export function generateSupports(partMesh, userOptions = {}) {
         mb.addTri(rp[t], rp[t + 1], rp[t + 2], rp[t + 3], rp[t + 4], rp[t + 5], rp[t + 6], rp[t + 7], rp[t + 8]);
       }
     } else {
-      mb.addChamferedRaft(rf.hull, rf.zBot, rf.zTop, rf.chamferMm);
+      mb.addChamferedRaft(rf.hull, rf.zBot, rf.zTop, rf.chamferMm, pb);
     }
   }
 

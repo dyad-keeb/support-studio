@@ -314,15 +314,39 @@ export function evaluateLayerMechanics(layer, membrane, grid, contacts, contactS
   const restoringArm = 2.2 * rMin + 4.0;
   const rockingMargin = dEcc > 1e-6 ? Math.min(99.0, restoringArm / dEcc) : 99.0;
 
-  // --- Map local peel-front nodal concentration to nearest active contacts ---
+  // --- Map local peel-front nodal concentration with stiffness-weighted Gaussian sharing ---
   // Each contact receives a blend of:
   //   (1) global 3-DOF stiffness-weighted equilibrium force, AND
-  //   (2) local peel-front tributary force (contacts directly under the advancing front take peak local pull
-  //       before trailing supports engage - critical for catching weak leading-edge tips like autosupport!).
+  //   (2) local peel-front force shared across nearby sibling contacts within the cured-resin
+  //       flexural correlation radius (sigma = 3.5 mm, cutoff = 9.0 mm) in proportion to kAxial.
+  //       Isolated tips (> 9 mm from neighbors) still carry 100% of their local front.
   const localFrontForce = new Float64Array(nActive);
   let sumLocalFront = 0.0;
   if (grid && grid.nodalPeakForce) {
     const { nLong, nShort, coordLong, coordShort, nodalPeakForce } = grid;
+    const sigma = 3.5;
+    const cutoff = 9.0;
+    const cutoff2 = cutoff * cutoff;
+    const invTwoSigma2 = 1.0 / (2.0 * sigma * sigma);
+
+    const activeU = new Float64Array(nActive);
+    const activeV = new Float64Array(nActive);
+    const activeK = new Float64Array(nActive);
+    const activeElig = new Int32Array(nActive);
+    let nElig = 0;
+    for (let a = 0; a < nActive; a++) {
+      const idx = activeIdx[a];
+      const c = contacts[idx];
+      if (c.rockingOnly) continue;
+      activeElig[nElig] = a;
+      activeU[nElig] = c.longMm;
+      activeV[nElig] = c.shortMm;
+      activeK[nElig] = Math.max(contactStiffnesses[idx].kAxial || 0.0, 1e-9);
+      nElig++;
+    }
+    const wIdx = new Int32Array(nElig);
+    const wVal = new Float64Array(nElig);
+
     for (let j = 1; j < nShort - 1; j++) {
       const v = coordShort[j];
       const row = j * nLong;
@@ -330,23 +354,36 @@ export function evaluateLayerMechanics(layer, membrane, grid, contacts, contactS
         const fn = nodalPeakForce[row + i];
         if (fn <= 0) continue;
         const u = coordLong[i];
-        // Find nearest active contact
         let bestA = -1;
         let bestD2 = Infinity;
-        for (let a = 0; a < nActive; a++) {
-          const c = contacts[activeIdx[a]];
-          if (c.rockingOnly) continue;
-          const du = c.longMm - u;
-          const dv = c.shortMm - v;
+        let wCount = 0;
+        let wSum = 0.0;
+        for (let e = 0; e < nElig; e++) {
+          const du = activeU[e] - u;
+          const dv = activeV[e] - v;
           const d2 = du * du + dv * dv;
           if (d2 < bestD2) {
             bestD2 = d2;
-            bestA = a;
+            bestA = activeElig[e];
+          }
+          if (d2 <= cutoff2) {
+            const w = activeK[e] * Math.exp(-d2 * invTwoSigma2);
+            wIdx[wCount] = activeElig[e];
+            wVal[wCount] = w;
+            wCount++;
+            wSum += w;
           }
         }
-        if (bestA < 0) continue;
-        localFrontForce[bestA] += fn;
-        sumLocalFront += fn;
+        if (wSum > 0.0) {
+          const invWSum = fn / wSum;
+          for (let q = 0; q < wCount; q++) {
+            localFrontForce[wIdx[q]] += wVal[q] * invWSum;
+          }
+          sumLocalFront += fn;
+        } else if (bestA >= 0) {
+          localFrontForce[bestA] += fn;
+          sumLocalFront += fn;
+        }
       }
     }
   }
@@ -382,11 +419,11 @@ export function evaluateLayerMechanics(layer, membrane, grid, contacts, contactS
     // Global equilibrium force (tension-only: supports resist peel pull, not push)
     const fGlobal = Math.max(0.0, st.kAxial * (delta0 + phiU * dv + phiV * du));
 
-    // Local peel-front force (weighted by peel-front concentration)
-    const fLocal = localFrontForce[a] * localScale * 1.35;
-
-    // Newly born contacts near the active peel layer carry higher direct local pull
+    // Newly born / leading-edge contacts near the active peel layer carry higher direct local pull;
+    // established interior contacts stay closer to equilibrium instead of inflating every cell at 1.35x.
     const isFreshZone = (z - c.zMm) <= 12.0;
+    const peelConc = isFreshZone ? 1.30 : 1.12;
+    const fLocal = localFrontForce[a] * localScale * peelConc;
     const fz = (isFreshZone ? Math.max(fLocal, 0.5 * fGlobal + 0.5 * fLocal) : Math.max(0.65 * fGlobal + 0.35 * fLocal, 0.8 * fLocal)) * adhesionScale;
 
     // Lateral share proportional to vertical share

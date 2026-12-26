@@ -1587,6 +1587,12 @@ async function optimizeSingleDensity(input = {}) {
     }
   }
 
+  // Optional Auto Light check: once a real-MC result shows Light clearly far below the Balanced
+  // result that already passed, Light cannot be chosen, so stop spending time on it.
+  const lightCheckRefPct = Number(input.__lightCheckReferencePct);
+  const lightCheckClearlyLosing = (summary) => Number.isFinite(lightCheckRefPct) && summary && !summary.proxy &&
+    (Number(summary.overallPct) < 50 || Number(summary.overallPct) < lightCheckRefPct - 20);
+
   // ---------------------------------------------------------------- Stage 3c: Fast Real-MC Finalist Re-ranking
   // Re-rank the top diverse finalists using real Monte Carlo (not the peel stand-in), stopping
   // immediately if the #1 finalist already hits target confidence.
@@ -1659,7 +1665,8 @@ async function optimizeSingleDensity(input = {}) {
       String(bestMc.gateVerdict || "").toUpperCase() !== "STOP" &&
       bestMc.summary.worstMode === "base_adhesion" &&
       bestMc.summary.overallProb >= targetConfidence - 0.04;
-    if (bestMc && !bestMc.summary.targetMet && !skipBaseNoiseReinforce) {
+    const lightCheckLostAtFinalists = Boolean(bestMc && lightCheckClearlyLosing(bestMc.summary));
+    if (bestMc && !bestMc.summary.targetMet && !skipBaseNoiseReinforce && !lightCheckLostAtFinalists) {
       for (let mr = 0; mr < 1 && !bestMc.summary.targetMet; mr++) {
         const mode = bestMc.summary.worstMode;
         if (!mode || mode === "none") break;
@@ -1698,67 +1705,51 @@ async function optimizeSingleDensity(input = {}) {
   // (< target - 0.15), run a fast 48-trial verification since Auto will escalate to Heavy.
   // If Balanced still ends up winning (or unexpectedly clears target), optimizeToTargetConfidence
   // re-runs full finalTrials MC on the winning mesh before returning.
+  const skipLightCheckStage4 = Boolean(
+    bestOverall && bestOverall.summary && !bestOverall.summary.proxy &&
+    lightCheckClearlyLosing(bestOverall.summary)
+  );
   const stage4FastProbe = Boolean(
     input.__allowFastStage4Probe &&
     bestOverall &&
     bestOverall.summary &&
     bestOverall.summary.overallProb < targetConfidence - 0.15
   );
-  const stage4Trials = stage4FastProbe ? Math.min(finalTrials, 48) : finalTrials;
-  report(88, "Stage 4: running " + stage4Trials + "-trial verification on winning solution...");
-  let verifiedTopoOpts = { ...bestOverall.topoOpts };
-  await yieldToGc();
-  let verified = evaluatePoseWithSupports(
-    bestOverall.pose,
-    verifiedTopoOpts,
-    stage4Trials,
-    seed + 7777,
-    true
-  );
-  const screeningWinnerSummary = bestOverall.summary;
-  // Keep the best-scored candidate through the final-check passes: island seeding and later
-  // passes must not replace a better verified candidate with a worse one.
-  const scoreKey = (c) => c.summary;
-  const isWorseScore = (cand, ref) => {
-    const a = scoreKey(cand), b = scoreKey(ref);
-    if (a.minZProb < b.minZProb - 0.005) return true;
-    if (a.minZProb > b.minZProb + 0.005) return false;
-    return a.overallProb < b.overallProb - 0.005;
-  };
-  let bestVerified = verified;
-  const keepIfNotWorse = (cand) => {
-    if (isWorseScore(cand, bestVerified)) return false;
-    bestVerified = cand;
-    return true;
-  };
-  // Catch any residual above-plate slice islands (including tiny 0.02 mm2 overhangs) and seed support tips for them
-  const verifiedPartPos = bestOverall.pose
-    ? transformPartPositions(basePositions, {
-        rotationDeg: bestOverall.pose.rotationDeg,
-        offsetMm: bestOverall.pose.offsetMm,
-        absoluteZ: true,
-      })
-    : currentWorldPositions;
-  const accumSeeds = Array.isArray(verifiedTopoOpts.seedIslands) ? verifiedTopoOpts.seedIslands.slice() : [];
-  for (let fixPass = 0; fixPass < 2; fixPass++) {
-    const supPos = verified.sup?.positions;
-    if (!supPos || !supPos.length) break;
-    const combined = new Float32Array(verifiedPartPos.length + supPos.length);
-    combined.set(verifiedPartPos, 0);
-    combined.set(supPos, verifiedPartPos.length);
-    const sl = sliceMesh(combined, 0.05);
-    const floating = (sl.islandList || []).filter((isl) => !isl.on_plate && isl.z >= 1.2);
-    if (!floating.length) break;
-    let added = 0;
-    for (let i = 0; i < floating.length; i++) {
-      const f = floating[i];
-      if (accumSeeds.every((sd) => Math.hypot(sd.x - f.x, sd.y - f.y, sd.z - f.z) > 0.55)) {
-        accumSeeds.push({ x: f.x, y: f.y, z: f.z });
-        added++;
+  let stage4Trials = 0;
+  let verified;
+  let verifiedTopoOpts;
+  let screeningWinnerSummary;
+  let antiRock = null;
+  if (skipLightCheckStage4) {
+    // Light already lost on the real-MC finalist check; keep that real-MC result and skip the
+    // full verification, island closure and anti-rocking passes.
+    verified = bestOverall;
+    if (!verified.sup) {
+      // Screening and finalist checks drop the support mesh to save memory; rebuild the
+      // full-quality mesh once (no Monte Carlo) so the losing Light result stays complete.
+      const posedPositions = bestOverall.pose
+        ? transformPartPositions(basePositions, {
+            rotationDeg: bestOverall.pose.rotationDeg,
+            offsetMm: bestOverall.pose.offsetMm,
+            absoluteZ: true,
+          })
+        : currentWorldPositions;
+      let sup;
+      if (supportEngine === "organized") {
+        sup = generateSupports({ positions: posedPositions, tags: faceTags }, { ...bestOverall.topoOpts, cylinderSides: 10, closeResidualIslands: true });
+        sup.gate = runClearanceGate({ positions: posedPositions, tags: faceTags }, sup, { plateBounds: pbCopy });
+      } else {
+        sup = optimizeSupports({ positions: posedPositions, faceTags }, { ...bestOverall.topoOpts, cylinderSides: 10, maxIterations: 6 });
       }
+      verified = { ...bestOverall, sup };
     }
-    if (!added) break;
-    verifiedTopoOpts = { ...verifiedTopoOpts, seedIslands: accumSeeds.slice() };
+    verifiedTopoOpts = { ...bestOverall.topoOpts };
+    screeningWinnerSummary = bestOverall.summary;
+    verified.basinLabel = verified.basinLabel || bestOverall.basinLabel;
+  } else {
+    stage4Trials = stage4FastProbe ? Math.min(finalTrials, 48) : finalTrials;
+    report(88, "Stage 4: running " + stage4Trials + "-trial verification on winning solution...");
+    verifiedTopoOpts = { ...bestOverall.topoOpts };
     await yieldToGc();
     verified = evaluatePoseWithSupports(
       bestOverall.pose,
@@ -1767,90 +1758,144 @@ async function optimizeSingleDensity(input = {}) {
       seed + 7777,
       true
     );
-    verified.basinLabel = bestOverall.basinLabel;
-    if (!keepIfNotWorse(verified)) {
-      verified = bestVerified;
-      verifiedTopoOpts = { ...bestVerified.topoOpts };
-    }
-  }
-  verified.basinLabel = bestOverall.basinLabel;
-  // Anti-rocking pass: when the verified winner is limited by hinge rocking, neck thickening does
-  // not help (rocking depends on the XY spread and load eccentricity of the attached contacts).
-  // Add stabilizer outrigger tips at or below each rocking band and keep the result only if the
-  // weakest-band confidence or the peel margin improves.
-  let antiRock = null;
-  if (supportEngine === "organized" && verified.summary && !verified.summary.targetMet) {
-    try {
-      const peelOf = (sup) => runPeelJob({
-        part: verifiedPartPos,
-        supports: sup.positions,
-        contacts: sup.peelContacts,
-        vat: vat || {},
-        resin: {},
-        options: { includeFields: false },
-      });
-      const peel0 = peelOf(verified.sup);
-      const rockLayers = (peel0.timeline || []).filter((l) => l.dominantMode === "hinge_rocking" || l.dominantMode === "hinge_rock" || (Number(l.rockingMargin) < 1.5 && Number(l.rockingMargin) <= Number(l.minMargin) + 0.05));
-      const worstIsRock = verified.summary.worstMode === "hinge_rocking" || verified.summary.worstMode === "hinge_rock";
-      if (rockLayers.length && worstIsRock) {
-        rockLayers.sort((a, b) => Number(a.rockingMargin) - Number(b.rockingMargin));
-        const bands = [];
-        for (const l of rockLayers) {
-          if (bands.length >= 3) break;
-          if (bands.some((b) => Math.abs(b.zMaxMm - l.zMm) < 6)) continue;
-          bands.push({ zMinMm: 0, zMaxMm: Number(l.zMm.toFixed(2)) });
-        }
-        await yieldToGc();
-        const ev = evaluatePoseWithSupports(
-          bestOverall.pose,
-          { ...verifiedTopoOpts, antiRockBands: bands },
-          stage4Trials,
-          seed + 7777,
-          true
-        );
-        const peel1 = peelOf(ev.sup);
-        const added = ev.sup?.stats?.antiRockOutriggers?.addedTips || 0;
-        const better = added > 0 && (
-          ev.summary.minZProb > verified.summary.minZProb + 0.005 ||
-          (ev.summary.minZProb >= verified.summary.minZProb - 0.005 && ev.summary.overallProb > verified.summary.overallProb + 0.005) ||
-          (ev.summary.minZProb >= verified.summary.minZProb - 0.005 && ev.summary.overallProb >= verified.summary.overallProb - 0.005 && Number(peel1.minMargin) > Number(peel0.minMargin) + 0.02)
-        );
-        antiRock = {
-          bands,
-          addedTips: added,
-          kept: better,
-          before: { minZPct: verified.summary.minZPct, overallPct: verified.summary.overallPct, minMargin: Number(Number(peel0.minMargin).toFixed(3)) },
-          after: { minZPct: ev.summary.minZPct, overallPct: ev.summary.overallPct, minMargin: Number(Number(peel1.minMargin).toFixed(3)) },
-        };
-        iterations.push({
-          step: iterations.length + 1,
-          stage: "anti_rock",
-          basinLabel: verified.basinLabel,
-          rotationDeg: bestOverall.pose ? bestOverall.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 },
-          overallPct: ev.summary.overallPct,
-          minZPct: ev.summary.minZPct,
-          worstZBand: ev.summary.worstZBand,
-          dominantMode: ev.summary.worstMode,
-          action: (better ? "Kept" : "Tried") + " anti-rocking outriggers (" + added + " stabilizer tips)",
-          supportVolumeMm3: Number(ev.volumeMm3.toFixed(0)),
-        });
-        if (better && !isWorseScore(ev, bestVerified)) {
-          ev.basinLabel = verified.basinLabel;
-          verified = ev;
-          bestVerified = ev;
-          verifiedTopoOpts = { ...verifiedTopoOpts, antiRockBands: bands };
-        } else if (better) {
-          antiRock.kept = false;
-          antiRock.rejectedForScore = true;
+    screeningWinnerSummary = bestOverall.summary;
+    // Keep the best-scored candidate through the final-check passes: island seeding and later
+    // passes must not replace a better verified candidate with a worse one.
+    const scoreKey = (c) => c.summary;
+    const isWorseScore = (cand, ref) => {
+      const a = scoreKey(cand), b = scoreKey(ref);
+      if (a.minZProb < b.minZProb - 0.005) return true;
+      if (a.minZProb > b.minZProb + 0.005) return false;
+      return a.overallProb < b.overallProb - 0.005;
+    };
+    let bestVerified = verified;
+    const keepIfNotWorse = (cand) => {
+      if (isWorseScore(cand, bestVerified)) return false;
+      bestVerified = cand;
+      return true;
+    };
+    // Catch any residual above-plate slice islands (including tiny 0.02 mm2 overhangs) and seed support tips for them
+    const verifiedPartPos = bestOverall.pose
+      ? transformPartPositions(basePositions, {
+          rotationDeg: bestOverall.pose.rotationDeg,
+          offsetMm: bestOverall.pose.offsetMm,
+          absoluteZ: true,
+        })
+      : currentWorldPositions;
+    const accumSeeds = Array.isArray(verifiedTopoOpts.seedIslands) ? verifiedTopoOpts.seedIslands.slice() : [];
+    for (let fixPass = 0; fixPass < 2; fixPass++) {
+      const supPos = verified.sup?.positions;
+      if (!supPos || !supPos.length) break;
+      const combined = new Float32Array(verifiedPartPos.length + supPos.length);
+      combined.set(verifiedPartPos, 0);
+      combined.set(supPos, verifiedPartPos.length);
+      const sl = sliceMesh(combined, 0.05);
+      const floating = (sl.islandList || []).filter((isl) => !isl.on_plate && isl.z >= 1.2);
+      if (!floating.length) break;
+      let added = 0;
+      for (let i = 0; i < floating.length; i++) {
+        const f = floating[i];
+        if (accumSeeds.every((sd) => Math.hypot(sd.x - f.x, sd.y - f.y, sd.z - f.z) > 0.55)) {
+          accumSeeds.push({ x: f.x, y: f.y, z: f.z });
+          added++;
         }
       }
-    } catch (e) {
-      antiRock = { error: String(e && e.message || e) };
+      if (!added) break;
+      verifiedTopoOpts = { ...verifiedTopoOpts, seedIslands: accumSeeds.slice() };
+      await yieldToGc();
+      verified = evaluatePoseWithSupports(
+        bestOverall.pose,
+        verifiedTopoOpts,
+        stage4Trials,
+        seed + 7777,
+        true
+      );
+      verified.basinLabel = bestOverall.basinLabel;
+      if (!keepIfNotWorse(verified)) {
+        verified = bestVerified;
+        verifiedTopoOpts = { ...bestVerified.topoOpts };
+      }
     }
-  }
+    verified.basinLabel = bestOverall.basinLabel;
+    // Anti-rocking pass: when the verified winner is limited by hinge rocking, neck thickening does
+    // not help (rocking depends on the XY spread and load eccentricity of the attached contacts).
+    // Add stabilizer outrigger tips at or below each rocking band and keep the result only if the
+    // weakest-band confidence or the peel margin improves.
+    const lightCheckLostAtStage4 = Boolean(stage4FastProbe && lightCheckClearlyLosing(verified.summary));
+    if (supportEngine === "organized" && verified.summary && !verified.summary.targetMet && !lightCheckLostAtStage4) {
+      try {
+        const peelOf = (sup) => runPeelJob({
+          part: verifiedPartPos,
+          supports: sup.positions,
+          contacts: sup.peelContacts,
+          vat: vat || {},
+          resin: {},
+          options: { includeFields: false },
+        });
+        const peel0 = peelOf(verified.sup);
+        const rockLayers = (peel0.timeline || []).filter((l) => l.dominantMode === "hinge_rocking" || l.dominantMode === "hinge_rock" || (Number(l.rockingMargin) < 1.5 && Number(l.rockingMargin) <= Number(l.minMargin) + 0.05));
+        const worstIsRock = verified.summary.worstMode === "hinge_rocking" || verified.summary.worstMode === "hinge_rock";
+        if (rockLayers.length && worstIsRock) {
+          rockLayers.sort((a, b) => Number(a.rockingMargin) - Number(b.rockingMargin));
+          const bands = [];
+          for (const l of rockLayers) {
+            if (bands.length >= 3) break;
+            if (bands.some((b) => Math.abs(b.zMaxMm - l.zMm) < 6)) continue;
+            bands.push({ zMinMm: 0, zMaxMm: Number(l.zMm.toFixed(2)) });
+          }
+          await yieldToGc();
+          const ev = evaluatePoseWithSupports(
+            bestOverall.pose,
+            { ...verifiedTopoOpts, antiRockBands: bands },
+            stage4Trials,
+            seed + 7777,
+            true
+          );
+          const peel1 = peelOf(ev.sup);
+          const added = ev.sup?.stats?.antiRockOutriggers?.addedTips || 0;
+          const better = added > 0 && (
+            ev.summary.minZProb > verified.summary.minZProb + 0.005 ||
+            (ev.summary.minZProb >= verified.summary.minZProb - 0.005 && ev.summary.overallProb > verified.summary.overallProb + 0.005) ||
+            (ev.summary.minZProb >= verified.summary.minZProb - 0.005 && ev.summary.overallProb >= verified.summary.overallProb - 0.005 && Number(peel1.minMargin) > Number(peel0.minMargin) + 0.02)
+          );
+          antiRock = {
+            bands,
+            addedTips: added,
+            kept: better,
+            before: { minZPct: verified.summary.minZPct, overallPct: verified.summary.overallPct, minMargin: Number(Number(peel0.minMargin).toFixed(3)) },
+            after: { minZPct: ev.summary.minZPct, overallPct: ev.summary.overallPct, minMargin: Number(Number(peel1.minMargin).toFixed(3)) },
+          };
+          iterations.push({
+            step: iterations.length + 1,
+            stage: "anti_rock",
+            basinLabel: verified.basinLabel,
+            rotationDeg: bestOverall.pose ? bestOverall.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 },
+            overallPct: ev.summary.overallPct,
+            minZPct: ev.summary.minZPct,
+            worstZBand: ev.summary.worstZBand,
+            dominantMode: ev.summary.worstMode,
+            action: (better ? "Kept" : "Tried") + " anti-rocking outriggers (" + added + " stabilizer tips)",
+            supportVolumeMm3: Number(ev.volumeMm3.toFixed(0)),
+          });
+          if (better && !isWorseScore(ev, bestVerified)) {
+            ev.basinLabel = verified.basinLabel;
+            verified = ev;
+            bestVerified = ev;
+            verifiedTopoOpts = { ...verifiedTopoOpts, antiRockBands: bands };
+          } else if (better) {
+            antiRock.kept = false;
+            antiRock.rejectedForScore = true;
+          }
+        }
+      } catch (e) {
+        antiRock = { error: String(e && e.message || e) };
+      }
+    }
 
-  if (isWorseScore(verified, bestVerified)) verified = bestVerified;
-  verified.basinLabel = verified.basinLabel || bestOverall.basinLabel;
+    if (isWorseScore(verified, bestVerified)) verified = bestVerified;
+    verified.basinLabel = verified.basinLabel || bestOverall.basinLabel;
+
+  }
 
   const targetAchieved = verified.summary.targetMet;
   const bottleneck = targetAchieved ? null : diagnoseBottleneck(verified, targetConfidence, cal);
@@ -2319,12 +2364,14 @@ export async function optimizeToTargetConfidence(input = {}) {
       trials[slot].weakestLayerPct = Number(summary.minZPct);
     }
   };
+  let lightCheckReferencePct = null;
   const runTrial = async (density, verb, seeds, seedOnly, allowFastStage4Probe = false) => {
     const label = density[0].toUpperCase() + density.slice(1);
     const trialInput = densityTrialInput(input, density);
     if (seeds && seeds.length) trialInput.seedPoses = seeds;
     if (seedOnly) trialInput.seedOnly = true;
     if (allowFastStage4Probe) trialInput.__allowFastStage4Probe = true;
+    if (lightCheckReferencePct !== null) trialInput.__lightCheckReferencePct = lightCheckReferencePct;
     const slot = trials.length;
     trialInput.onProgress = onProgress
       ? (info) => onProgress({ pct: Math.min(99, Math.round((slot + (Number(info && info.pct) || 0) / 100) / 2 * 100)), detail: "Auto density: " + verb + " " + label + ". " + ((info && info.detail) || "") })
@@ -2346,7 +2393,9 @@ export async function optimizeToTargetConfidence(input = {}) {
     // Step 2a: Balanced already passes. Check Light only at the Balanced winning pose(s).
     const seeds = seedsFromResult(results[0]);
     if (!seeds.length && results[0].winningPose) seeds.push({ ...results[0].winningPose, keepCurrent: true });
-    const light = await runTrial("light", "checking", seeds, true);
+    lightCheckReferencePct = Number(trials[0].overallPct);
+    const light = await runTrial("light", "checking", seeds, true, true);
+    lightCheckReferencePct = null;
     const lightOk = trialIsHighConfidence(light, highPct) && light.overallPct >= balanced.overallPct - 3;
     stopReason = lightOk
       ? "Balanced reached " + balanced.overallPct + "% and Light reached " + light.overallPct + "% at the Balanced pose"
