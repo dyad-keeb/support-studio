@@ -691,7 +691,7 @@ async function optimizeSingleDensity(input = {}) {
     const r = pose ? pose.rotationDeg : { rx: 0, ry: 0, rz: 0 };
     const o = pose ? pose.offsetMm : { x: 0, y: 0, z: 0 };
     const kp = pose ? (r.rx + "," + r.ry + "," + r.rz + "|" + o.x + "," + o.y + "," + o.z) : "current";
-    const bk = (topoOpts.bladeMode ?? "auto") + "," + (topoOpts.partType ?? "rigid") + "," + (topoOpts.supportStyle ?? "") + "," + (topoOpts.bladeEdgeCreaseDeg ?? 25) + "," + (topoOpts.bladeMaxEdgeSlopeDeg ?? 62) + "," + (topoOpts.bladeMinRunLengthMm ?? 4) + "," + (topoOpts.bladeMaxRunLengthMm ?? 48) + "," + (topoOpts.bladeStraightRunMaxLengthMm ?? 140) + "," + (topoOpts.bladeMaxGeometricRuns ?? 40) + "," + (topoOpts.bladeEdgeBandMm ?? 3.5) + "," + (topoOpts.bladeMaxHeightMm ?? "") + "," + (topoOpts.overhangAngleDeg ?? 45) + "," + (topoOpts.noTouchClearanceMm ?? 1.2) + "," + (topoOpts.enableDashedBlades ?? true);
+    const bk = (topoOpts.bladeMode ?? "auto") + "," + (topoOpts.partType ?? "rigid") + "," + (topoOpts.supportStyle ?? "") + "," + (topoOpts.bladeEdgeCreaseDeg ?? 25) + "," + (topoOpts.bladeMaxEdgeSlopeDeg ?? 62) + "," + (topoOpts.bladeMinRunLengthMm ?? 4) + "," + (topoOpts.bladeMaxRunLengthMm ?? 48) + "," + (topoOpts.bladeStraightRunMaxLengthMm ?? 140) + "," + (topoOpts.bladeMaxGeometricRuns ?? 40) + "," + (topoOpts.bladeEdgeBandMm ?? 3.5) + "," + (topoOpts.bladeMaxHeightMm ?? "") + "," + (topoOpts.overhangAngleDeg ?? 45) + "," + (topoOpts.noTouchClearanceMm ?? 1.2) + "," + (topoOpts.enableDashedBlades ?? true) + "," + (topoOpts.bladeSelfSupportFilter ?? true) + "," + (topoOpts.bladeSelfSupportEdgeSlopeDeg ?? 56) + "," + (topoOpts.bladeSelfSupportFaceNz ?? 0.707);
     return { kp, bk };
   };
   const getPoseCacheEntry = (pose, topoOpts) => {

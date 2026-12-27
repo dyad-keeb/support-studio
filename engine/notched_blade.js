@@ -64,6 +64,9 @@ export const DEFAULT_BLADE_OPTIONS = Object.freeze({
   bladeSpineFeedMaxSpanMm: 5.0, // max span between bottom-spine feed anchors, anchors at both ends
   bladeMinTreeHeightMm: 2.4,  // min spineBottomZ - raftZTop to feed via >= 45 deg branches
   bladeMaxLineForceNPerMm: 1.0,
+  bladeSelfSupportFilter: true,
+  bladeSelfSupportEdgeSlopeDeg: 56.0,
+  bladeSelfSupportFaceNz: 0.707,
 });
 
 export function resolveBladeOptions(opts = {}) {
@@ -809,7 +812,13 @@ export function detectGeometricEdgeRuns(grid, rawOpts = {}, pointMinDistFn = nul
     if (!convex) continue;
 
     const downFaces = [];
-    for (let i = 0; i < tris.length; i++) if (normals[tris[i] * 3 + 2] < downNz) downFaces.push(tris[i]);
+    let maxAbsNz = 0;
+    for (let i = 0; i < tris.length; i++) {
+      const nz = normals[tris[i] * 3 + 2];
+      if (nz < downNz) downFaces.push(tris[i]);
+      const anz = Math.abs(nz);
+      if (anz > maxAbsNz) maxAbsNz = anz;
+    }
     if (!downFaces.length) continue;
 
     // Exposed from below: cast downward just outside the edge
@@ -842,9 +851,9 @@ export function detectGeometricEdgeRuns(grid, rawOpts = {}, pointMinDistFn = nul
     const sA = qxa + "," + qya + "," + qza;
     const sB = qxb + "," + qyb + "," + qzb;
     if (sA > sB) {
-      edges.push({ p0: [p1x, p1y, p1z], p1: [p0x, p0y, p0z], k0: vB, k1: vA, len, d: [-dx, -dy, -dz], _seq: eSeq[s] });
+      edges.push({ p0: [p1x, p1y, p1z], p1: [p0x, p0y, p0z], k0: vB, k1: vA, len, d: [-dx, -dy, -dz], maxAbsNz, _seq: eSeq[s] });
     } else {
-      edges.push({ p0: [p0x, p0y, p0z], p1: [p1x, p1y, p1z], k0: vA, k1: vB, len, d: [dx, dy, dz], _seq: eSeq[s] });
+      edges.push({ p0: [p0x, p0y, p0z], p1: [p1x, p1y, p1z], k0: vA, k1: vB, len, d: [dx, dy, dz], maxAbsNz, _seq: eSeq[s] });
     }
   }
   edges.sort((a, b) => a._seq - b._seq);
@@ -867,6 +876,7 @@ export function detectGeometricEdgeRuns(grid, rawOpts = {}, pointMinDistFn = nul
     const e0 = edges[i];
     const kpos = new Map([[e0.k0, e0.p0], [e0.k1, e0.p1]]);
     const seq = [e0.k0, e0.k1];
+    const segNz = [e0.maxAbsNz];
     for (const endSide of [1, 0]) {
       let endK = endSide ? e0.k1 : e0.k0;
       let d = dirFrom(e0, endSide ? e0.k0 : e0.k1);
@@ -885,19 +895,21 @@ export function detectGeometricEdgeRuns(grid, rawOpts = {}, pointMinDistFn = nul
           const e = edges[best];
           kpos.set(e.k0, e.p0); kpos.set(e.k1, e.p1);
           endK = e.k0 === endK ? e.k1 : e.k0;
-          if (endSide) seq.push(endK); else seq.unshift(endK);
+          if (endSide) { seq.push(endK); segNz.push(e.maxAbsNz); } else { seq.unshift(endK); segNz.unshift(e.maxAbsNz); }
           d = dirFrom(e, e.k0 === endK ? e.k1 : e.k0);
           go = true;
         }
       }
     }
-    chains.push(seq.map((k) => kpos.get(k)));
+    chains.push({ pts: seq.map((k) => kpos.get(k)), segNz });
   }
 
   // Split chains into straight pieces (3D deviation <= straightTol)
   const pieces = [];
   const plen = (pts) => { let L = 0; for (let k = 1; k < pts.length; k++) L += Math.hypot(pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1], pts[k][2] - pts[k - 1][2]); return L; };
-  for (const pts of chains) {
+  for (const chain of chains) {
+    const pts = chain.pts;
+    const segNz = chain.segNz;
     let i = 0;
     while (i < pts.length - 1) {
       let j = i + 1;
@@ -918,7 +930,11 @@ export function detectGeometricEdgeRuns(grid, rawOpts = {}, pointMinDistFn = nul
       }
       const pc = pts.slice(i, last + 1);
       const L = plen(pc);
-      if (L >= minLen) pieces.push({ pts: pc, L });
+      if (L >= minLen) {
+        let maxAbsFaceNz = 0;
+        for (let k = i; k < last; k++) if (segNz[k] > maxAbsFaceNz) maxAbsFaceNz = segNz[k];
+        pieces.push({ pts: pc, L, maxAbsFaceNz });
+      }
       i = last;
     }
   }
@@ -952,7 +968,11 @@ export function detectGeometricEdgeRuns(grid, rawOpts = {}, pointMinDistFn = nul
     if (!dup) kept.push(pc);
   }
   const maxRuns = Math.max(1, Math.round(Number(opts.bladeMaxGeometricRuns ?? 40)));
-  return kept.slice(0, maxRuns).map((pc) => pc.pts.map((p) => ({ x: p[0], y: p[1], z: p[2] })));
+  return kept.slice(0, maxRuns).map((pc) => {
+    const run = pc.pts.map((p) => ({ x: p[0], y: p[1], z: p[2] }));
+    run.maxAbsFaceNz = pc.maxAbsFaceNz;
+    return run;
+  });
 }
 
 // Detect qualifying overhanging lower rim/edge contours for notched blades.
@@ -1208,6 +1228,24 @@ export function detectBladeRuns(grid, rawOpts = {}, pointMinDistFn = null) {
       return near >= 5;
     });
     if (!covered) { g.geometricEdge = true; runs.push(g); }
+  }
+
+  // Drop steep self-supporting geometric edge runs after coverage suppression so
+  // removing a blade does not uncover a chamfer/fillet duplicate beside it.
+  const selfSupFilter = opts.bladeSelfSupportFilter !== false;
+  const selfSupSlopeDeg = Number(opts.bladeSelfSupportEdgeSlopeDeg ?? 56.0);
+  const selfSupFaceNz = Number(opts.bladeSelfSupportFaceNz ?? 0.707);
+  if (
+    selfSupFilter &&
+    Number.isFinite(selfSupSlopeDeg) && selfSupSlopeDeg > 0 && selfSupSlopeDeg < 90 &&
+    Number.isFinite(selfSupFaceNz) && selfSupFaceNz > 0
+  ) {
+    return runs.filter((g) => {
+      if (!g.geometricEdge || !Number.isFinite(g.maxAbsFaceNz) || g.maxAbsFaceNz >= selfSupFaceNz) return true;
+      const a = g[0], b = g[g.length - 1];
+      const runSlopeDeg = Math.atan2(Math.abs(b.z - a.z), Math.hypot(b.x - a.x, b.y - a.y)) / DEG;
+      return runSlopeDeg <= selfSupSlopeDeg;
+    });
   }
 
   return runs;
