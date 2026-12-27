@@ -684,14 +684,52 @@ async function optimizeSingleDensity(input = {}) {
         enableDimples: input.enableDimples ?? DEFAULT_TOPO_OPTIONS.enableDimples,
       };
 
+  const sharedPoseCache = input.__sharedPoseCache || { meta: new Map(), grids: new Map() };
+  const maxGrids = lowMem ? 1 : 4;
+  const maxMeta = 32;
+  const poseCacheKey = (pose, topoOpts) => {
+    const r = pose ? pose.rotationDeg : { rx: 0, ry: 0, rz: 0 };
+    const o = pose ? pose.offsetMm : { x: 0, y: 0, z: 0 };
+    const kp = pose ? (r.rx + "," + r.ry + "," + r.rz + "|" + o.x + "," + o.y + "," + o.z) : "current";
+    const bk = (topoOpts.bladeMode ?? "auto") + "," + (topoOpts.partType ?? "rigid") + "," + (topoOpts.supportStyle ?? "") + "," + (topoOpts.bladeEdgeCreaseDeg ?? 25) + "," + (topoOpts.bladeMaxEdgeSlopeDeg ?? 62) + "," + (topoOpts.bladeMinRunLengthMm ?? 4) + "," + (topoOpts.bladeMaxRunLengthMm ?? 48) + "," + (topoOpts.bladeStraightRunMaxLengthMm ?? 140) + "," + (topoOpts.bladeMaxGeometricRuns ?? 40) + "," + (topoOpts.bladeEdgeBandMm ?? 3.5) + "," + (topoOpts.bladeMaxHeightMm ?? "") + "," + (topoOpts.overhangAngleDeg ?? 45) + "," + (topoOpts.noTouchClearanceMm ?? 1.2) + "," + (topoOpts.enableDashedBlades ?? true);
+    return { kp, bk };
+  };
+  const getPoseCacheEntry = (pose, topoOpts) => {
+    const { kp, bk } = poseCacheKey(pose, topoOpts);
+    let meta = sharedPoseCache.meta.get(kp);
+    if (!meta || meta.bladeKey !== bk) {
+      if (sharedPoseCache.meta.size >= maxMeta) {
+        const oldest = sharedPoseCache.meta.keys().next().value;
+        sharedPoseCache.meta.delete(oldest);
+      }
+      meta = { bladeKey: bk, bladeRuns: null, localMinima: { key: null, data: null } };
+      sharedPoseCache.meta.set(kp, meta);
+    }
+    let gridEntry = sharedPoseCache.grids.get(kp);
+    if (!gridEntry) {
+      if (sharedPoseCache.grids.size >= maxGrids) {
+        const oldest = sharedPoseCache.grids.keys().next().value;
+        sharedPoseCache.grids.delete(oldest);
+      }
+      gridEntry = { posedPositions: null, grid: null };
+      sharedPoseCache.grids.set(kp, gridEntry);
+    }
+    return { meta, gridEntry };
+  };
+
   const evaluatePoseWithSupports = (pose, topoOpts, trials, trialSeed, fullQuality = false, scoreMode = "mc") => {
-    const posedPositions = pose
-      ? transformPartPositions(basePositions, {
-          rotationDeg: pose.rotationDeg,
-          offsetMm: pose.offsetMm,
-          absoluteZ: true,
-        })
-      : currentWorldPositions;
+    const { meta, gridEntry } = getPoseCacheEntry(pose, topoOpts);
+    let posedPositions = gridEntry.posedPositions;
+    if (!posedPositions) {
+      posedPositions = pose
+        ? transformPartPositions(basePositions, {
+            rotationDeg: pose.rotationDeg,
+            offsetMm: pose.offsetMm,
+            absoluteZ: true,
+          })
+        : currentWorldPositions;
+      gridEntry.posedPositions = posedPositions;
+    }
 
     // Same support generation for screening and final verification, so the same candidate
     // gets the same geometry and the same score in every stage.
@@ -699,13 +737,22 @@ async function optimizeSingleDensity(input = {}) {
     if (supportEngine === "organized") {
       // Residual-island closure only on full-quality (final) builds; screening and local
       // search stay on the fast path.
+      const poseCache = {
+        bladeKey: meta.bladeKey,
+        grid: gridEntry.grid,
+        bladeRuns: meta.bladeRuns,
+        localMinima: meta.localMinima,
+      };
       const runOrg = {
         ...topoOpts,
         cylinderSides: 10,
         closeResidualIslands: Boolean(fullQuality),
+        _poseCache: poseCache,
       };
       sup = generateSupports({ positions: posedPositions, tags: faceTags }, runOrg);
-      sup.gate = runClearanceGate({ positions: posedPositions, tags: faceTags }, sup, { plateBounds: pbCopy });
+      gridEntry.grid = poseCache.grid;
+      if (poseCache.bladeRuns && !meta.bladeRuns) meta.bladeRuns = poseCache.bladeRuns;
+      sup.gate = runClearanceGate({ positions: posedPositions, tags: faceTags }, sup, { plateBounds: pbCopy, _grid: gridEntry.grid });
     } else {
       const runTopo = {
         ...topoOpts,
@@ -2326,6 +2373,7 @@ export async function optimizeToTargetConfidence(input = {}) {
   const target = Math.max(0.5, Math.min(0.99, Number(input.targetConfidence ?? 0.90)));
   const highPct = Math.max(90, Math.round(target * 100));
   const onProgress = typeof input.onProgress === "function" ? input.onProgress : null;
+  const sharedPoseCache = { meta: new Map(), grids: new Map() };
   const trials = [];
   const results = [];
   const reverifyFullTrials = (slot) => {
@@ -2375,6 +2423,7 @@ export async function optimizeToTargetConfidence(input = {}) {
   const runTrial = async (density, verb, seeds, seedOnly, allowFastStage4Probe = false) => {
     const label = density[0].toUpperCase() + density.slice(1);
     const trialInput = densityTrialInput(input, density);
+    trialInput.__sharedPoseCache = sharedPoseCache;
     if (seeds && seeds.length) trialInput.seedPoses = seeds;
     if (seedOnly) trialInput.seedOnly = true;
     if (allowFastStage4Probe) trialInput.__allowFastStage4Probe = true;
@@ -2429,6 +2478,8 @@ export async function optimizeToTargetConfidence(input = {}) {
   winner.autoDensity = true;
   winner.densityTrials = trials;
   winner.densityStopReason = stopReason;
+  sharedPoseCache.meta.clear();
+  sharedPoseCache.grids.clear();
   winner.elapsedMs = Number((now() - t0).toFixed(1));
   if (onProgress) onProgress({ pct: 100, detail: "Auto density chose " + winner.chosenDensity + "." });
   return winner;

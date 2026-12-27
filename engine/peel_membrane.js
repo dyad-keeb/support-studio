@@ -140,6 +140,7 @@ export function createMembraneGrid(vatInput, gridStepMm = 3.0) {
     // Reusable working buffers (zero allocation per layer)
     role: new Uint8Array(N),
     bonded: new Uint8Array(N),
+    rowBonded: new Uint8Array(nShort),
     w: new Float64Array(N),
     G1: new Float64Array(N),
     nodalPeakForce: new Float32Array(N),
@@ -265,31 +266,57 @@ function solveAnisotropicMembraneUnit(grid, maxIter, tol, omega) {
   const cLong = vat.T_long_N_per_mm / (dLong * dLong);
   const cShort = vat.T_short_N_per_mm / (dShort * dShort);
   const invDiag = 1.0 / (2.0 * (cLong + cShort));
+  const jEnd = nShort - 1;
+  const iEnd = nLong - 1;
+  const rowBonded = grid.rowBonded || new Uint8Array(nShort);
 
-  // Enforce Dirichlet boundary & bonded conditions
-  for (let idx = 0; idx < grid.N; idx++) {
-    if (isClamp[idx]) w[idx] = wBoundary[idx];
-    else if (bonded[idx]) w[idx] = 0.0;
+  // Enforce Dirichlet boundary & bonded conditions, and flag rows containing bonded nodes
+  for (let j = 0; j < nShort; j++) {
+    const row = j * nLong;
+    let hasB = 0;
+    for (let i = 0; i < nLong; i++) {
+      const idx = row + i;
+      if (isClamp[idx]) w[idx] = wBoundary[idx];
+      else if (bonded[idx]) { w[idx] = 0.0; if (i > 0 && i < iEnd) hasB = 1; }
+    }
+    rowBonded[j] = hasB;
   }
 
   let iter = 0;
   for (; iter < maxIter; iter++) {
     let maxDiff = 0.0;
     for (let color = 0; color < 2; color++) {
-      for (let j = 1; j < nShort - 1; j++) {
+      for (let j = 1; j < jEnd; j++) {
         const row = j * nLong;
-        let i = 1 + ((j + color) & 1);
-        for (; i < nLong - 1; i += 2) {
-          const idx = row + i;
-          if (bonded[idx]) continue;
-          const wTarget = (
-            cLong * (w[idx - 1] + w[idx + 1]) +
-            cShort * (w[idx - nLong] + w[idx + nLong])
-          ) * invDiag;
-          const next = w[idx] + omega * (wTarget - w[idx]);
-          const diff = Math.abs(next - w[idx]);
-          if (diff > maxDiff) maxDiff = diff;
-          w[idx] = next;
+        let idx = row + 1 + ((j + color) & 1);
+        const end = row + iEnd;
+        if (!rowBonded[j]) {
+          for (; idx < end; idx += 2) {
+            const cur = w[idx];
+            const wTarget = (
+              cLong * (w[idx - 1] + w[idx + 1]) +
+              cShort * (w[idx - nLong] + w[idx + nLong])
+            ) * invDiag;
+            const next = cur + omega * (wTarget - cur);
+            const d = next - cur;
+            if (d > maxDiff) maxDiff = d;
+            else if (-d > maxDiff) maxDiff = -d;
+            w[idx] = next;
+          }
+        } else {
+          for (; idx < end; idx += 2) {
+            if (bonded[idx]) continue;
+            const cur = w[idx];
+            const wTarget = (
+              cLong * (w[idx - 1] + w[idx + 1]) +
+              cShort * (w[idx - nLong] + w[idx + nLong])
+            ) * invDiag;
+            const next = cur + omega * (wTarget - cur);
+            const d = next - cur;
+            if (d > maxDiff) maxDiff = d;
+            else if (-d > maxDiff) maxDiff = -d;
+            w[idx] = next;
+          }
         }
       }
     }

@@ -2,6 +2,7 @@
 // Zero-dependency typed-array ES module runnable in Browser Web Workers and Node.
 // Coordinates: printer frame (+X right / long axis, +Y back / short axis, Z up, Z = 0 build plate).
 
+import { createVec3Table } from "./fast_hash.js";
 const DEG = Math.PI / 180;
 const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 
@@ -92,7 +93,7 @@ export function detectMeshLocalMinima(grid, opts = {}) {
   const zEqTol = 0.002; // 2 um equal-Z plateau tolerance
 
   // Weld vertices and accumulate best downward normal / face index / no-touch flag
-  const vertMap = new Map();
+  const vTab = createVec3Table(Math.max(64, Math.floor(nTris * 0.6)));
   const vx = [];
   const vy = [];
   const vz = [];
@@ -108,11 +109,9 @@ export function detectMeshLocalMinima(grid, opts = {}) {
   const triVerts = new Int32Array(nTris * 3);
 
   const getOrAdd = (x, y, z) => {
-    const key = Math.round(x * quant) + "," + Math.round(y * quant) + "," + Math.round(z * quant);
-    let id = vertMap.get(key);
-    if (id !== undefined) return id;
-    id = vx.length;
-    vertMap.set(key, id);
+    const prevCount = vTab.count;
+    const id = vTab.getOrAdd(Math.round(x * quant), Math.round(y * quant), Math.round(z * quant));
+    if (id < prevCount) return id;
     vx.push(x); vy.push(y); vz.push(z);
     vBestNz.push(1.0);
     vSumNx.push(0); vSumNy.push(0); vSumNz.push(0);
@@ -931,7 +930,14 @@ export function detectSliceTips(grid, opts = {}) {
   // Merge exact topological mesh local-minima islands (0.00 mm quantization error)
   let meshMinimaCount = 0;
   if (opts.enableMeshMinima !== false) {
-    const minima = detectMeshLocalMinima(grid, opts);
+    const minKey = String(Number(opts.minSliceSupportZMm ?? 1.2));
+  const minima = (opts._localMinimaCache && opts._localMinimaCache.key === minKey)
+    ? opts._localMinimaCache.data
+    : detectMeshLocalMinima(grid, opts);
+  if (opts._localMinimaCache && opts._localMinimaCache.key !== minKey) {
+    opts._localMinimaCache.key = minKey;
+    opts._localMinimaCache.data = minima;
+  }
     for (let i = 0; i < minima.length; i++) {
       if (pushCandidate(minima[i])) {
         meshMinimaCount++;

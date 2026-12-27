@@ -1,3 +1,4 @@
+import { createVec3Table, nextPow2 } from "./fast_hash.js";
 // contoured_raft.js - Contoured, slimmer base rafts (Increment 3).
 //
 // Instead of one convex-hull slab per anchor cluster (3.0 mm margin around every root, filled across
@@ -133,11 +134,13 @@ export function buildContouredRafts(anchors, clusters, opts, plateBounds) {
     const seatKeepR = Number(opts.raftSeatKeepMm ?? 0.0);
     const corner = 0.5 * h * Math.SQRT2;
     const blocked = new Uint8Array(nx * ny);
+    const needClear = clearMm + corner;
     for (let j = 0; j < ny; j++) {
       const y = minY + (j + 0.5) * h;
       for (let i = 0; i < nx; i++) {
         const k = j * nx + i;
-        if (opts.raftClearanceAt(minX + (i + 0.5) * h, y) < clearMm + corner) blocked[k] = 1;
+        if (cls[k] === 0) continue;
+        if (opts.raftClearanceAt(minX + (i + 0.5) * h, y, needClear) < needClear) blocked[k] = 1;
       }
     }
     const seat = new Uint8Array(nx * ny);
@@ -420,20 +423,50 @@ function traceLoops(cells, cls, comp, id, nx, ny, nodeX, nodeY) {
 }
 
 function dropCoincidentPairs(tris) {
-  const key = (a, b, c) => a.toFixed(4) + "," + b.toFixed(4) + "," + c.toFixed(4);
-  const m = new Map();
-  for (let t = 0; t < tris.length; t += 9) {
-    const k = [key(tris[t], tris[t + 1], tris[t + 2]), key(tris[t + 3], tris[t + 4], tris[t + 5]), key(tris[t + 6], tris[t + 7], tris[t + 8])].sort().join("|");
-    if (!m.has(k)) m.set(k, []);
-    m.get(k).push(t);
+  const nTris = Math.floor(tris.length / 9);
+  if (nTris === 0) return [];
+  const qScale = 10000;
+  const vTab = createVec3Table(Math.max(64, Math.floor(nTris * 0.6)));
+  const cap = nextPow2(Math.max(64, Math.ceil(nTris * 2.2)));
+  const mask = cap - 1;
+  const hA = new Int32Array(cap);
+  const hB = new Int32Array(cap);
+  const hC = new Int32Array(cap);
+  const hCnt = new Int32Array(cap);
+  const hFirst = new Int32Array(cap);
+  const hSecond = new Int32Array(cap);
+  const drop = new Uint8Array(nTris);
+  for (let ti = 0; ti < nTris; ti++) {
+    const t = ti * 9;
+    let a = vTab.getOrAdd(Math.round(tris[t] * qScale), Math.round(tris[t + 1] * qScale), Math.round(tris[t + 2] * qScale));
+    let b = vTab.getOrAdd(Math.round(tris[t + 3] * qScale), Math.round(tris[t + 4] * qScale), Math.round(tris[t + 5] * qScale));
+    let c = vTab.getOrAdd(Math.round(tris[t + 6] * qScale), Math.round(tris[t + 7] * qScale), Math.round(tris[t + 8] * qScale));
+    if (a > b) { const tmp = a; a = b; b = tmp; }
+    if (b > c) { const tmp = b; b = c; c = tmp; }
+    if (a > b) { const tmp = a; a = b; b = tmp; }
+    let s = (Math.imul(a, 73856093) ^ Math.imul(b, 19349663) ^ Math.imul(c, 83492791)) & mask;
+    while (true) {
+      if (hCnt[s] === 0) {
+        hA[s] = a; hB[s] = b; hC[s] = c;
+        hCnt[s] = 1;
+        hFirst[s] = ti;
+        break;
+      }
+      if (hA[s] === a && hB[s] === b && hC[s] === c) {
+        const cnt = ++hCnt[s];
+        if (cnt === 2) hSecond[s] = ti;
+        break;
+      }
+      s = (s + 1) & mask;
+    }
   }
-  const drop = new Uint8Array(tris.length / 9);
-  for (const arr of m.values()) {
-    if (arr.length === 2) { drop[arr[0] / 9] = 1; drop[arr[1] / 9] = 1; }
+  for (let s = 0; s < cap; s++) {
+    if (hCnt[s] === 2) { drop[hFirst[s]] = 1; drop[hSecond[s]] = 1; }
   }
   const out = [];
-  for (let t = 0; t < tris.length; t += 9) {
-    if (drop[t / 9]) continue;
+  for (let ti = 0; ti < nTris; ti++) {
+    if (drop[ti]) continue;
+    const t = ti * 9;
     for (let q = 0; q < 9; q++) out.push(tris[t + q]);
   }
   return out;

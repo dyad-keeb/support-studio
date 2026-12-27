@@ -1,3 +1,4 @@
+import { createVec3Table, nextPow2 } from "./fast_hash.js";
 // notched_blade.js - Watertight notched blade support generator & auditor.
 // Zero-dependency ES module (Browser Web Worker + Headless Node).
 // Coordinates: printer frame (+X right, +Y back, Z up, Z = 0 build plate). Units: mm.
@@ -556,41 +557,109 @@ function mergeCollinearRimEdges(edges, maxAngleDeg = 8.0, maxGapMm = 0.65, maxZG
 function buildBladeEdgeTable(positions) {
   const nTris = Math.floor(positions.length / 9);
   const normals = new Float32Array(nTris * 3);
-  const map = new Map();
-  // Vertex ids keyed by quantized coordinates (same 0.001 mm quantization as the old string keys).
-  const vid = new Map();
-  const vkeyStr = [];
-  const vk = (i) => {
-    const qx = Math.round(positions[i] * 1000), qy = Math.round(positions[i + 1] * 1000), qz = Math.round(positions[i + 2] * 1000);
-    let m = vid.get(qx);
-    if (!m) { m = new Map(); vid.set(qx, m); }
-    let m2 = m.get(qy);
-    if (!m2) { m2 = new Map(); m.set(qy, m2); }
-    let id = m2.get(qz);
-    if (id === undefined) { id = vkeyStr.length; m2.set(qz, id); vkeyStr.push(qx + "," + qy + "," + qz); }
-    return id;
-  };
-  for (let t = 0; t < nTris; t++) {
-    const b = t * 9;
-    const ux = positions[b + 3] - positions[b], uy = positions[b + 4] - positions[b + 1], uz = positions[b + 5] - positions[b + 2];
-    const vx = positions[b + 6] - positions[b], vy = positions[b + 7] - positions[b + 1], vz = positions[b + 8] - positions[b + 2];
-    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-    const l = Math.hypot(nx, ny, nz);
-    normals[t * 3] = l > 1e-12 ? nx / l : 0;
-    normals[t * 3 + 1] = l > 1e-12 ? ny / l : 0;
-    normals[t * 3 + 2] = l > 1e-12 ? nz / l : 0;
-    if (l < 1e-12) continue;
-    const ks = [vk(b), vk(b + 3), vk(b + 6)];
-    for (let e = 0; e < 3; e++) {
-      const a = ks[e], c = ks[(e + 1) % 3];
-      if (a === c) continue;
-      const key = vkeyStr[a] < vkeyStr[c] ? a * 4194304 + c : c * 4194304 + a;
-      let arr = map.get(key);
-      if (!arr) { arr = []; map.set(key, arr); }
-      arr.push(t * 3 + e);
+  const vTab = createVec3Table(Math.max(64, Math.floor(nTris * 0.6)));
+  let eCap = nextPow2(Math.max(64, Math.ceil(nTris * 2.2)));
+  let eMask = eCap - 1;
+  let eLo = new Int32Array(eCap);
+  let eHi = new Int32Array(eCap);
+  let eT0 = new Int32Array(eCap);
+  let eT1 = new Int32Array(eCap);
+  let eUsed = new Uint8Array(eCap);
+  eT0.fill(-1);
+  eT1.fill(-1);
+  let eCount = 0;
+  let eExtra = null;
+  let eSeq = new Int32Array(eCap);
+
+  function growEdges() {
+    const oldCap = eCap;
+    const oldLo = eLo, oldHi = eHi, oldT0 = eT0, oldT1 = eT1, oldUsed = eUsed;
+    const oldExtra = eExtra;
+    eCap <<= 1;
+    eMask = eCap - 1;
+    eLo = new Int32Array(eCap);
+    eHi = new Int32Array(eCap);
+    eT0 = new Int32Array(eCap);
+    eT1 = new Int32Array(eCap);
+    const oldSeq = eSeq;
+    eUsed = new Uint8Array(eCap);
+    eSeq = new Int32Array(eCap);
+    eT0.fill(-1);
+    eT1.fill(-1);
+    eExtra = oldExtra ? new Map() : null;
+    for (let i = 0; i < oldCap; i++) {
+      if (!oldUsed[i]) continue;
+      const lo = oldLo[i], hi = oldHi[i];
+      let s = (Math.imul(lo, 73856093) ^ Math.imul(hi, 19349663)) & eMask;
+      while (eUsed[s]) s = (s + 1) & eMask;
+      eUsed[s] = 1;
+      eLo[s] = lo;
+      eHi[s] = hi;
+      eT0[s] = oldT0[i];
+      eT1[s] = oldT1[i];
+      eSeq[s] = oldSeq[i];
+      if (oldExtra) {
+        const ex = oldExtra.get(i);
+        if (ex) eExtra.set(s, ex);
+      }
+    }
+
+  }
+
+  function addEdgeTri(a, c, t) {
+    if (a === c) return;
+    const lo = a < c ? a : c;
+    const hi = a < c ? c : a;
+    let s = (Math.imul(lo, 73856093) ^ Math.imul(hi, 19349663)) & eMask;
+    while (true) {
+      if (!eUsed[s]) {
+        eUsed[s] = 1;
+        eLo[s] = lo;
+        eHi[s] = hi;
+        eT0[s] = t;
+        eT1[s] = -1;
+        eSeq[s] = eCount++;
+        if (eCount * 2 >= eCap) growEdges();
+        return;
+      }
+      if (eLo[s] === lo && eHi[s] === hi) {
+        if (eT0[s] === t || eT1[s] === t) return;
+        if (eT1[s] === -1) {
+          eT1[s] = t;
+          return;
+        }
+        if (!eExtra) eExtra = new Map();
+        let ex = eExtra.get(s);
+        if (!ex) { ex = []; eExtra.set(s, ex); }
+        if (!ex.includes(t)) ex.push(t);
+        return;
+      }
+      s = (s + 1) & eMask;
     }
   }
-  return { map, normals, nTris, vkeyStr };
+
+  for (let t = 0; t < nTris; t++) {
+    const b = t * 9;
+    const ax = positions[b], ay = positions[b + 1], az = positions[b + 2];
+    const ux = positions[b + 3] - ax, uy = positions[b + 4] - ay, uz = positions[b + 5] - az;
+    const vx = positions[b + 6] - ax, vy = positions[b + 7] - ay, vz = positions[b + 8] - az;
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const l = Math.hypot(nx, ny, nz);
+    if (l > 1e-12) {
+      normals[t * 3] = nx / l;
+      normals[t * 3 + 1] = ny / l;
+      normals[t * 3 + 2] = nz / l;
+    } else {
+      continue;
+    }
+    const k0 = vTab.getOrAdd(Math.round(ax * 1000), Math.round(ay * 1000), Math.round(az * 1000));
+    const k1 = vTab.getOrAdd(Math.round(positions[b + 3] * 1000), Math.round(positions[b + 4] * 1000), Math.round(positions[b + 5] * 1000));
+    const k2 = vTab.getOrAdd(Math.round(positions[b + 6] * 1000), Math.round(positions[b + 7] * 1000), Math.round(positions[b + 8] * 1000));
+    addEdgeTri(k0, k1, t);
+    addEdgeTri(k1, k2, t);
+    addEdgeTri(k2, k0, t);
+  }
+  return { vTab, eCap, eUsed, eSeq, eLo, eHi, eT0, eT1, eExtra, normals, nTris };
 }
 
 function buildDownRayIndex(positions, bounds, cell) {
@@ -598,49 +667,68 @@ function buildDownRayIndex(positions, bounds, cell) {
   const ny = Math.max(1, Math.ceil((bounds.maxY - bounds.minY) / cell) + 1);
   const buckets = new Array(nx * ny);
   for (let i = 0; i < buckets.length; i++) buckets[i] = [];
+  const invCell = 1 / cell;
+  const minX = bounds.minX, minY = bounds.minY;
   for (let t = 0; t < positions.length; t += 9) {
-    const x0 = Math.min(positions[t], positions[t + 3], positions[t + 6]);
-    const x1 = Math.max(positions[t], positions[t + 3], positions[t + 6]);
-    const y0 = Math.min(positions[t + 1], positions[t + 4], positions[t + 7]);
-    const y1 = Math.max(positions[t + 1], positions[t + 4], positions[t + 7]);
-    const i0 = Math.max(0, Math.floor((x0 - bounds.minX) / cell));
-    const i1 = Math.min(nx - 1, Math.floor((x1 - bounds.minX) / cell));
-    const j0 = Math.max(0, Math.floor((y0 - bounds.minY) / cell));
-    const j1 = Math.min(ny - 1, Math.floor((y1 - bounds.minY) / cell));
-    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) buckets[j * nx + i].push(t);
+    const ax = positions[t], bx = positions[t + 3], cx = positions[t + 6];
+    const ay = positions[t + 1], by = positions[t + 4], cy = positions[t + 7];
+    const x0 = ax < bx ? (ax < cx ? ax : cx) : (bx < cx ? bx : cx);
+    const x1 = ax > bx ? (ax > cx ? ax : cx) : (bx > cx ? bx : cx);
+    const y0 = ay < by ? (ay < cy ? ay : cy) : (by < cy ? by : cy);
+    const y1 = ay > by ? (ay > cy ? ay : cy) : (by > cy ? by : cy);
+    let i0 = Math.floor((x0 - minX) * invCell); if (i0 < 0) i0 = 0;
+    let i1 = Math.floor((x1 - minX) * invCell); if (i1 >= nx) i1 = nx - 1;
+    let j0 = Math.floor((y0 - minY) * invCell); if (j0 < 0) j0 = 0;
+    let j1 = Math.floor((y1 - minY) * invCell); if (j1 >= ny) j1 = ny - 1;
+    for (let j = j0; j <= j1; j++) {
+      const row = j * nx;
+      for (let i = i0; i <= i1; i++) buckets[row + i].push(t);
+    }
   }
-  return { nx, ny, buckets, cell, minX: bounds.minX, minY: bounds.minY };
+  return { nx, ny, buckets, cell, invCell, minX, minY };
 }
 
 // Highest part surface strictly below z at (x, y); -Infinity if nothing is below.
 function highestSurfaceBelow(idx, positions, x, y, z, skip) {
-  const i = Math.floor((x - idx.minX) / idx.cell);
-  const j = Math.floor((y - idx.minY) / idx.cell);
+  const i = Math.floor((x - idx.minX) * idx.invCell);
+  const j = Math.floor((y - idx.minY) * idx.invCell);
   if (i < 0 || j < 0 || i >= idx.nx || j >= idx.ny) return -Infinity;
+  const zCap = z - skip;
   let best = -Infinity;
   const list = idx.buckets[j * idx.nx + i];
   for (let q = 0; q < list.length; q++) {
     const t = list[q];
-    const ax = positions[t], ay = positions[t + 1], az = positions[t + 2];
-    const bx = positions[t + 3], by = positions[t + 4], bz = positions[t + 5];
-    const cx = positions[t + 6], cy = positions[t + 7], cz = positions[t + 8];
+    const az = positions[t + 2], bz = positions[t + 5], cz = positions[t + 8];
+    const zMax = az > bz ? (az > cz ? az : cz) : (bz > cz ? bz : cz);
+    if (zMax <= best) continue;
+    const zMin = az < bz ? (az < cz ? az : cz) : (bz < cz ? bz : cz);
+    if (zMin >= zCap) continue;
+    const ax = positions[t], ay = positions[t + 1];
+    const bx = positions[t + 3], by = positions[t + 4];
+    const cx = positions[t + 6], cy = positions[t + 7];
     const d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
-    if (Math.abs(d) < 1e-12) continue;
+    if (d > -1e-12 && d < 1e-12) continue;
     const l1 = ((by - cy) * (x - cx) + (cx - bx) * (y - cy)) / d;
+    if (l1 < -1e-9) continue;
     const l2 = ((cy - ay) * (x - cx) + (ax - cx) * (y - cy)) / d;
+    if (l2 < -1e-9) continue;
     const l3 = 1 - l1 - l2;
-    if (l1 < -1e-9 || l2 < -1e-9 || l3 < -1e-9) continue;
+    if (l3 < -1e-9) continue;
     const hz = l1 * az + l2 * bz + l3 * cz;
-    if (hz < z - skip && hz > best) best = hz;
+    if (hz < zCap && hz > best) best = hz;
   }
   return best;
 }
 
-function thirdVertexOfTri(positions, t, keyA, keyB) {
+function thirdVertexOfTri(positions, t, qxa, qya, qza, qxb, qyb, qzb) {
+  const b = t * 9;
   for (let e = 0; e < 3; e++) {
-    const i = t * 9 + e * 3;
-    const k = Math.round(positions[i] * 1000) + "," + Math.round(positions[i + 1] * 1000) + "," + Math.round(positions[i + 2] * 1000);
-    if (k !== keyA && k !== keyB) return [positions[i], positions[i + 1], positions[i + 2]];
+    const i = b + e * 3;
+    const x = positions[i], y = positions[i + 1], z = positions[i + 2];
+    const qx = Math.round(x * 1000), qy = Math.round(y * 1000), qz = Math.round(z * 1000);
+    if ((qx !== qxa || qy !== qya || qz !== qza) && (qx !== qxb || qy !== qyb || qz !== qzb)) {
+      return [x, y, z];
+    }
   }
   return null;
 }
@@ -655,56 +743,82 @@ export function detectGeometricEdgeRuns(grid, rawOpts = {}, pointMinDistFn = nul
   const minLen = Math.max(1.0, Number(opts.bladeMinRunLengthMm ?? 4.0));
   const straightTol = 0.35;
   const noTouchClear = Number(opts.noTouchClearanceMm ?? 1.2);
-  const { map, normals, vkeyStr } = buildBladeEdgeTable(positions);
-  const rayIdx = buildDownRayIndex(positions, bounds, 2.0);
+  const { vTab, eCap, eCount, eUsed, eSeq, eLo, eHi, eT0, eT1, eExtra, normals } = buildBladeEdgeTable(positions);
+  const qxs = vTab.qxs, qys = vTab.qys, qzs = vTab.qzs;
+  const rayIdx = buildDownRayIndex(positions, bounds, 1.0);
   const edges = [];
-  for (const [key, arr] of map) {
-    const tris = [];
-    for (const v of arr) { const t = Math.floor(v / 3); if (!tris.includes(t)) tris.push(t); }
-    if (tris.length < 2) continue;
-    const kA = vkeyStr[Math.floor(key / 4194304)], kB = vkeyStr[key % 4194304];
-    const p0 = kA.split(",").map((v) => Number(v) / 1000);
-    const p1 = kB.split(",").map((v) => Number(v) / 1000);
-    const dx = p1[0] - p0[0], dy = p1[1] - p0[1], dz = p1[2] - p0[2];
-    const len = Math.hypot(dx, dy, dz);
-    const xy = Math.hypot(dx, dy);
-    if (len < 1e-4 || xy < 1e-4) continue;
-    const slope = Math.atan2(Math.abs(dz), xy) / DEG;
-    if (slope > maxSlopeDeg) continue;
-    if (Math.min(p0[2], p1[2]) < 1.2) continue;
-    // sharp crease?
-    let sharp = false;
-    for (let i = 0; i < tris.length && !sharp; i++) {
-      for (let j = i + 1; j < tris.length; j++) {
-        const a = tris[i] * 3, b = tris[j] * 3;
-        const dot = normals[a] * normals[b] + normals[a + 1] * normals[b + 1] + normals[a + 2] * normals[b + 2];
-        if (dot < cosCrease) { sharp = true; break; }
-      }
+
+  for (let s = 0; s < eCap; s++) {
+    if (!eUsed[s]) continue;
+    const t0 = eT0[s], t1 = eT1[s];
+    if (t1 === -1) continue;
+    const extra = eExtra ? eExtra.get(s) : null;
+
+    // Fast path for manifold edges (99.9%): check normal sharpness + downward face + tags BEFORE any allocations
+    if (!extra) {
+      const a0 = t0 * 3, a1 = t1 * 3;
+      const nz0 = normals[a0 + 2], nz1 = normals[a1 + 2];
+      if (nz0 >= downNz && nz1 >= downNz) continue;
+      if (normals[a0] * normals[a1] + normals[a0 + 1] * normals[a1 + 1] + nz0 * nz1 >= cosCrease) continue;
+      if (tags && (tags[t0] === CLASS_NO_TOUCH_VAL || tags[t0] === CLASS_AESTHETIC_VAL || tags[t1] === CLASS_NO_TOUCH_VAL || tags[t1] === CLASS_AESTHETIC_VAL)) continue;
     }
-    if (!sharp) continue;
-    // convex edge: the third vertex of one face lies behind the other face's outward plane
+
+    let vA = eLo[s], vB = eHi[s];
+    let qxa = qxs[vA], qya = qys[vA], qza = qzs[vA];
+    let qxb = qxs[vB], qyb = qys[vB], qzb = qzs[vB];
+    const p0x = qxa / 1000, p0y = qya / 1000, p0z = qza / 1000;
+    const p1x = qxb / 1000, p1y = qyb / 1000, p1z = qzb / 1000;
+    if ((p0z < p1z ? p0z : p1z) < 1.2) continue;
+    const dx = p1x - p0x, dy = p1y - p0y, dz = p1z - p0z;
+    const xy2 = dx * dx + dy * dy;
+    if (xy2 < 1e-8) continue;
+    const len = Math.sqrt(xy2 + dz * dz);
+    if (len < 1e-4) continue;
+    const xy = Math.sqrt(xy2);
+    if (Math.atan2(Math.abs(dz), xy) / DEG > maxSlopeDeg) continue;
+
+    // Collect incident triangles only when extra exists
+    const tris = extra ? [t0, t1, ...extra] : [t0, t1];
+    if (extra) {
+      let sharp = false;
+      for (let i = 0; i < tris.length && !sharp; i++) {
+        for (let j = i + 1; j < tris.length; j++) {
+          const a = tris[i] * 3, b = tris[j] * 3;
+          if (normals[a] * normals[b] + normals[a + 1] * normals[b + 1] + normals[a + 2] * normals[b + 2] < cosCrease) {
+            sharp = true;
+            break;
+          }
+        }
+      }
+      if (!sharp) continue;
+      if (tags && tris.some((t) => tags[t] === CLASS_NO_TOUCH_VAL || tags[t] === CLASS_AESTHETIC_VAL)) continue;
+    }
+
+    // Convex edge: the third vertex of one face lies behind the other face's outward plane
     let convex = false;
     for (let i = 0; i < tris.length && !convex; i++) {
+      const tv = thirdVertexOfTri(positions, tris[i], qxa, qya, qza, qxb, qyb, qzb);
+      if (!tv) continue;
       for (let j = 0; j < tris.length; j++) {
         if (i === j) continue;
-        const tv = thirdVertexOfTri(positions, tris[i], kA, kB);
-        if (!tv) continue;
         const b = tris[j] * 3;
-        const sd = (tv[0] - p0[0]) * normals[b] + (tv[1] - p0[1]) * normals[b + 1] + (tv[2] - p0[2]) * normals[b + 2];
+        const sd = (tv[0] - p0x) * normals[b] + (tv[1] - p0y) * normals[b + 1] + (tv[2] - p0z) * normals[b + 2];
         if (sd < -1e-6) { convex = true; break; }
       }
     }
     if (!convex) continue;
-    const downFaces = tris.filter((t) => normals[t * 3 + 2] < downNz);
+
+    const downFaces = [];
+    for (let i = 0; i < tris.length; i++) if (normals[tris[i] * 3 + 2] < downNz) downFaces.push(tris[i]);
     if (!downFaces.length) continue;
-    if (tags && tris.some((t) => tags[t] === CLASS_NO_TOUCH_VAL || tags[t] === CLASS_AESTHETIC_VAL)) continue;
-    // exposed from below: cast downward just outside the edge
-    const mx = 0.5 * (p0[0] + p1[0]), my = 0.5 * (p0[1] + p1[1]), mz = 0.5 * (p0[2] + p1[2]);
+
+    // Exposed from below: cast downward just outside the edge
+    const mx = 0.5 * (p0x + p1x), my = 0.5 * (p0y + p1y), mz = 0.5 * (p0z + p1z);
     if (tags && pointMinDistFn && pointMinDistFn(grid, mx, my, mz, noTouchClear, CLASS_NO_TOUCH_VAL) < noTouchClear) continue;
     const ex = dx / xy, ey = dy / xy;
     const dirs = [];
-    for (const t of downFaces) {
-      const b = t * 9;
+    for (let i = 0; i < downFaces.length; i++) {
+      const b = downFaces[i] * 9;
       const cx = (positions[b] + positions[b + 3] + positions[b + 6]) / 3;
       const cy = (positions[b + 1] + positions[b + 4] + positions[b + 7]) / 3;
       let ox = mx - cx, oy = my - cy;
@@ -713,19 +827,27 @@ export function detectGeometricEdgeRuns(grid, rawOpts = {}, pointMinDistFn = nul
       const l = Math.hypot(ox, oy);
       if (l > 1e-6) dirs.push([ox / l, oy / l]);
     }
-    for (const t of tris) {
+    for (let i = 0; i < tris.length; i++) {
+      const t = tris[i];
       if (downFaces.includes(t)) continue;
       const l = Math.hypot(normals[t * 3], normals[t * 3 + 1]);
       if (l > 0.3) dirs.push([normals[t * 3] / l, normals[t * 3 + 1] / l]);
     }
     let exposed = false;
-    for (const [ox, oy] of dirs) {
-      const hz = highestSurfaceBelow(rayIdx, positions, mx + ox * 0.35, my + oy * 0.35, mz, 0.05);
+    for (let i = 0; i < dirs.length; i++) {
+      const hz = highestSurfaceBelow(rayIdx, positions, mx + dirs[i][0] * 0.35, my + dirs[i][1] * 0.35, mz, 0.05);
       if (!Number.isFinite(hz)) { exposed = true; break; }
     }
     if (!exposed) continue;
-    edges.push({ p0, p1, k0: kA, k1: kB, len, d: [dx, dy, dz] });
+    const sA = qxa + "," + qya + "," + qza;
+    const sB = qxb + "," + qyb + "," + qzb;
+    if (sA > sB) {
+      edges.push({ p0: [p1x, p1y, p1z], p1: [p0x, p0y, p0z], k0: vB, k1: vA, len, d: [-dx, -dy, -dz], _seq: eSeq[s] });
+    } else {
+      edges.push({ p0: [p0x, p0y, p0z], p1: [p1x, p1y, p1z], k0: vA, k1: vB, len, d: [dx, dy, dz], _seq: eSeq[s] });
+    }
   }
+  edges.sort((a, b) => a._seq - b._seq);
 
   // Chain through shared vertices while the 3D tangent stays within 20 deg
   const adj = new Map();

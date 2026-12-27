@@ -10,6 +10,7 @@ import {
   segmentClearanceCheck,
 } from "./support_generator.js";
 import { analyzeSupportPrintability } from "./support_printability.js";
+import { createVec3Table, createEdgeCounter } from "./fast_hash.js";
 
 const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 
@@ -23,36 +24,11 @@ function checkMeshWatertightAndBounds(positions, pb) {
   let nonFiniteCount = 0;
   let degenerateNormalCount = 0;
 
-  // Vertex welding via string-free quantized integer hash (Map<string, int> for simplicity & speed on ~50k tris)
   const qScale = 2000; // 0.0005 mm quantization
-  const vertMap = new Map();
-  let nextVid = 0;
-  const edgeBalance = new Map();
-
-  function getVid(x, y, z) {
-    const qx = Math.round(x * qScale);
-    const qy = Math.round(y * qScale);
-    const qz = Math.round(z * qScale);
-    const key = qx + "," + qy + "," + qz;
-    let id = vertMap.get(key);
-    if (id === undefined) {
-      id = nextVid++;
-      vertMap.set(key, id);
-    }
-    return id;
-  }
-
-  function addHalfEdge(a, b) {
-    if (a === b) return;
-    const lo = a < b ? a : b;
-    const hi = a < b ? b : a;
-    const sign = a < b ? 1 : -1;
-    const key = lo * 4194304 + hi; // safe up to 4M unique vertices in IEEE-754 double
-    const prev = edgeBalance.get(key) || 0;
-    const next = prev + sign;
-    if (next === 0) edgeBalance.delete(key);
-    else edgeBalance.set(key, next);
-  }
+  const vTab = createVec3Table(Math.max(64, Math.floor(nTris * 0.6)));
+  const eCnt = createEdgeCounter(Math.max(64, Math.floor(nTris * 1.6)));
+  const getVid = (x, y, z) => vTab.getOrAdd(Math.round(x * qScale), Math.round(y * qScale), Math.round(z * qScale));
+  const addHalfEdge = (a, b) => eCnt.add(a, b);
 
   const eps = 1e-2;
   for (let t = 0; t < nTris; t++) {
@@ -103,8 +79,8 @@ function checkMeshWatertightAndBounds(positions, pb) {
     belowPlateCount,
     nonFiniteCount,
     degenerateNormalCount,
-    openBoundaryEdges: edgeBalance.size,
-    watertight: edgeBalance.size === 0 && nonFiniteCount === 0,
+    openBoundaryEdges: eCnt.openCount,
+    watertight: eCnt.openCount === 0 && nonFiniteCount === 0,
   };
 }
 
@@ -129,7 +105,7 @@ export function runClearanceGate(partMesh, supportResult, userOptions = {}) {
     ...(userOptions.plateBounds || {}),
   };
 
-  const grid = buildPartSpatialGrid(positions, tags, 3.0);
+  const grid = userOptions._grid || buildPartSpatialGrid(positions, tags, 3.0);
   const issues = [];
 
   // ------------------------------------------------------------------ 1. No-Touch Violation Check
@@ -166,7 +142,7 @@ export function runClearanceGate(partMesh, supportResult, userOptions = {}) {
 
     for (let i = 0; i < blades.length; i++) {
       const bl = blades[i];
-      const chk = segmentClearanceCheck(grid, bl.x0, bl.y0, bl.z0, bl.x1, bl.y1, bl.z1, 0, 0.25, 0, 0, 0);
+      const chk = segmentClearanceCheck(grid, bl.x0, bl.y0, bl.z0, bl.x1, bl.y1, bl.z1, 0, 0.25, 0, 0, 0, true);
       if (chk.noTouchDist < 0.25) {
         noTouchViolations++;
         issues.push({ check: "no_touch", severity: "STOP", kind: "blade", id: i, coords: [bl.x0, bl.y0, bl.z0], detail: "Blade touches No-Touch face" });
@@ -188,7 +164,7 @@ export function runClearanceGate(partMesh, supportResult, userOptions = {}) {
       const r = (tr.diameterMm || 2.0) * 0.5;
       for (let s = 0; s < tr.segments.length; s++) {
         const sg = tr.segments[s];
-        const chk = segmentClearanceCheck(grid, sg.x0, sg.y0, sg.z0, sg.x1, sg.y1, sg.z1, -999, noTouchClearanceMm, r, 0, 0);
+        const chk = segmentClearanceCheck(grid, sg.x0, sg.y0, sg.z0, sg.x1, sg.y1, sg.z1, -999, noTouchClearanceMm, r, 0, 0, true);
         if (!chk.ok && chk.noTouchDist < noTouchClearanceMm) {
           noTouchViolations++;
           issues.push({ check: "no_touch", severity: "STOP", kind: "trunk", id: tr.id, coords: chk.hitPt || [sg.x0, sg.y0, sg.z0], detail: "Trunk violates No-Touch clearance" });
@@ -205,7 +181,7 @@ export function runClearanceGate(partMesh, supportResult, userOptions = {}) {
   let minObservedClearanceMm = Infinity;
 
   function evalStrutClearance(kind, id, x0, y0, z0, x1, y1, z1, r, excStart, excEnd) {
-    const chk = segmentClearanceCheck(grid, x0, y0, z0, x1, y1, z1, minClearanceMm, 0, r, excStart, excEnd);
+    const chk = segmentClearanceCheck(grid, x0, y0, z0, x1, y1, z1, minClearanceMm, 0, r, excStart, excEnd, true);
     if (chk.minDist < minObservedClearanceMm) minObservedClearanceMm = chk.minDist;
     if (!chk.ok) {
       if (chk.minDist < hardCollisionMm) {

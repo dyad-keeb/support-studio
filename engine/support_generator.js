@@ -713,7 +713,7 @@ export function pointToTriDistSq(px, py, pz, positions, t) {
 }
 
 // Minimum distance from point (px, py, pz) to part triangles within searchRadiusMm.
-export function pointMinDistToGrid(grid, px, py, pz, searchRadiusMm, onlyTag = -1) {
+export function pointMinDistToGrid(grid, px, py, pz, searchRadiusMm, onlyTag = -1, earlyExitDist = -1) {
   const { minX, maxX, minY, maxY, minZ, maxZ } = grid.bounds;
   if (
     px < minX - searchRadiusMm || px > maxX + searchRadiusMm ||
@@ -734,6 +734,8 @@ export function pointMinDistToGrid(grid, px, py, pz, searchRadiusMm, onlyTag = -
 
   let bestSq = searchRadiusMm * searchRadiusMm;
   let bestLen = searchRadiusMm;
+  const earlyExitSafe = earlyExitDist > 1e-9 ? earlyExitDist - 1e-9 : -1;
+  const earlyExitSq = earlyExitSafe > 0 ? earlyExitSafe * earlyExitSafe : -1;
   const { offsets, indices, centroids, triRadius, positions, tags, nx, ny, cellMaxRadius } = grid;
   const cellSize = grid.cellSizeMm;
 
@@ -750,8 +752,8 @@ export function pointMinDistToGrid(grid, px, py, pz, searchRadiusMm, onlyTag = -
           const ddx = px < cx0 ? cx0 - px : (px > cx0 + cellSize ? px - (cx0 + cellSize) : 0);
           const ddy = py < cy0 ? cy0 - py : (py > cy0 + cellSize ? py - (cy0 + cellSize) : 0);
           const ddz = pz < cz0 ? cz0 - pz : (pz > cz0 + cellSize ? pz - (cz0 + cellSize) : 0);
-          const reach = Math.sqrt(ddx * ddx + ddy * ddy + ddz * ddz) - cellMaxRadius[cell];
-          if (reach > 0 && reach * reach >= bestSq) continue;
+          const bnd = bestLen + cellMaxRadius[cell];
+          if (ddx * ddx + ddy * ddy + ddz * ddz >= bnd * bnd) continue;
         }
         for (let k = start; k < end; k++) {
           const t = indices[k];
@@ -762,7 +764,11 @@ export function pointMinDistToGrid(grid, px, py, pz, searchRadiusMm, onlyTag = -
           const bound = bestLen + triRadius[t];
           if (dx * dx + dy * dy + dz * dz > bound * bound) continue;
           const dSq = pointToTriDistSq(px, py, pz, positions, t);
-          if (dSq < bestSq) { bestSq = dSq; bestLen = Math.sqrt(dSq); }
+          if (dSq < bestSq) {
+            if (earlyExitSq > 0 && dSq < earlyExitSq) return Math.sqrt(dSq);
+            bestSq = dSq;
+            bestLen = Math.sqrt(dSq);
+          }
         }
       }
     }
@@ -771,7 +777,7 @@ export function pointMinDistToGrid(grid, px, py, pz, searchRadiusMm, onlyTag = -
 }
 
 // Check segment clearance against part grid (samples along segment, skipping endpoints within excludeStart/End).
-export function segmentClearanceCheck(grid, x0, y0, z0, x1, y1, z1, minClearMm, noTouchClearMm, radiusMm = 0, excludeStartMm = 0, excludeEndMm = 0) {
+export function segmentClearanceCheck(grid, x0, y0, z0, x1, y1, z1, minClearMm, noTouchClearMm, radiusMm = 0, excludeStartMm = 0, excludeEndMm = 0, exactMinDist = false) {
   const dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
   const len = Math.hypot(dx, dy, dz);
   if (len < 1e-4) return { ok: true, minDist: Infinity, noTouchDist: Infinity };
@@ -788,11 +794,11 @@ export function segmentClearanceCheck(grid, x0, y0, z0, x1, y1, z1, minClearMm, 
   for (let i = 0; i <= steps; i++) {
     const u = tStart + (tEnd - tStart) * (i / steps);
     const px = x0 + dx * u, py = y0 + dy * u, pz = z0 + dz * u;
-    const d = pointMinDistToGrid(grid, px, py, pz, searchR, -1) - radiusMm;
+    const d = pointMinDistToGrid(grid, px, py, pz, searchR, -1, exactMinDist ? -1 : (minClearMm + radiusMm)) - radiusMm;
     if (d < worstDist) worstDist = d;
     if (d < minClearMm) return { ok: false, minDist: d, noTouchDist: worstNoTouch, hitPt: [px, py, pz] };
     if (grid.tags && noTouchClearMm > minClearMm) {
-      const dNT = pointMinDistToGrid(grid, px, py, pz, noTouchClearMm + radiusMm + 0.3, CLASS_NO_TOUCH) - radiusMm;
+      const dNT = pointMinDistToGrid(grid, px, py, pz, noTouchClearMm + radiusMm + 0.3, CLASS_NO_TOUCH, exactMinDist ? -1 : (noTouchClearMm + radiusMm)) - radiusMm;
       if (dNT < worstNoTouch) worstNoTouch = dNT;
       if (dNT < noTouchClearMm) return { ok: false, minDist: worstDist, noTouchDist: dNT, hitPt: [px, py, pz] };
     }
@@ -909,6 +915,7 @@ export function applyRecessedDimples(partMesh, dimples = [], tags = null) {
 // stays even; horizontal/steep edges and edges beside sloped faces keep their blades.
 function dropSlopedFlatLedgeBlades(grid, bladeEdges) {
   const { positions, nTris } = grid;
+  let flatTris = null;
   for (let i = bladeEdges.length - 1; i >= 0; i--) {
     const bl = bladeEdges[i];
     if (!bl.geometricEdge) continue;
@@ -916,16 +923,23 @@ function dropSlopedFlatLedgeBlades(grid, bladeEdges) {
     const xy = Math.hypot(dx, dy);
     const slope = Math.atan2(Math.abs(dz), xy) / DEG;
     if (slope < 3.0 || slope > 14.0) continue;
+    if (!flatTris) {
+      flatTris = [];
+      for (let t = 0; t < nTris; t++) {
+        const b = t * 9;
+        const ux = positions[b + 3] - positions[b], uy = positions[b + 4] - positions[b + 1], uz = positions[b + 5] - positions[b + 2];
+        const vx = positions[b + 6] - positions[b], vy = positions[b + 7] - positions[b + 1], vz = positions[b + 8] - positions[b + 2];
+        const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+        const len = Math.hypot(nx, ny, nz);
+        if (len < 1e-9 || nz / len > -0.975) continue;
+        flatTris.push(b);
+      }
+    }
     const L2 = dx * dx + dy * dy + dz * dz || 1;
     let flat = false;
     let ledgeWidth = 0;
-    for (let t = 0; t < nTris; t++) {
-      const b = t * 9;
-      const ux = positions[b + 3] - positions[b], uy = positions[b + 4] - positions[b + 1], uz = positions[b + 5] - positions[b + 2];
-      const vx = positions[b + 6] - positions[b], vy = positions[b + 7] - positions[b + 1], vz = positions[b + 8] - positions[b + 2];
-      const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-      const len = Math.hypot(nx, ny, nz);
-      if (len < 1e-9 || nz / len > -0.975) continue;
+    for (let fi = 0; fi < flatTris.length && !flat; fi++) {
+      const b = flatTris[fi];
       // The flat face must actually border the blade edge: one of its triangle edges lies on the blade line.
       for (let e = 0; e < 3 && !flat; e++) {
         const i0 = b + e * 3, i1 = b + ((e + 1) % 3) * 3;
@@ -1031,6 +1045,9 @@ function detectContactsAndLowestEdges(grid, opts, precomputedBladeRuns = null) {
   const bladeRuns = (opts.bladeMode === "off" || opts.enableDashedBlades === false)
     ? []
     : (precomputedBladeRuns !== null ? precomputedBladeRuns : detectBladeRuns(grid, opts, pointMinDistToGrid));
+  if (opts._poseCache && !opts._poseCache.bladeRuns && opts.bladeMode !== "off" && opts.enableDashedBlades !== false) {
+    opts._poseCache.bladeRuns = bladeRuns;
+  }
   const bladeEdges = [];
   for (let ri = 0; ri < bladeRuns.length; ri++) {
     const bl = planNotchedBladeRun(bladeRuns[ri], opts, bladeEdges.length, raftZTopForBlades);
@@ -1064,7 +1081,7 @@ function detectContactsAndLowestEdges(grid, opts, precomputedBladeRuns = null) {
 
   let sliceMeta = null;
   if (opts.enableSliceTips !== false) {
-    const sliceRes = detectSliceTips(grid, opts);
+    const sliceRes = detectSliceTips(grid, opts._poseCache && opts._poseCache.localMinima ? { ...opts, _localMinimaCache: opts._poseCache.localMinima } : opts);
     sliceMeta = sliceRes.meta;
     for (let i = 0; i < sliceRes.candidates.length; i++) {
       rawCands.push(sliceRes.candidates[i]);
@@ -1688,12 +1705,15 @@ export function generateSupports(partMesh, userOptions = {}) {
     plateBounds: { ...DEFAULT_SUPPORT_OPTIONS.plateBounds, ...(userOptions.plateBounds || {}) },
   };
 
-  const grid = buildPartSpatialGrid(positions, tags, 3.0);
+  const poseCache = userOptions._poseCache || null;
+  const grid = (poseCache && poseCache.grid) ? poseCache.grid : buildPartSpatialGrid(positions, tags, 3.0);
+  if (poseCache && !poseCache.grid) poseCache.grid = grid;
 
   // Resolve geometry-driven support style before placing tips, blades, and pillars.
   const precomputedBladeRuns = requestedStyle === "dynamic"
-    ? detectBladeRuns(grid, baseOpts, pointMinDistToGrid)
-    : null;
+    ? ((poseCache && poseCache.bladeRuns) || detectBladeRuns(grid, baseOpts, pointMinDistToGrid))
+    : ((poseCache && poseCache.bladeRuns) ? poseCache.bladeRuns : null);
+  if (poseCache && precomputedBladeRuns && !poseCache.bladeRuns) poseCache.bladeRuns = precomputedBladeRuns;
   const styleResolution = resolveSupportStyle(requestedStyle, grid, baseOpts, precomputedBladeRuns || []);
   const styleOverrides = getStylePresetOverrides(styleResolution.resolvedStyle);
 
@@ -2752,11 +2772,16 @@ export function generateSupports(partMesh, userOptions = {}) {
       const raftZTopQ = Number(opts.raftThicknessMm);
       const raftOpts = {
         ...opts,
-        raftClearanceAt: (x, y) => Math.min(
-          pointMinDistToGrid(grid, x, y, 0.0, raftQueryR, -1),
-          pointMinDistToGrid(grid, x, y, raftZTopQ * 0.5, raftQueryR, -1),
-          pointMinDistToGrid(grid, x, y, raftZTopQ, raftQueryR, -1),
-        ),
+        raftClearanceAt: (x, y, needDist) => {
+          const qr = Number.isFinite(needDist) ? needDist + 0.05 : raftQueryR;
+          if (grid.bounds.minZ > raftZTopQ + qr) return Infinity;
+          const d2 = pointMinDistToGrid(grid, x, y, raftZTopQ, qr, -1);
+          if (Number.isFinite(needDist) && d2 < needDist) return d2;
+          const d1 = pointMinDistToGrid(grid, x, y, raftZTopQ * 0.5, qr, -1);
+          if (Number.isFinite(needDist) && d1 < needDist) return d1;
+          const d0 = pointMinDistToGrid(grid, x, y, 0.0, qr, -1);
+          return Math.min(d2, d1, d0);
+        },
       };
       const cr = buildContouredRafts(anchors, clusters, raftOpts, pb);
       if (cr.length) {
@@ -3465,7 +3490,7 @@ function closeResidualIslands(partPositions, supportPositions, grid, tags, opts,
         report.supportIslands++;
         const below = highestSurfaceBelow(positions, x, y, z, 0.08);
         if (Number.isFinite(below) && z - below < 12) {
-          const chk = segmentClearanceCheck(grid, x, y, below, x, y, z, 0.1, 0.1, 0.2, 0.05, 0.05);
+          const chk = segmentClearanceCheck(grid, x, y, below, x, y, z, 0.1, 0.1, 0.2, 0.05, 0.05, true);
           if (chk.ok || chk.minDist > -0.05) {
             mb.addFrustum(x, y, below - 0.05, x, y, z + 0.05, 0.22, 0.22, 8);
             report.closedByLink++;

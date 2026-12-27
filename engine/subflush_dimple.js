@@ -1,3 +1,4 @@
+import { triCellKey } from "./fast_hash.js";
 // subflush_dimple.js - Subflush recessed dimples on tagged hidden/mating faces.
 // Zero-dependency ES module (Browser Web Worker + Headless Node).
 //
@@ -69,7 +70,7 @@ function buildTriHash(positions, cellMm = 2.0) {
     for (let ix = ix0; ix <= ix1; ix++) {
       for (let iy = iy0; iy <= iy1; iy++) {
         for (let iz = iz0; iz <= iz1; iz++) {
-          const k = ix + "," + iy + "," + iz;
+          const k = triCellKey(ix, iy, iz);
           let b = cells.get(k);
           if (!b) { b = []; cells.set(k, b); }
           b.push(t);
@@ -127,7 +128,7 @@ function measureLocalThicknessMm(positions, hash, ox, oy, oz, dx, dy, dz, maxPro
   let tEnter = 0;
   let guard = 0;
   while (tEnter <= maxProbe && guard++ < 10000) {
-    const b = hash.cells.get(ix + "," + iy + "," + iz);
+    const b = hash.cells.get(triCellKey(ix, iy, iz));
     if (b) {
       for (let q = 0; q < b.length; q++) {
         const t = b[q];
@@ -214,7 +215,7 @@ function minDistToNonMating(positions, tags, hash, x, y, z, maxR = 2.0) {
   for (let ix = ix0; ix <= ix1; ix++) {
     for (let iy = iy0; iy <= iy1; iy++) {
       for (let iz = iz0; iz <= iz1; iz++) {
-        const b = hash.cells.get(ix + "," + iy + "," + iz);
+        const b = hash.cells.get(triCellKey(ix, iy, iz));
         if (!b) continue;
         for (let q = 0; q < b.length; q++) {
           const t = b[q];
