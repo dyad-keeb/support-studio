@@ -156,6 +156,7 @@ function summarizeMc(mc, targetConfidence) {
     worstMode,
     worstZBand,
     weakBands,
+    minMargin: Number.isFinite(Number(mc?.nominalMinMargin)) ? Number(mc.nominalMinMargin) : (worstLayer ? Number(worstLayer.meanMargin) || 0 : 0),
     targetMet: overallProb >= targetConfidence && minZProb >= targetConfidence,
   };
 }
@@ -443,6 +444,15 @@ function isBetterCandidate(a, b) {
     if (Math.abs(gA - gB) > 0.008) {
       return gA > gB;
     }
+    // Near-zero fallback: when both poses score ~0%, rank by underlying risk terms
+    // (fewest islands, best clearance gate, best worst-layer peel margin, median margin, least resin).
+    if (Math.max(a.summary.minZProb, b.summary.minZProb) < 0.01 && Math.max(gA, gB) < 0.01) {
+      if (Number.isFinite(a.islands) && Number.isFinite(b.islands) && a.islands !== b.islands) {
+        return a.islands < b.islands;
+      }
+      const ga0 = gateRank(a.gateVerdict), gb0 = gateRank(b.gateVerdict);
+      if (ga0 !== gb0) return ga0 > gb0;
+    }
     // Tertiary: worst-layer nominal margin, then median layer margin.
     const minMA = Number(a.summary.minMargin ?? a.summary.peelMinMargin ?? 0);
     const minMB = Number(b.summary.minMargin ?? b.summary.peelMinMargin ?? 0);
@@ -463,6 +473,26 @@ function isBetterCandidate(a, b) {
     // Secondary: maximize overall successProbability
     if (Math.abs(a.summary.overallProb - b.summary.overallProb) > 0.008) {
       return a.summary.overallProb > b.summary.overallProb;
+    }
+    // Near-zero fallback: when every candidate scores ~0% in real MC, rank by underlying risk terms
+    // (fewest islands, best clearance gate, full-height survival, worst-layer peel margin, median margin, least resin).
+    if (Math.max(a.summary.overallProb, b.summary.overallProb) < 0.01 && Math.max(a.summary.minZProb, b.summary.minZProb) < 0.02) {
+      if (Number.isFinite(a.islands) && Number.isFinite(b.islands) && a.islands !== b.islands) {
+        return a.islands < b.islands;
+      }
+      const ga0 = gateRank(a.gateVerdict), gb0 = gateRank(b.gateVerdict);
+      if (ga0 !== gb0) return ga0 > gb0;
+      const gA0 = Number(a.summary.geoMeanProb ?? 0), gB0 = Number(b.summary.geoMeanProb ?? 0);
+      if (Math.abs(gA0 - gB0) > 0.01) return gA0 > gB0;
+      const minMA0 = Number(a.summary.minMargin ?? a.mc?.nominalMinMargin ?? 0);
+      const minMB0 = Number(b.summary.minMargin ?? b.mc?.nominalMinMargin ?? 0);
+      if (Math.abs(minMA0 - minMB0) > 0.03) return minMA0 > minMB0;
+      const p50A = Number(a.mc?.marginDistribution?.p50 ?? 0);
+      const p50B = Number(b.mc?.marginDistribution?.p50 ?? 0);
+      if (Math.abs(p50A - p50B) > 0.03) return p50A > p50B;
+      const av0 = Number.isFinite(a.volumeMm3) && a.volumeMm3 > 0 ? a.volumeMm3 : 1e9;
+      const bv0 = Number.isFinite(b.volumeMm3) && b.volumeMm3 > 0 ? b.volumeMm3 : 1e9;
+      return av0 < bv0;
     }
     // Tertiary: higher median margin
     const mA = Number(a.mc?.marginDistribution?.p50 ?? 0);
@@ -2308,6 +2338,7 @@ function trialMetrics(density, res, input, secs) {
     overallPct: Number(res.summary.overallPct),
     geoMeanPct: Number(res.summary.geoMeanPct ?? res.summary.overallPct),
     weakestLayerPct: Number(res.summary.minZPct),
+    peelMinMargin: Number((Number(res.monteCarlo?.nominalMinMargin ?? res.summary?.minMargin ?? 0) || 0).toFixed(3)),
     islands: countFloatingIslands(res, input),
     gate: String(gate || "PASS"),
     supportVolumeMm3: Number.isFinite(vol) ? Math.round(vol) : Math.round(supportMeshVolumeMm3(res.winningSupports && res.winningSupports.positions)),
@@ -2323,6 +2354,21 @@ function trialMetrics(density, res, input, secs) {
  */
 export function compareDensityTrials(a, b) {
   if (a.overallPct !== b.overallPct) return b.overallPct - a.overallPct;
+  if (a.overallPct === 0 && a.weakestLayerPct === 0 && b.weakestLayerPct === 0) {
+    // Near-zero fallback: rank by fewest islands, best clearance gate, full-height survival,
+    // best worst-layer peel margin, least resin, then lighter density.
+    if (a.islands !== b.islands) return a.islands - b.islands;
+    const g0a = gateRank(a.gate), g0b = gateRank(b.gate);
+    if (g0a !== g0b) return g0b - g0a;
+    const geoA = Number(a.geoMeanPct ?? 0), geoB = Number(b.geoMeanPct ?? 0);
+    if (Math.abs(geoA - geoB) > 1.0) return geoB - geoA;
+    const pmA = Number(a.peelMinMargin ?? 0), pmB = Number(b.peelMinMargin ?? 0);
+    if (Math.abs(pmA - pmB) > 0.03) return pmB - pmA;
+    const volA = Number(a.supportVolumeMm3 || 0), volB = Number(b.supportVolumeMm3 || 0);
+    if (volA !== volB) return volA - volB;
+    const ra0 = DENSITY_RANK[a.density] ?? 1, rb0 = DENSITY_RANK[b.density] ?? 1;
+    return ra0 - rb0;
+  }
   if (a.overallPct === 0) {
     const g0a = gateRank(a.gate), g0b = gateRank(b.gate);
     if (g0a !== g0b) return g0b - g0a;
