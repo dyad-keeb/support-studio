@@ -32,15 +32,24 @@ function createWorkerPool(size) {
       try {
         const w = new Worker(url, { type: "module" });
         w.onmessage = (ev) => {
-          const { id, ok, result, error, progress, pct, detail } = ev.data || {};
+          const { id, ok, result, error, progress, pct, detail, heartbeat, bestPct } = ev.data || {};
           const p = pending.get(id);
           if (!p) return;
-          if (progress) { if (p.onProgress) p.onProgress({ pct, detail }); return; }
+          if (progress) { if (p.onProgress) p.onProgress({ pct, detail, heartbeat, bestPct }); return; }
           pending.delete(id);
           ok ? p.resolve(result) : p.reject(new Error(error));
         };
         w.onerror = (e) => {
-          for (const p of pending.values()) p.reject(new Error(e.message || "Monte Carlo worker failed."));
+          const err = new Error((e && e.message) || "Monte Carlo worker stopped unexpectedly.");
+          for (const p of pending.values()) p.reject(err);
+          pending.clear();
+          const idx = workers.indexOf(w);
+          if (idx >= 0) workers.splice(idx, 1);
+          try { w.terminate(); } catch {}
+        };
+        w.onmessageerror = () => {
+          const err = new Error("Worker message failed. The browser may have run out of memory.");
+          for (const p of pending.values()) p.reject(err);
           pending.clear();
         };
         workers.push(w);
@@ -446,6 +455,53 @@ export function createMonteCarloUI({ containerEl, getInput, getOptimizeInput, on
     const seed = overrideOpts.seed !== undefined ? Number(overrideOpts.seed) : 20261221;
 
     setOptStatus("Searching diverse orientation basins...");
+    let lastProgressAt = Date.now();
+    let lastDetail = "Searching diverse orientation basins...";
+    let lastBestPct = null;
+    let lastCheckpointAt = 0;
+    let wasHidden = false;
+    let wakeLock = null;
+    let stallTimer = null;
+    const requestWakeLock = async () => {
+      try {
+        if (typeof navigator !== "undefined" && navigator.wakeLock && typeof document !== "undefined" && document.visibilityState === "visible") {
+          wakeLock = await navigator.wakeLock.request("screen");
+        }
+      } catch {}
+    };
+    const onVisibility = () => {
+      if (typeof document === "undefined") return;
+      if (document.visibilityState === "hidden") {
+        wasHidden = true;
+      } else {
+        requestWakeLock();
+        if (wasHidden && Date.now() - lastProgressAt > 15000) {
+          setOptStatus("Returned from background. Waiting for solve to resume...");
+        }
+      }
+    };
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
+    await requestWakeLock();
+    // Progress-resettable watchdog: never kills a solve that is still reporting progress.
+    // If no heartbeat arrives for 45 s (or 20 s after backgrounding), update the status honestly.
+    const scheduleWatchdog = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        if (!busy) return;
+        const idleMs = Date.now() - lastProgressAt;
+        if (wasHidden && idleMs >= 20000) {
+          const note = "Solve may have been paused in the background. Waiting to resume, or tap Cancel and Solve again.";
+          setOptStatus(note);
+          if (typeof overrideOpts.onProgress === "function") overrideOpts.onProgress({ pct: null, detail: note, heartbeat: true });
+        } else if (idleMs >= 45000) {
+          const note = "Still working: " + lastDetail;
+          setOptStatus(note);
+          if (typeof overrideOpts.onProgress === "function") overrideOpts.onProgress({ pct: null, detail: note, heartbeat: true });
+        }
+        scheduleWatchdog();
+      }, 15000);
+    };
+    scheduleWatchdog();
     try {
       const payload = {
         ...inp,
@@ -461,9 +517,28 @@ export function createMonteCarloUI({ containerEl, getInput, getOptimizeInput, on
         "confidence_opt",
         payload,
         () => pool.call(0, { op: "confidence_opt", input: payload }, (info) => {
-          if (info && info.detail) setOptStatus(info.detail);
+          lastProgressAt = Date.now();
+          if (info && info.detail) {
+            lastDetail = info.detail;
+            setOptStatus(info.detail);
+          }
+          if (info && Number.isFinite(Number(info.bestPct))) {
+            lastBestPct = Number(info.bestPct);
+          }
+          if (Date.now() - lastCheckpointAt > 5000) {
+            lastCheckpointAt = Date.now();
+            saveJobResult("confidence_opt_progress", {
+              inProgress: true,
+              pct: info ? info.pct : null,
+              detail: lastDetail,
+              bestPct: lastBestPct,
+              updatedAt: Date.now(),
+            }).catch(() => {});
+          }
+          scheduleWatchdog();
           if (typeof overrideOpts.onProgress === "function") overrideOpts.onProgress(info);
-        })
+        }),
+        { timeoutMs: 600000 }
       );
       if (signal && signal.aborted) { setOptStatus("Optimization cancelled."); return null; }
       if (res.winningSupports && res.winningSupports.positions && !(res.winningSupports.positions instanceof Float32Array)) {
@@ -499,10 +574,21 @@ export function createMonteCarloUI({ containerEl, getInput, getOptimizeInput, on
       );
       return res;
     } catch (e) {
-      if (signal && signal.aborted) setOptStatus("Optimization cancelled.");
-      else setOptStatus("Optimization failed: " + e.message, true);
+      if (signal && signal.aborted) {
+        setOptStatus("Optimization canceled.");
+      } else if (wasHidden) {
+        const bestNote = lastBestPct !== null ? " Best reached before stopping: " + f1(lastBestPct) + "%." : "";
+        setOptStatus("The browser stopped the solve in the background." + bestNote + " Tap Solve to try again.", true);
+      } else {
+        const bestNote = lastBestPct !== null ? " Best reached: " + f1(lastBestPct) + "%." : "";
+        setOptStatus("Optimization failed: " + e.message + bestNote, true);
+      }
       return null;
     } finally {
+      if (stallTimer) clearTimeout(stallTimer);
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility);
+      if (wakeLock) { try { wakeLock.release(); } catch {} wakeLock = null; }
+      saveJobResult("confidence_opt_progress", { inProgress: false, bestPct: lastBestPct, updatedAt: Date.now() }).catch(() => {});
       busy = false;
       runBtn.disabled = false;
       optBtn.disabled = false;

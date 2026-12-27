@@ -645,7 +645,7 @@ async function optimizeSingleDensity(input = {}) {
 
   const faceTags = input.faceTags || null;
   const origBounds = boundsOf(basePositions);
-  const report = (pct, detail) => { if (onProgress) onProgress({ pct, detail }); };
+  const report = (pct, detail, extra) => { if (onProgress) onProgress(extra ? { pct, detail, ...extra } : { pct, detail }); };
 
   const supportEngine = input.supportEngine === "topo" ? "topo" : "organized";
   // UI support density (Light / Balanced / Heavy) arrives as tipSpacingMm. Balanced leaves it blank.
@@ -1071,6 +1071,7 @@ async function optimizeSingleDensity(input = {}) {
       const p = cornerPlacementForOrientation(basePositions, origBounds, cand.rotationDeg, plateBounds, "front-left", 4.0);
       if (!p) continue;
       p.label = cand.label;
+      report(46, "Stage 2b: checking compound tilt " + (added + 1) + "/" + compoundBudget + " (" + p.label + ")...", { bestPct: bestOverall?.summary?.overallPct });
       await yieldToGc();
       const ev = evaluatePoseWithSupports(p, baseTopoOpts, screenTrials, seed + 3100 + added * 19, false, "peel");
       ev.basinLabel = p.label;
@@ -1142,6 +1143,7 @@ async function optimizeSingleDensity(input = {}) {
           const p = cornerPlacementForOrientation(basePositions, origBounds, candRot, plateBounds, corner, 4.0);
           if (!p) continue;
           p.label = "Local pose " + candRot.rx + "/" + candRot.ry + "/" + candRot.rz;
+          report(47, "Stage 2b: checking local pose " + (localDone + 1) + "/" + localBudget + " (" + p.label + ")...", { bestPct: bestOverall?.summary?.overallPct });
           await yieldToGc();
           const ev = evaluatePoseWithSupports(p, center.topoOpts || baseTopoOpts, screenTrials, seed + 4200 + localDone * 23, false, "peel");
           ev.basinLabel = p.label;
@@ -1447,6 +1449,7 @@ async function optimizeSingleDensity(input = {}) {
       }
       if (source.spacingLocked && nextTopo.tipSpacingMm !== undefined && source.topoOpts.tipSpacingMm !== undefined &&
           Number(nextTopo.tipSpacingMm) < Number(source.topoOpts.tipSpacingMm)) nextTopo.tipSpacingMm = source.topoOpts.tipSpacingMm;
+      report(80, "Stage 3b: reinforcing best pose (" + (w + 1) + "/3)...", { bestPct: bestOverall?.summary?.overallPct });
       await yieldToGc();
       let ev = evaluatePoseWithSupports(source.pose, nextTopo, Math.min(64, screenTrials + 8), seed + 900 + (w + 1) * 73, false, "peel");
       ev.basinLabel = source.basinLabel;
@@ -1499,9 +1502,12 @@ async function optimizeSingleDensity(input = {}) {
     }
     altPool.sort((a, b) => proxyRankProb(b.summary) - proxyRankProb(a.summary));
     // Reinforcement gains differ a lot between poses, so try the three best unreinforced poses.
-    for (const alt of altPool.slice(0, 3)) {
+    const altList = altPool.slice(0, 3);
+    for (let ai = 0; ai < altList.length; ai++) {
+      const alt = altList[ai];
       let cur = alt;
       for (let w = 0; w < 3; w++) {
+        report(81, "Stage 3b: checking alternate pose " + (ai + 1) + "/" + altList.length + " (step " + (w + 1) + "/3)...", { bestPct: bestOverall?.summary?.overallPct });
         const mode = cur.summary.worstMode;
         const rocking = mode === "hinge_rocking" || mode === "hinge_rock";
         let nextTopo, action;
@@ -1565,6 +1571,7 @@ async function optimizeSingleDensity(input = {}) {
     const curNeck = Number(source.topoOpts.bladeNeckWidthMm ?? 0.16);
     const trialNeck = Math.min(0.26, Number((curNeck + 0.08).toFixed(2)));
     if (trialNeck > curNeck + 1e-6) {
+      report(82, "Stage 3b: checking wider blade fracture neck (" + trialNeck.toFixed(2) + " mm)...", { bestPct: bestOverall?.summary?.overallPct });
       await yieldToGc();
       const ev = evaluatePoseWithSupports(source.pose, { ...source.topoOpts, bladeNeckWidthMm: trialNeck }, Math.min(64, screenTrials + 8), seed + 900 + 3 * 73, false, "peel");
       ev.basinLabel = source.basinLabel;

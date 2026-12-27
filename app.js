@@ -2209,7 +2209,7 @@ function setAutoRunBanner({ visible = true, tone = '', title = 'Auto workflow', 
   banner.className = 'autorun-banner' + (tone ? ' ' + tone : '');
   const tEl = $('autoRunTitle'); if (tEl) tEl.textContent = title;
   const dEl = $('autoRunDetail'); if (dEl) dEl.textContent = detail;
-  const fEl = $('autoRunFill'); if (fEl) fEl.style.width = Math.max(0, Math.min(100, pct)) + '%';
+  const fEl = $('autoRunFill'); if (fEl && pct !== null && Number.isFinite(Number(pct))) fEl.style.width = Math.max(0, Math.min(100, Number(pct))) + '%';
   const bEl = $('autoRunCancelBtn'); if (bEl) bEl.textContent = btnText;
   if (typeof simpleMirrorBanner === 'function') simpleMirrorBanner({ visible, tone, title, detail, pct });
 }
@@ -2392,7 +2392,9 @@ async function runAutoWorkflow(partObj, runIdOverride = null) {
         allowOrientationChange: true,
         onProgress: (info) => {
           if (!alive()) return;
-          const p = 74 + Math.round(((info?.pct || 0) / 100) * 24);
+          const p = info && Number.isFinite(Number(info.pct)) && info.pct !== null
+            ? 74 + Math.round((Number(info.pct) / 100) * 24)
+            : null;
           setAutoRunBanner({
             visible: true, title: 'Auto workflow (5/5)',
             detail: info?.detail || 'Optimizing to target confidence...', pct: p, btnText: 'Cancel',
@@ -6685,7 +6687,7 @@ function initSimpleWorkflow() {
   simpleMirrorBanner = ({ visible, tone, title, detail, pct }) => {
     if (!simpleRunning || !visible) return;
     if (/cancel/i.test(title || '')) return;
-    setSimpleProgress(Math.max(simplePct, Math.min(97, pct)), 'running');
+    if (pct !== null && Number.isFinite(Number(pct))) setSimpleProgress(Math.max(simplePct, Math.min(97, Number(pct))), 'running');
     setSimpleStatus(humanizeDetail(detail, title) + '...');
   };
 
@@ -6749,6 +6751,21 @@ function initSimpleWorkflow() {
     setSimpleStatus('Starting solve...');
     const alive = () => myId === simpleSolveId;
     const t0 = performance.now();
+    let solveWakeLock = null;
+    let solveWasHidden = false;
+    const acquireSolveWakeLock = async () => {
+      try {
+        if (navigator.wakeLock && document.visibilityState === 'visible') {
+          solveWakeLock = await navigator.wakeLock.request('screen');
+        }
+      } catch {}
+    };
+    const onSolveVisibility = () => {
+      if (document.visibilityState === 'hidden') solveWasHidden = true;
+      else if (alive()) acquireSolveWakeLock();
+    };
+    document.addEventListener('visibilitychange', onSolveVisibility);
+    acquireSolveWakeLock();
     try {
       let summary = null;
       if (parts.length === 1) {
@@ -6811,7 +6828,7 @@ function initSimpleWorkflow() {
       if (!summary) {
         setSimpleRunning(false);
         setSimpleProgress(simplePct, 'warn');
-        setSimpleStatus('Solve stopped before finishing.');
+        setSimpleStatus(solveWasHidden ? 'The browser paused or stopped the solve in the background. Tap Solve to try again.' : 'Solve stopped before finishing.');
         return null;
       }
       const tips = supportTipCount();
@@ -6836,10 +6853,15 @@ function initSimpleWorkflow() {
     } catch (e) {
       if (alive()) {
         setSimpleProgress(simplePct, 'err');
-        setSimpleStatus('Solve failed: ' + String((e && e.message) || e));
+        const msg = solveWasHidden
+          ? 'The browser stopped the solve in the background. Tap Solve to try again.'
+          : 'Solve failed: ' + String((e && e.message) || e);
+        setSimpleStatus(msg);
       }
       return null;
     } finally {
+      document.removeEventListener('visibilitychange', onSolveVisibility);
+      if (solveWakeLock) { try { solveWakeLock.release(); } catch {} solveWakeLock = null; }
       if (alive()) setSimpleRunning(false);
     }
   }

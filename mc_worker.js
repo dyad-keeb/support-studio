@@ -58,7 +58,7 @@ if (typeof WorkerGlobalScope !== "undefined" && typeof self !== "undefined" && s
   self.onmessage = async (ev) => {
     const req = ev.data || {};
     try {
-      const onProg = (info) => self.postMessage({ id: req.id, progress: true, pct: info.pct, detail: info.detail });
+      const onProg = (info) => self.postMessage({ id: req.id, progress: true, pct: info.pct, detail: info.detail, heartbeat: Boolean(info.heartbeat), bestPct: info.bestPct });
       const result = await runMcWorkerTask(req, onProg);
       const transfer = result?.winningSupports?.positions instanceof Float32Array ? [result.winningSupports.positions.buffer] : [];
       self.postMessage({ id: req.id, ok: true, result }, transfer);
