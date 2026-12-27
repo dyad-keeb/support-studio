@@ -2334,10 +2334,10 @@ export function connectBladesWithTreeFeeds({
             const newTrunkCheckR = autoGrade
               ? computePillarDiameterMm(Math.max(0.1, zTop - rootZ0), opts, { loadCount: MAX_BRANCH_FANOUT, hasHeavy: true }) * 0.5
               : newTrunkR;
-            const trunkChk = segmentClearanceCheck(grid, rx, ry, rootZ0, rx, ry, zTop, minClear, noTouchClear, newTrunkCheckR, 0, 0);
-            if (!trunkChk.ok) continue;
             const brChk = segmentClearanceCheck(grid, rx, ry, zTop, anc.x, anc.y, anc.z, minClear, noTouchClear, branchR, 0, 1.0);
             if (!brChk.ok) continue;
+            const trunkChk = segmentClearanceCheck(grid, rx, ry, rootZ0, rx, ry, zTop, minClear, noTouchClear, newTrunkCheckR, 0, 0);
+            if (!trunkChk.ok) continue;
 
             const newRootId = roots.length;
             const newTrunkId = trunks.length;

@@ -732,10 +732,11 @@ export function pointMinDistToGrid(grid, px, py, pz, searchRadiusMm, onlyTag = -
   let iz0 = Math.floor((pz - rPad - minZ) * inv); if (iz0 < 0) iz0 = 0;
   let iz1 = Math.floor((pz + rPad - minZ) * inv); if (iz1 >= grid.nz) iz1 = grid.nz - 1;
 
-  let bestSq = searchRadiusMm * searchRadiusMm;
-  let bestLen = searchRadiusMm;
   const earlyExitSafe = earlyExitDist > 1e-9 ? earlyExitDist - 1e-9 : -1;
   const earlyExitSq = earlyExitSafe > 0 ? earlyExitSafe * earlyExitSafe : -1;
+  const initR = earlyExitDist > 1e-9 ? Math.min(searchRadiusMm, earlyExitDist + 1e-4) : searchRadiusMm;
+  let bestSq = initR * initR;
+  let bestLen = initR;
   const { offsets, indices, centroids, triRadius, positions, tags, nx, ny, cellMaxRadius } = grid;
   const cellSize = grid.cellSizeMm;
 
@@ -1081,7 +1082,24 @@ function detectContactsAndLowestEdges(grid, opts, precomputedBladeRuns = null) {
 
   let sliceMeta = null;
   if (opts.enableSliceTips !== false) {
-    const sliceRes = detectSliceTips(grid, opts._poseCache && opts._poseCache.localMinima ? { ...opts, _localMinimaCache: opts._poseCache.localMinima } : opts);
+    const sliceKey = [
+      Number(opts.overhangAngleDeg ?? 45),
+      Number(opts.minSliceSupportZMm ?? 1.2),
+      opts.sliceCellMm ?? "",
+      opts.sliceStepMm ?? "",
+      opts.enableMeshMinima !== false ? 1 : 0,
+    ].join("|");
+    let sliceRes = opts._poseCache && opts._poseCache.sliceRes && opts._poseCache.sliceRes.key === sliceKey
+      ? opts._poseCache.sliceRes.data
+      : null;
+    if (!sliceRes) {
+      sliceRes = detectSliceTips(grid, opts._poseCache && opts._poseCache.localMinima ? { ...opts, _localMinimaCache: opts._poseCache.localMinima } : opts);
+      if (opts._poseCache) {
+        if (!opts._poseCache.sliceRes) opts._poseCache.sliceRes = { key: null, data: null };
+        opts._poseCache.sliceRes.key = sliceKey;
+        opts._poseCache.sliceRes.data = sliceRes;
+      }
+    }
     sliceMeta = sliceRes.meta;
     for (let i = 0; i < sliceRes.candidates.length; i++) {
       rawCands.push(sliceRes.candidates[i]);
@@ -3234,6 +3252,7 @@ export function generateSupports(partMesh, userOptions = {}) {
     latticeAudit,
     bayAudit,
     bladeLinkage,
+    islandClosureReport: islandClosure.report,
     triCount: mb.triCount,
     roots,
     trunks,
@@ -3416,16 +3435,17 @@ function closeResidualIslands(partPositions, supportPositions, grid, tags, opts,
   };
 
   const handled = [];
+  let finalFloatingIslands = null;
   for (let pass = 0; pass < 3; pass++) {
     const islands = findIslands();
     if (pass === 0) report.checked = islands.length;
-    if (!islands.length) break;
+    if (!islands.length) { finalFloatingIslands = []; break; }
     const clusters = [];
     for (const f of islands) {
       if (handled.some((h) => Math.hypot(h.x - f.x, h.y - f.y) < 0.2 && Math.abs(h.z - f.z) < 0.12)) continue;
       clusters.push({ x: f.x, y: f.y, z: f.z, items: [f] });
     }
-    if (!clusters.length) break;
+    if (!clusters.length) { finalFloatingIslands = islands; break; }
     const mb = new MeshBuilder(256);
     let addedAny = false;
     for (const c of clusters) {
@@ -3530,13 +3550,14 @@ function closeResidualIslands(partPositions, supportPositions, grid, tags, opts,
       if (!done) report.unresolved++;
       if (done) addedAny = true;
     }
-    if (!addedAny) break;
+    if (!addedAny) { finalFloatingIslands = islands; break; }
     const extra = mb.toFloat32Array();
     const merged = new Float32Array(positions.length + extra.length);
     merged.set(positions, 0);
     merged.set(extra, positions.length);
     positions = merged;
   }
+  report.finalFloatingIslands = finalFloatingIslands;
   return { positions, report };
 }
 

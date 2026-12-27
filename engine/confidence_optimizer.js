@@ -685,7 +685,7 @@ async function optimizeSingleDensity(input = {}) {
       };
 
   const sharedPoseCache = input.__sharedPoseCache || { meta: new Map(), grids: new Map() };
-  const maxGrids = lowMem ? 1 : 4;
+  const maxGrids = lowMem ? 1 : 6;
   const maxMeta = 32;
   const poseCacheKey = (pose, topoOpts) => {
     const r = pose ? pose.rotationDeg : { rx: 0, ry: 0, rz: 0 };
@@ -702,7 +702,7 @@ async function optimizeSingleDensity(input = {}) {
         const oldest = sharedPoseCache.meta.keys().next().value;
         sharedPoseCache.meta.delete(oldest);
       }
-      meta = { bladeKey: bk, bladeRuns: null, localMinima: { key: null, data: null } };
+      meta = { bladeKey: bk, bladeRuns: null, localMinima: { key: null, data: null }, sliceRes: { key: null, data: null } };
       sharedPoseCache.meta.set(kp, meta);
     }
     let gridEntry = sharedPoseCache.grids.get(kp);
@@ -717,7 +717,16 @@ async function optimizeSingleDensity(input = {}) {
     return { meta, gridEntry };
   };
 
+  const peelEvalCache = new Map();
   const evaluatePoseWithSupports = (pose, topoOpts, trials, trialSeed, fullQuality = false, scoreMode = "mc") => {
+    const peelCacheKey = (!fullQuality && scoreMode === "peel")
+      ? (poseCacheKey(pose, topoOpts || {}).kp + "|" + JSON.stringify(topoOpts || {}))
+      : null;
+    if (peelCacheKey && peelEvalCache.has(peelCacheKey)) {
+      const hit = { ...peelEvalCache.get(peelCacheKey) };
+      evaluatedCandidates.push(hit);
+      return hit;
+    }
     const { meta, gridEntry } = getPoseCacheEntry(pose, topoOpts);
     let posedPositions = gridEntry.posedPositions;
     if (!posedPositions) {
@@ -742,6 +751,7 @@ async function optimizeSingleDensity(input = {}) {
         grid: gridEntry.grid,
         bladeRuns: meta.bladeRuns,
         localMinima: meta.localMinima,
+        sliceRes: meta.sliceRes,
       };
       const runOrg = {
         ...topoOpts,
@@ -752,6 +762,7 @@ async function optimizeSingleDensity(input = {}) {
       sup = generateSupports({ positions: posedPositions, tags: faceTags }, runOrg);
       gridEntry.grid = poseCache.grid;
       if (poseCache.bladeRuns && !meta.bladeRuns) meta.bladeRuns = poseCache.bladeRuns;
+      if (poseCache.sliceRes && poseCache.sliceRes.data && (!meta.sliceRes || !meta.sliceRes.data)) meta.sliceRes = poseCache.sliceRes;
       sup.gate = runClearanceGate({ positions: posedPositions, tags: faceTags }, sup, { plateBounds: pbCopy, _grid: gridEntry.grid });
     } else {
       const runTopo = {
@@ -812,6 +823,7 @@ async function optimizeSingleDensity(input = {}) {
       sup = null;
     }
     const out = { pose, topoOpts, sup, mc: keptMc, summary, volumeMm3, gateVerdict, edgeStart: fp.edge, faceStart: fp.face, bottomFootprint: fp, fullQuality, trials, trialSeed, profile, contactMinorMm, projectedMinorMm };
+    if (peelCacheKey) peelEvalCache.set(peelCacheKey, out);
     evaluatedCandidates.push(out);
     return out;
   };
@@ -828,17 +840,21 @@ async function optimizeSingleDensity(input = {}) {
   const seedOnlyEarly = input.seedOnly === true && Array.isArray(input.seedPoses) && input.seedPoses.length > 0;
   if (allowOrientationChange && !seedOnlyEarly) {
     report(8, "Stage 1: discovering diverse orientation basins...");
-    const ap = searchAutoPose(
-      { positions: basePositions, faceTags },
-      {
-        calibration: cal,
-        topK: 6,
-        mcTrials: 0,
-        allowOffCenter: true,
-        allowYawSearch: true,
-        plateBounds,
-      }
-    );
+    let ap = sharedPoseCache.autoPose;
+    if (!ap) {
+      ap = searchAutoPose(
+        { positions: basePositions, faceTags },
+        {
+          calibration: cal,
+          topK: 6,
+          mcTrials: 0,
+          allowOffCenter: true,
+          allowYawSearch: true,
+          plateBounds,
+        }
+      );
+      sharedPoseCache.autoPose = ap;
+    }
 
     const pool = [];
     // Compare Auto-Pose top candidate directly against the unrotated low-peel front-left baseline,
@@ -1101,8 +1117,9 @@ async function optimizeSingleDensity(input = {}) {
   const poseSearch = { compoundEvaluated: 0, localEvaluated: 0, skipped: false };
   if (!seedOnly && allowOrientationChange && bestOverall && !bestOverall.summary.targetMet) {
     const stuck = nearZero(bestOverall) || screened.every((c) => nearZero(c));
-    const compoundBudget = stuck ? (lowMem ? 4 : 8) : (lowMem ? 2 : 4);
-    const localBudget = stuck ? (lowMem ? 4 : 8) : (lowMem ? 2 : 4);
+    const priorSearched = Boolean(input.__priorDensitySearched);
+    const compoundBudget = stuck ? (lowMem ? 4 : (priorSearched ? 2 : 8)) : (lowMem ? 2 : (priorSearched ? 1 : 4));
+    const localBudget = stuck ? (lowMem ? 4 : (priorSearched ? 2 : 8)) : (lowMem ? 2 : (priorSearched ? 1 : 4));
     const knownRots = () => evaluatedCandidates.map((c) => (c.pose ? c.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 }));
     const compound = compoundTiltRotations(basePositions);
     const ordered = [];
@@ -1840,11 +1857,14 @@ async function optimizeSingleDensity(input = {}) {
     for (let fixPass = 0; fixPass < 2; fixPass++) {
       const supPos = verified.sup?.positions;
       if (!supPos || !supPos.length) break;
-      const combined = new Float32Array(verifiedPartPos.length + supPos.length);
-      combined.set(verifiedPartPos, 0);
-      combined.set(supPos, verifiedPartPos.length);
-      const sl = sliceMesh(combined, 0.05);
-      const floating = (sl.islandList || []).filter((isl) => !isl.on_plate && isl.z >= 1.2);
+      let floating = verified.sup?.islandClosureReport?.finalFloatingIslands;
+      if (!Array.isArray(floating)) {
+        const combined = new Float32Array(verifiedPartPos.length + supPos.length);
+        combined.set(verifiedPartPos, 0);
+        combined.set(supPos, verifiedPartPos.length);
+        const sl = sliceMesh(combined, 0.05);
+        floating = (sl.islandList || []).filter((isl) => !isl.on_plate && isl.z >= 1.2);
+      }
       if (!floating.length) break;
       let added = 0;
       for (let i = 0; i < floating.length; i++) {
@@ -2373,7 +2393,7 @@ export async function optimizeToTargetConfidence(input = {}) {
   const target = Math.max(0.5, Math.min(0.99, Number(input.targetConfidence ?? 0.90)));
   const highPct = Math.max(90, Math.round(target * 100));
   const onProgress = typeof input.onProgress === "function" ? input.onProgress : null;
-  const sharedPoseCache = { meta: new Map(), grids: new Map() };
+  const sharedPoseCache = { meta: new Map(), grids: new Map(), autoPose: null };
   const trials = [];
   const results = [];
   const reverifyFullTrials = (slot) => {
@@ -2460,7 +2480,7 @@ export async function optimizeToTargetConfidence(input = {}) {
     // Step 2b: Balanced fell short. Skip Light and try Heavy. Only drop seeds when Balanced
     // had both weak-layer survival < 10% and full-height geoMean survival < 25%.
     const heavySeeds = (balanced.weakestLayerPct >= 10 || (balanced.geoMeanPct ?? 0) >= 25) ? seedsFromResult(results[0]) : null;
-    const heavy = await runTrial("heavy", "trying", heavySeeds, false);
+    const heavy = await runTrial("heavy", "trying", heavySeeds, false, false, Boolean(heavySeeds && heavySeeds.length));
     stopReason = "Balanced reached " + balanced.overallPct + "%, below target; skipped Light and tried Heavy (" + heavy.overallPct + "%)";
   }
   let best = 0;
@@ -2480,6 +2500,7 @@ export async function optimizeToTargetConfidence(input = {}) {
   winner.densityStopReason = stopReason;
   sharedPoseCache.meta.clear();
   sharedPoseCache.grids.clear();
+  sharedPoseCache.autoPose = null;
   winner.elapsedMs = Number((now() - t0).toFixed(1));
   if (onProgress) onProgress({ pct: 100, detail: "Auto density chose " + winner.chosenDensity + "." });
   return winner;

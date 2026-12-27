@@ -546,7 +546,13 @@ function runSingleTrial(model, presetCfg, rng, opts) {
     stiffnesses[i] = c.zMm <= 12.0 ? { ...baseK, kAxial: baseK.kAxial * levelStiffScale, kLat: baseK.kLat * levelStiffScale } : baseK;
   }
 
-  const grid = createMembraneGrid(trialVat, gridStepMm);
+  let grid;
+  if (opts.sharedGrid) {
+    grid = opts.sharedGrid;
+    grid.vat = trialVat;
+  } else {
+    grid = createMembraneGrid(trialVat, gridStepMm);
+  }
 
   let worstMargin = 99.0;
   let dominantMode = "none";
@@ -590,13 +596,18 @@ function runSingleTrial(model, presetCfg, rng, opts) {
       stampMaskOnGrid(grid, ps.mask, ps.nLong, ps.nShort, ps.bounds, 1, isLcdOrigin);
     }
 
+    const warmW = opts.layerWarmW ? opts.layerWarmW[li] : null;
+    const hasWarm = opts.hasLayerWarmW ? opts.hasLayerWarmW[li] : 0;
     const membrane = solveMembranePeel(grid, {
       adhesionToughnessNPerMm: trialResin.adhesionToughnessNPerMm,
       suctionViscosityScale: trialResin.suctionViscosityScale,
       partAreaMm2: layer.partAreaMm2 ?? layer.partSlice?.areaMm2,
       partPerimeterMm: layer.partPerimeterMm ?? layer.partSlice?.perimeterMm,
       includeFields: false,
+      warmStartW: hasWarm ? warmW : null,
+      saveStep0W: (!hasWarm && warmW) ? warmW : null,
     });
+    if (!hasWarm && warmW && opts.hasLayerWarmW) opts.hasLayerWarmW[li] = 1;
 
     const mech = evaluateLayerMechanics(layer, membrane, grid, trialContacts, stiffnesses, trialResin);
     let layerMargin = mech.minMargin;
@@ -671,7 +682,11 @@ export function runMonteCarloBatch({
   const rng = createRng(subSeed);
   const n = Math.max(1, Math.round(Number(trialCount) || 50));
   const trials = new Array(n);
-  const opts = { gridStepMm: Number(gridStepMm) || 4.5, passMargin: Number(passMargin) || 1.0 };
+  const gStep = Number(gridStepMm) || 4.5;
+  const sharedGrid = createMembraneGrid(model.baseVat, gStep);
+  const layerWarmW = model.layers.map(() => new Float64Array(sharedGrid.N));
+  const hasLayerWarmW = new Uint8Array(model.layers.length);
+  const opts = { gridStepMm: gStep, passMargin: Number(passMargin) || 1.0, sharedGrid, layerWarmW, hasLayerWarmW };
 
   for (let i = 0; i < n; i++) {
     trials[i] = runSingleTrial(model, presetCfg, rng, opts);

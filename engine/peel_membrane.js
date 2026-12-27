@@ -261,25 +261,30 @@ export function stampMaskOnGrid(grid, mask, maskNLong, maskNShort, bounds, role,
  *   T_long * d2w/du2 + T_short * d2w/dv2 = 0  on free interior nodes
  *   w = wBoundary on clamped edges, w = 0 on bonded nodes.
  */
-function solveAnisotropicMembraneUnit(grid, maxIter, tol, omega) {
+function solveAnisotropicMembraneUnit(grid, maxIter, tol, omega, skipInit = false) {
   const { nLong, nShort, dLong, dShort, vat, bonded, isClamp, w, wBoundary } = grid;
   const cLong = vat.T_long_N_per_mm / (dLong * dLong);
   const cShort = vat.T_short_N_per_mm / (dShort * dShort);
   const invDiag = 1.0 / (2.0 * (cLong + cShort));
+  const aL = omega * cLong * invDiag;
+  const aS = omega * cShort * invDiag;
+  const oneMinusOmega = 1.0 - omega;
   const jEnd = nShort - 1;
   const iEnd = nLong - 1;
-  const rowBonded = grid.rowBonded || new Uint8Array(nShort);
+  const rowBonded = grid.rowBonded || (grid.rowBonded = new Uint8Array(nShort));
 
-  // Enforce Dirichlet boundary & bonded conditions, and flag rows containing bonded nodes
-  for (let j = 0; j < nShort; j++) {
-    const row = j * nLong;
-    let hasB = 0;
-    for (let i = 0; i < nLong; i++) {
-      const idx = row + i;
-      if (isClamp[idx]) w[idx] = wBoundary[idx];
-      else if (bonded[idx]) { w[idx] = 0.0; if (i > 0 && i < iEnd) hasB = 1; }
+  if (!skipInit) {
+    // Enforce Dirichlet boundary & bonded conditions, and flag rows containing bonded nodes
+    for (let j = 0; j < nShort; j++) {
+      const row = j * nLong;
+      let hasB = 0;
+      for (let i = 0; i < nLong; i++) {
+        const idx = row + i;
+        if (isClamp[idx]) w[idx] = wBoundary[idx];
+        else if (bonded[idx]) { w[idx] = 0.0; if (i > 0 && i < iEnd) hasB = 1; }
+      }
+      rowBonded[j] = hasB;
     }
-    rowBonded[j] = hasB;
   }
 
   let iter = 0;
@@ -293,11 +298,7 @@ function solveAnisotropicMembraneUnit(grid, maxIter, tol, omega) {
         if (!rowBonded[j]) {
           for (; idx < end; idx += 2) {
             const cur = w[idx];
-            const wTarget = (
-              cLong * (w[idx - 1] + w[idx + 1]) +
-              cShort * (w[idx - nLong] + w[idx + nLong])
-            ) * invDiag;
-            const next = cur + omega * (wTarget - cur);
+            const next = oneMinusOmega * cur + aL * (w[idx - 1] + w[idx + 1]) + aS * (w[idx - nLong] + w[idx + nLong]);
             const d = next - cur;
             if (d > maxDiff) maxDiff = d;
             else if (-d > maxDiff) maxDiff = -d;
@@ -307,11 +308,7 @@ function solveAnisotropicMembraneUnit(grid, maxIter, tol, omega) {
           for (; idx < end; idx += 2) {
             if (bonded[idx]) continue;
             const cur = w[idx];
-            const wTarget = (
-              cLong * (w[idx - 1] + w[idx + 1]) +
-              cShort * (w[idx - nLong] + w[idx + nLong])
-            ) * invDiag;
-            const next = cur + omega * (wTarget - cur);
+            const next = oneMinusOmega * cur + aL * (w[idx - 1] + w[idx + 1]) + aS * (w[idx - nLong] + w[idx + nLong]);
             const d = next - cur;
             if (d > maxDiff) maxDiff = d;
             else if (-d > maxDiff) maxDiff = -d;
@@ -405,8 +402,8 @@ export function solveMembranePeel(grid, options = {}) {
         w[idx] = 0.0;
       } else {
         bonded[idx] = 0;
-        // Linear warm start from boundary
-        w[idx] = wBoundary[idx] * 0.5;
+        // Linear warm start from boundary (or caller-provided previous converged step-0 field)
+        w[idx] = options.warmStartW ? options.warmStartW[idx] : (wBoundary[idx] * 0.5);
       }
     }
   }
@@ -460,43 +457,62 @@ export function solveMembranePeel(grid, options = {}) {
   let partRemaining = totalTargetPart;
   let stepsRun = 0;
 
+  // Compact list of interior bonded nodes (shrunk as nodes debond) so front/force passes stay O(bonded)
+  const bondedList = grid._bondedList || (grid._bondedList = new Int32Array(N));
+  const bondedRowCount = grid._bondedRowCount || (grid._bondedRowCount = new Int32Array(nShort));
+  bondedRowCount.fill(0);
+  let nBondedInterior = 0;
+  for (let j = 1; j < nShort - 1; j++) {
+    const row = j * nLong;
+    let cnt = 0;
+    for (let i = 1; i < nLong - 1; i++) {
+      const idx = row + i;
+      if (bonded[idx]) {
+        bondedList[nBondedInterior++] = idx;
+        cnt++;
+      }
+    }
+    bondedRowCount[j] = cnt;
+  }
+  const invDLong = 1.0 / dLong;
+  const invDShort = 1.0 / dShort;
+
   // Quasi-static progressive release loop
   for (let step = 0; step < maxSteps && totalBonded > 0 && targetRemaining > 0; step++) {
     stepsRun++;
     const maxIt = step === 0 ? 120 : 28;
     const tol = step === 0 ? 1e-4 : 3e-4;
-    solveAnisotropicMembraneUnit(grid, maxIt, tol, omega);
+    solveAnisotropicMembraneUnit(grid, maxIt, tol, omega, step > 0);
+    if (step === 0 && options.saveStep0W) {
+      options.saveStep0W.set(w);
+    }
 
     // Find peel-front nodes (bonded nodes with at least one free neighbor)
     // and compute their unit-drive energy release rate G1 = 0.5 * (T_long*(dw/du)^2 + T_short*(dw/dv)^2).
     let nFront = 0;
     let minDrive = Infinity;
 
-    for (let j = 1; j < nShort - 1; j++) {
-      const row = j * nLong;
-      for (let i = 1; i < nLong - 1; i++) {
-        const idx = row + i;
-        if (!bonded[idx]) continue;
+    for (let b = 0; b < nBondedInterior; b++) {
+      const idx = bondedList[b];
+      if (!bonded[idx]) continue;
 
-        const wL = w[idx - 1];
-        const wR = w[idx + 1];
-        const wD = w[idx - nLong];
-        const wU = w[idx + nLong];
+      if (bonded[idx - 1] && bonded[idx + 1] && bonded[idx - nLong] && bonded[idx + nLong]) continue;
 
-        const freeN = (!bonded[idx - 1]) || (!bonded[idx + 1]) || (!bonded[idx - nLong]) || (!bonded[idx + nLong]);
-        if (!freeN) continue;
+      const wL = w[idx - 1];
+      const wR = w[idx + 1];
+      const wD = w[idx - nLong];
+      const wU = w[idx + nLong];
 
-        // One-sided maximum slopes on the free sides give true peel-front slope
-        const su = Math.max(Math.abs(wL), Math.abs(wR)) / dLong;
-        const sv = Math.max(Math.abs(wD), Math.abs(wU)) / dShort;
-        const g1 = 0.5 * (T_long * su * su + T_short * sv * sv);
-        if (g1 > 1e-14) {
-          const drive = Math.sqrt(adhesionToughnessNPerMm / g1);
-          frontIdx[nFront] = idx;
-          frontDrive[nFront] = drive;
-          nFront++;
-          if (drive < minDrive) minDrive = drive;
-        }
+      // One-sided maximum slopes on the free sides give true peel-front slope
+      const su = (Math.abs(wL) > Math.abs(wR) ? Math.abs(wL) : Math.abs(wR)) * invDLong;
+      const sv = (Math.abs(wD) > Math.abs(wU) ? Math.abs(wD) : Math.abs(wU)) * invDShort;
+      const g1 = 0.5 * (T_long * su * su + T_short * sv * sv);
+      if (g1 > 1e-14) {
+        const drive = Math.sqrt(adhesionToughnessNPerMm / g1);
+        frontIdx[nFront] = idx;
+        frontDrive[nFront] = drive;
+        nFront++;
+        if (drive < minDrive) minDrive = drive;
       }
     }
 
@@ -512,37 +528,36 @@ export function solveMembranePeel(grid, options = {}) {
     let stepMomentShort = 0.0; // about short axis: sum(Fz * (u - uc))
     let stepLatF = 0.0;
 
-    for (let j = 1; j < nShort - 1; j++) {
-      const v = coordShort[j];
-      const dv = v - centroidShortMm;
-      const row = j * nLong;
-      for (let i = 1; i < nLong - 1; i++) {
-        const idx = row + i;
-        if (!bonded[idx]) continue;
-        const r = role[idx];
-        if (r !== ROLE_TARGET_PART && r !== ROLE_TARGET_SUPPORT) continue;
+    for (let b = 0; b < nBondedInterior; b++) {
+      const idx = bondedList[b];
+      if (!bonded[idx]) continue;
+      const r = role[idx];
+      if (r !== ROLE_TARGET_PART && r !== ROLE_TARGET_SUPPORT) continue;
 
-        // Discrete membrane reaction force at bonded node (w[idx] == 0):
-        // Fz = cellArea * drive * (cLong*(wL + wR) + cShort*(wD + wU))
-        const lap = cLong * (w[idx - 1] + w[idx + 1]) + cShort * (w[idx - nLong] + w[idx + nLong]);
-        if (lap <= 0) continue;
-        const fz = cellAreaMm2 * currentDrive * lap;
+      const wL = w[idx - 1];
+      const wR = w[idx + 1];
+      const wD = w[idx - nLong];
+      const wU = w[idx + nLong];
+      const lap = cLong * (wL + wR) + cShort * (wD + wU);
+      if (lap <= 0) continue;
+      const fz = cellAreaMm2 * currentDrive * lap;
 
-        if (r === ROLE_TARGET_PART) {
-          if (fz > nodalPeakForce[idx]) nodalPeakForce[idx] = fz;
-          stepTargetPartF += fz;
-          stepMomentLong += fz * dv;
-          stepMomentShort += fz * (coordLong[i] - centroidLongMm);
-        } else {
-          stepTargetSupF += fz;
-        }
-
-        // In-plane lateral tenting force ~ 0.5 * T_eff * phi^2 * ds ~ Fz * 0.5 * phi
-        const su = Math.max(Math.abs(w[idx - 1]), Math.abs(w[idx + 1])) / dLong;
-        const sv = Math.max(Math.abs(w[idx - nLong]), Math.abs(w[idx + nLong])) / dShort;
-        const phi = currentDrive * Math.hypot(su, sv);
-        stepLatF += fz * Math.min(0.35, 0.5 * phi);
+      if (r === ROLE_TARGET_PART) {
+        if (fz > nodalPeakForce[idx]) nodalPeakForce[idx] = fz;
+        stepTargetPartF += fz;
+        const j = (idx / nLong) | 0;
+        const i = idx - j * nLong;
+        stepMomentLong += fz * (coordShort[j] - centroidShortMm);
+        stepMomentShort += fz * (coordLong[i] - centroidLongMm);
+      } else {
+        stepTargetSupF += fz;
       }
+
+      // In-plane lateral tenting force ~ 0.5 * T_eff * phi^2 * ds ~ Fz * 0.5 * phi
+      const su = (Math.abs(wL) > Math.abs(wR) ? Math.abs(wL) : Math.abs(wR)) * invDLong;
+      const sv = (Math.abs(wD) > Math.abs(wU) ? Math.abs(wD) : Math.abs(wU)) * invDShort;
+      const phi = currentDrive * Math.hypot(su, sv);
+      stepLatF += fz * Math.min(0.35, 0.5 * phi);
     }
 
     const stepTotalF = stepTargetPartF + stepTargetSupF;
@@ -556,8 +571,10 @@ export function solveMembranePeel(grid, options = {}) {
       peakMomentLongNmm = stepMomentLong;
       peakMomentShortNmm = stepMomentShort;
       peakLateralForceN = stepLatF;
-      for (let k = 0; k < N; k++) {
-        nodalDeflectionAtPeak[k] = w[k] * currentDrive;
+      if (options.includeFields !== false) {
+        for (let k = 0; k < N; k++) {
+          nodalDeflectionAtPeak[k] = w[k] * currentDrive;
+        }
       }
     }
 
@@ -570,6 +587,8 @@ export function solveMembranePeel(grid, options = {}) {
         if (bonded[idx]) {
           bonded[idx] = 0;
           totalBonded--;
+          const rj = (idx / nLong) | 0;
+          if (--bondedRowCount[rj] <= 0 && grid.rowBonded) grid.rowBonded[rj] = 0;
           nodalReleaseDrive[idx] = currentDrive;
           const r = role[idx];
           if (r === ROLE_TARGET_PART) {
