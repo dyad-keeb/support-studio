@@ -950,6 +950,7 @@ function measureFirstLayerStartMesh(mesh, pixelMm = 0.85) {
   }
   const dz = Math.max(0.5, lastZ - z0);
   const earlyAreaRamp = Math.max(0, (maxEarlyArea - area0) / dz);
+  const earlyAreaRatio = area0 > 0 ? maxEarlyArea / area0 : Infinity;
   const type = classifyFirstLayerFootprint(area0, majorMm, minorMm);
 
   return {
@@ -957,8 +958,23 @@ function measureFirstLayerStartMesh(mesh, pixelMm = 0.85) {
     spanMm: Number(majorMm.toFixed(2)),
     areaMm2: Number(area0.toFixed(1)),
     earlyAreaRamp: Number(earlyAreaRamp.toFixed(2)),
+    earlyAreaRatio: Number.isFinite(earlyAreaRatio) ? Number(earlyAreaRatio.toFixed(3)) : Infinity,
     minorMm: Number(minorMm.toFixed(2)),
   };
+}
+
+/**
+ * True when a flat first-layer start face is compact, structurally wide, uniform across
+ * the opening 3 mm, and smaller than the part body above it (so a uniform prism keeps its
+ * corner-first preference). Qualifying end faces compete on peel and mechanics merit.
+ */
+function isCompactUniformStartFace(fl, isLineStart, peakAreaMm2) {
+  if (!fl || isLineStart) return false;
+  if (!(fl.areaMm2 >= 20.0 && fl.areaMm2 <= 180.0)) return false;
+  if (!(fl.minorMm >= 3.0 && fl.spanMm <= 36.0)) return false;
+  if (!(fl.earlyAreaRamp <= 5.0 && fl.earlyAreaRatio <= 1.10)) return false;
+  if (Number.isFinite(peakAreaMm2) && !(peakAreaMm2 >= fl.areaMm2 * 1.5)) return false;
+  return true;
 }
 
 /**
@@ -1045,13 +1061,15 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
   const suctionCupScore = suctionScoreFromCups(cupInfo);
 
   // First-layer start penalty: penalizes long abrupt edge/face starts relative to clean corner starts.
+  // Compact, uniform-area flat start faces on expanding bodies compete on merit without edge penalties.
   // Tall parts resting on a flat base (self-supporting) take a lighter face penalty than thin flat plates.
+  const compactUniformFace = isCompactUniformStartFace(firstLayerStart, candLine.edge, peakAreaMm2);
   const isSelfSupportingBase =
     firstLayerStart.type === "face" &&
     firstLayerStart.spanMm > 1.0 &&
     heightMm >= firstLayerStart.spanMm * 0.9;
   const flPenalty =
-    firstLayerStart.type === "corner"
+    (firstLayerStart.type === "corner" || compactUniformFace)
       ? Math.min(4.0, firstLayerStart.earlyAreaRamp * 0.03)
       : isSelfSupportingBase
         ? Math.min(
@@ -1067,11 +1085,7 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
             Math.min(14.0, firstLayerStart.areaMm2 * 0.012) +
             Math.min(7.0, Math.max(0, firstLayerStart.earlyAreaRamp - 40.0) * 0.04)
           );
-  if (firstLayerStart && firstLayerStart.type === "edge") {
-    // Horizontal line start: penalize so a compound corner-first tilt wins.
-    // (applied below through edgeLinePenalty)
-  }
-  const edgeLinePenalty = firstLayerStart && firstLayerStart.type === "edge"
+  const edgeLinePenalty = (!compactUniformFace && firstLayerStart && firstLayerStart.type === "edge")
     ? Math.min(30.0, 8.0 + Math.max(0, firstLayerStart.spanMm - 6.0) * 0.8)
     : 0.0;
   const minimaPenalty = Number.isFinite(cand.unsupportedMinima) && cand.unsupportedMinima > 0
@@ -1190,6 +1204,7 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
       spanMm: firstLayerStart.spanMm,
       areaMm2: firstLayerStart.areaMm2,
       earlyAreaRamp: firstLayerStart.earlyAreaRamp,
+      compactUniformFace,
     },
     supportEstimate,
     cupCount: cupInfo.cupCount,
@@ -2347,6 +2362,63 @@ export function searchAutoPose(partMesh, userOptions = {}) {
         targetMinZ: opts.targetClearanceMm,
         kProxy: c.kProxy ?? membraneStiffnessProxy(vat, plX, plY, sc.sizeX, sc.sizeY),
         label: c.label,
+        stage2RankScore: 0,
+      });
+    }
+  }
+
+  // After compound corner-first poses are selected (so their seeds are never polluted),
+  // screen the four side-to-vertical orthogonal orientations and add any that sit on a
+  // compact, uniform-area end face of an expanding body with much lower peak peel area
+  // than the unrotated baseline.
+  {
+    const endRots = [
+      [90, 0, 0],
+      [-90, 0, 0],
+      [0, 90, 0],
+      [0, -90, 0],
+    ];
+    let basePeakArea = null;
+    const estimatePeakArea = (mesh) => {
+      const zLo = mesh.bounds.zMin + Math.min(0.5, Math.max(0.1, (mesh.bounds.zMax - mesh.bounds.zMin) * 0.05));
+      const zHi = Math.max(zLo + 0.5, mesh.bounds.zMax - 0.5);
+      let peak = 0;
+      for (let k = 0; k < 6; k++) {
+        const z = zLo + (k / 5) * (zHi - zLo);
+        const s = sliceMeshAtZ(mesh, z, 1.5);
+        if (!s.empty && s.areaMm2 > peak) peak = s.areaMm2;
+      }
+      return peak;
+    };
+    const px = Math.min(opts.stage3PixelMm, 1.0);
+    for (const [arx, ary, arz] of endRots) {
+      if (stage3Queue.some((q) => Math.abs(wrapDelta(q.rx - arx)) < 2 && Math.abs(q.ry - ary) < 2 && Math.abs(wrapDelta(q.rz - arz)) < 2)) continue;
+      const sc = scoreOrientationFast(sample, arx, ary, arz, cosOverhang, maxSpanX, maxSpanY, opts.maxHeightMm);
+      if (!sc) continue;
+      const candLine = bottomLineStart(positions, { rx: arx, ry: ary, rz: arz });
+      if (candLine.edge) continue;
+      const halfX = 0.5 * sc.sizeX;
+      const halfY = 0.5 * sc.sizeY;
+      const plX = opts.allowOffCenter ? Math.min(centerPlateX, usableMinX + halfX) : centerPlateX;
+      const plY = opts.allowOffCenter ? Math.min(centerPlateY, usableMinY + halfY) : centerPlateY;
+      const mesh = transformToEngineMesh(positions, origBounds, arx, ary, arz, plX, plY, opts.targetClearanceMm);
+      const fl = measureFirstLayerStartMesh(mesh, px);
+      if (!(fl.areaMm2 >= 20.0 && fl.areaMm2 <= 180.0 && fl.minorMm >= 3.0 && fl.spanMm <= 36.0 && fl.earlyAreaRamp <= 5.0 && fl.earlyAreaRatio <= 1.10)) continue;
+      const candPeak = estimatePeakArea(mesh);
+      if (!isCompactUniformStartFace(fl, candLine.edge, candPeak)) continue;
+      if (basePeakArea === null) {
+        const baseMesh = transformToEngineMesh(positions, origBounds, 0, 0, 0, centerPlateX, centerPlateY, opts.targetClearanceMm);
+        basePeakArea = estimatePeakArea(baseMesh);
+      }
+      if (!(basePeakArea > 0 && candPeak <= basePeakArea * 0.65)) continue;
+      stage3Queue.push({
+        ...sc,
+        plateCenterX: plX,
+        plateCenterY: plY,
+        posLabel: opts.allowOffCenter ? "front-left" : "center",
+        targetMinZ: opts.targetClearanceMm,
+        kProxy: membraneStiffnessProxy(vat, plX, plY, sc.sizeX, sc.sizeY),
+        label: "End face " + arx + "/" + ary + "/" + arz + " (" + (opts.allowOffCenter ? "front-left" : "center") + ")",
         stage2RankScore: 0,
       });
     }
