@@ -61,6 +61,12 @@ export function computeContactStiffness(contact, resin) {
     // Blade is a continuous plate strip; very stiff axially, modest lateral stiffness
     const kAxial = (E * areaNeck) / H;
     const lUnbraced = braceSpacing > 0 ? Math.min(H, braceSpacing) : H;
+    // Lateral bending at the blade fracture neck acts across the V-notched tooth height
+    // (~notchDepthMm) between the part edge and the stiffer continuous spine, not over the
+    // full lower-column unbraced height; vertical load enters the edge-aligned tooth directly.
+    const notchDepth = Number(contact.notchDepthMm ?? 0);
+    const lNeckLat = Math.min(lUnbraced, notchDepth > 0.1 ? notchDepth : 1.2);
+    const eBlade = Math.min(eRaw * (trunkCount >= 2 ? 0.15 : 0.5), dNeck * (trunkCount >= 2 ? 0.15 : 0.35));
     const iBlade = (effLen * Math.pow(dNeck, 3)) / 12.0;
     const kLat = (3.0 * E * iBlade) / Math.pow(lUnbraced, 3);
     const sNeck = (effLen * dNeck * dNeck) / 6.0;
@@ -71,8 +77,9 @@ export function computeContactStiffness(contact, resin) {
       sNeck,
       kAxial,
       kLat,
-      eEff: eRaw * (trunkCount >= 2 ? 0.15 : 0.5),
+      eEff: eBlade,
       lUnbraced,
+      lNeckLat,
       bladeLen,
       wallMm,
       trunkCount,
@@ -435,7 +442,8 @@ export function evaluateLayerMechanics(layer, membrane, grid, contacts, contactS
 
     // Mode 2a: Tall / off-axis neck bending + combined stress
     const mNeckVert = fz * st.eEff;
-    const mNeckLat = fLat * Math.min(st.lUnbraced, 12.0) * (st.trunkCount >= 2 ? 0.25 : 1.0);
+    const latArm = st.lNeckLat !== undefined ? st.lNeckLat : Math.min(st.lUnbraced, 12.0);
+    const mNeckLat = fLat * latArm * (st.trunkCount >= 2 ? 0.25 : 1.0);
     const mNeck = mNeckVert + mNeckLat;
     let sigmaNeck = (fz / Math.max(st.areaNeck, 1e-6)) + (mNeck / Math.max(st.sNeck, 1e-6));
     if (st.directional) {
