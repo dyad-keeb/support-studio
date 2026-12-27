@@ -400,6 +400,26 @@ export function runClearanceGate(partMesh, supportResult, userOptions = {}) {
     },
   ];
 
+  const finalFloating = supportResult?.islandClosureReport?.finalFloatingIslands;
+  const floatingIslandCount = Array.isArray(finalFloating) ? finalFloating.length : 0;
+  if (Array.isArray(finalFloating)) {
+    const floatingIslandStatus = floatingIslandCount === 0 ? "PASS" : "STOP";
+    if (floatingIslandStatus !== "PASS") {
+      issues.push({
+        check: "floating_islands",
+        severity: "STOP",
+        kind: "floating_islands",
+        detail: floatingIslandCount + " unresolved floating island(s)",
+      });
+    }
+    checks.push({
+      id: "floating_islands",
+      label: "Floating islands",
+      status: floatingIslandStatus,
+      detail: floatingIslandCount === 0 ? "0 floating islands" : floatingIslandCount + " unresolved floating island(s)",
+    });
+  }
+
   let verdict = "PASS";
   for (let i = 0; i < checks.length; i++) {
     if (checks[i].status === "STOP") { verdict = "STOP"; break; }
@@ -433,6 +453,7 @@ export function runClearanceGate(partMesh, supportResult, userOptions = {}) {
       dimpleViolationCount: printability.dimpleViolationCount || 0,
       bladeCount: (supportResult.blades || []).length,
       dimpleCount: (supportResult.dimples || []).length,
+      floatingIslandCount,
       printable: printability.printable,
     },
     runtimeMs,

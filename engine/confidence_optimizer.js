@@ -837,6 +837,8 @@ async function optimizeSingleDensity(input = {}) {
     }
     const volumeMm3 = Number(sup.stats?.volumeMm3 ?? sup.optimization?.finalVolumeMm3 ?? 0);
     const gateVerdict = sup && sup.gate && sup.gate.verdict ? String(sup.gate.verdict) : "PASS";
+    const floatingIslands = sup?.islandClosureReport?.finalFloatingIslands;
+    const islands = Array.isArray(floatingIslands) ? floatingIslands.length : undefined;
     const fp = bottomFootprint(posedPositions);
     const profile = layerProfile(mc, summary);
     const contactMinorMm = contactSpreadMinor(sup.peelContacts);
@@ -852,7 +854,7 @@ async function optimizeSingleDensity(input = {}) {
       } : mc;
       sup = null;
     }
-    const out = { pose, topoOpts, sup, mc: keptMc, summary, volumeMm3, gateVerdict, edgeStart: fp.edge, faceStart: fp.face, bottomFootprint: fp, fullQuality, trials, trialSeed, profile, contactMinorMm, projectedMinorMm };
+    const out = { pose, topoOpts, sup, mc: keptMc, summary, volumeMm3, gateVerdict, islands, edgeStart: fp.edge, faceStart: fp.face, bottomFootprint: fp, fullQuality, trials, trialSeed, profile, contactMinorMm, projectedMinorMm };
     if (peelCacheKey) peelEvalCache.set(peelCacheKey, out);
     evaluatedCandidates.push(out);
     return out;

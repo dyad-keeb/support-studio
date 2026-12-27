@@ -3396,7 +3396,7 @@ function addIslandTip(mb, x, y, neckZ, topZ, neckR, tipR) {
 }
 
 function closeResidualIslands(partPositions, supportPositions, grid, tags, opts, structure) {
-  const report = { checked: 0, partIslands: 0, supportIslands: 0, closedByBranch: 0, closedByPin: 0, closedByConnector: 0, closedByLink: 0, skippedProtected: 0, unresolved: 0 };
+  const report = { checked: 0, partIslands: 0, supportIslands: 0, closedByBranch: 0, closedByPin: 0, closedByConnector: 0, closedByPartStrut: 0, closedByLink: 0, skippedProtected: 0, unresolved: 0 };
   if (opts.closeResidualIslands === false) return { positions: supportPositions, report: null };
   const { trunks, branches, braces, blades } = structure;
   const raftTop = opts.enableSplitRafts ? Number(opts.raftThicknessMm ?? 0.8) : 0.0;
@@ -3448,6 +3448,7 @@ function closeResidualIslands(partPositions, supportPositions, grid, tags, opts,
     if (!clusters.length) { finalFloatingIslands = islands; break; }
     const mb = new MeshBuilder(256);
     let addedAny = false;
+    const partStrutsThisPass = [];
     for (const c of clusters) {
       const x = c.x, y = c.y, z = c.z;
       handled.push({ x, y, z });
@@ -3547,6 +3548,49 @@ function closeResidualIslands(partPositions, supportPositions, grid, tags, opts,
           done = true;
         }
       }
+      // Part-on-part internal strut fallback for enclosed cavities / tunnel ceilings that cannot
+      // reach the build plate or external scaffold from below. Never touches protected surfaces.
+      if (!done && isPart) {
+        if (partStrutsThisPass.some((p) => Math.hypot(p.x - x, p.y - y) < 0.9 && Math.abs(p.z - z) < 0.6)) {
+          handled.pop();
+          continue;
+        }
+        const strutR = Math.max(tipR, Math.min(neckR, 0.42));
+        const tryFloor = (fx, fy) => {
+          const floorZ = highestSurfaceBelow(partPositions, fx, fy, z, 0.35);
+          if (!Number.isFinite(floorZ)) return false;
+          const span = z - floorZ;
+          if (span < 0.6 || span > 45) return false;
+          const lat = Math.hypot(fx - x, fy - y);
+          if (lat > 0.25 && span < lat) return false; // keep >= 45 deg
+          if (isProtected(fx, fy, floorZ)) return false;
+          const len = Math.hypot(lat, span);
+          const excl = Math.min(0.85, len * 0.25);
+          const chk = segmentClearanceCheck(grid, fx, fy, floorZ, x, y, z, 0.12, noTouchClear, strutR, excl, excl);
+          if (!chk.ok) return false;
+          const taper = Math.min(0.8, Math.max(0.2, len * 0.25));
+          const uLo = taper / len;
+          const uHi = 1 - taper / len;
+          const xLo = fx + (x - fx) * uLo, yLo = fy + (y - fy) * uLo, zLo = floorZ + span * uLo;
+          const xHi = fx + (x - fx) * uHi, yHi = fy + (y - fy) * uHi, zHi = floorZ + span * uHi;
+          mb.addFrustum(fx, fy, floorZ - 0.05, xLo, yLo, zLo, tipR, strutR, 8);
+          if (uHi > uLo + 0.02) mb.addFrustum(xLo, yLo, zLo, xHi, yHi, zHi, strutR, strutR, 8);
+          mb.addFrustum(uHi > uLo ? xHi : xLo, uHi > uLo ? yHi : yLo, uHi > uLo ? zHi : zLo, x, y, z + 0.05, strutR, tipR, 8);
+          partStrutsThisPass.push({ x, y, z });
+          report.closedByPartStrut++;
+          return true;
+        };
+        if (tryFloor(x, y)) {
+          done = true;
+        } else {
+          for (let rad = 0.8; rad <= 3.0 && !done; rad += 0.7) {
+            for (let ai = 0; ai < 8 && !done; ai++) {
+              const th = (ai * Math.PI) / 4;
+              if (tryFloor(x + rad * Math.cos(th), y + rad * Math.sin(th))) done = true;
+            }
+          }
+        }
+      }
       if (!done) report.unresolved++;
       if (done) addedAny = true;
     }
@@ -3557,6 +3601,7 @@ function closeResidualIslands(partPositions, supportPositions, grid, tags, opts,
     merged.set(extra, positions.length);
     positions = merged;
   }
+  if (finalFloatingIslands === null) finalFloatingIslands = findIslands();
   report.finalFloatingIslands = finalFloatingIslands;
   return { positions, report };
 }
