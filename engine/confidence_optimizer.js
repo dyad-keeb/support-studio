@@ -1224,6 +1224,8 @@ async function optimizeSingleDensity(input = {}) {
         { drx: 0, dry: -6, drz: 0 },
       ];
       let localDone = 0;
+      let topNeg20 = null;
+      let topPos20 = null;
       for (let ci = 0; ci < centers.length && localDone < localBudget; ci++) {
         const center = centers[ci];
         const baseRot = center.pose.rotationDeg;
@@ -1243,6 +1245,8 @@ async function optimizeSingleDensity(input = {}) {
           ev.basinLabel = p.label;
           ev.reinforceSteps = 0;
           screened.push(ev);
+          if (ci === 0 && d.drx === 0 && d.dry === 0 && d.drz === -20) topNeg20 = ev;
+          if (ci === 0 && d.drx === 0 && d.dry === 0 && d.drz === 20) topPos20 = ev;
           localDone++;
           used++;
           poseSearch.localEvaluated++;
@@ -1260,6 +1264,42 @@ async function optimizeSingleDensity(input = {}) {
           });
           if (isBetterCandidate(ev, bestOverall)) bestOverall = ev;
           if (bestOverall.summary.targetMet) break;
+        }
+      }
+      // When the +/-20 deg yaw probes around the top basin did not hit target and +/-10 deg
+      // midpoints were skipped by the per-center budget, bisect toward the better +/-20 deg side.
+      if (!bestOverall.summary.targetMet && centers.length > 0 && (topNeg20 || topPos20)) {
+        const center = centers[0];
+        const baseRot = center.pose.rotationDeg;
+        const corner = center.pose.posLabel || "front-left";
+        const midDrz = (topPos20 && (!topNeg20 || isBetterCandidate(topPos20, topNeg20))) ? 10 : -10;
+        const candRot = { rx: baseRot.rx, ry: baseRot.ry, rz: baseRot.rz + midDrz };
+        if (!knownRots().some((r) => orientationDistanceDeg(r, candRot) < 4)) {
+          const p = cornerPlacementForOrientation(basePositions, origBounds, candRot, plateBounds, corner, 4.0);
+          if (p) {
+            p.label = "Local pose " + candRot.rx + "/" + candRot.ry + "/" + candRot.rz;
+            report(47, "Stage 2b: checking yaw midpoint (" + p.label + ")...", { bestPct: bestOverall?.summary?.overallPct });
+            await yieldToGc();
+            const ev = evaluatePoseWithSupports(p, center.topoOpts || baseTopoOpts, screenTrials, seed + 4200 + localDone * 23, false, "peel");
+            ev.basinLabel = p.label;
+            ev.reinforceSteps = 0;
+            screened.push(ev);
+            localDone++;
+            poseSearch.localEvaluated++;
+            iterations.push({
+              step: iterations.length + 1,
+              stage: "local_pose",
+              basinLabel: p.label,
+              rotationDeg: p.rotationDeg,
+              overallPct: ev.summary.overallPct,
+              minZPct: ev.summary.minZPct,
+              worstZBand: ev.summary.worstZBand,
+              dominantMode: ev.summary.worstMode,
+              action: "Yaw midpoint bisection around " + (center.basinLabel || "basin"),
+              supportVolumeMm3: Number(ev.volumeMm3.toFixed(0)),
+            });
+            if (isBetterCandidate(ev, bestOverall)) bestOverall = ev;
+          }
         }
       }
     }
