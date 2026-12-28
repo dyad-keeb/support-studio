@@ -527,7 +527,11 @@ class MeshBuilder {
   }
 
   toFloat32Array() {
-    return this.data.slice(0, this.triCount * 9);
+    const out = this.data.slice(0, this.triCount * 9);
+    for (let i = 2; i < out.length; i += 3) {
+      if (out[i] < 0) out[i] = 0;
+    }
+    return out;
   }
 }
 
@@ -2435,6 +2439,100 @@ export function generateSupports(partMesh, userOptions = {}) {
       }
     }
 
+    // Sixth pass (low-Z A-frame redundancy): when a low-Z tip's 45-deg cone is too narrow to hold
+    // two regular lattice nodes, pair its lone trunk with a clean opposite-side A-frame partner trunk.
+    if (wantTrunks >= 2 && Number(opts.braceSpacingZMm ?? 12.0) <= 6.0) {
+      const padA = opts.raftMarginMm + 0.5;
+      for (let ti = 0; ti < bayTips.length; ti++) {
+        const tp = bayTips[ti];
+        if (tp.trunkIds.length !== 1) continue;
+        const tr0 = trunks[tp.trunkIds[0]];
+        if (!tr0) continue;
+        const relaxConeR = Math.min(maxBranchLatMm, Math.max(0.5, (tp.neckZ - islandMinAttachZ) / TARGET_GEN_TAN));
+        if (relaxConeR < 1.25 || relaxConeR > 5.0) continue;
+
+        // First try an existing bay trunk within the relaxed 45-deg cone (separated from tr0).
+        let paired = false;
+        const exCands = bayTrunks
+          .filter((ex) => ex.id !== tr0.id && getFanout(ex.id) < MAX_BRANCH_FANOUT &&
+            Math.hypot(ex.rootX - tr0.rootX, ex.rootY - tr0.rootY) >= 1.2)
+          .map((ex) => ({ ex, lat: Math.hypot(ex.rootX - tp.neckX, ex.rootY - tp.neckY) }))
+          .filter((it) => it.lat <= relaxConeR + 0.05)
+          .sort((a, b) => a.lat - b.lat);
+        for (let ci = 0; ci < exCands.length && !paired; ci++) {
+          const { ex, lat } = exCands[ci];
+          const attZ = Math.max(islandMinAttachZ, Math.min(ex.hubZ, tp.neckZ - Math.max(0.4, lat * TARGET_GEN_TAN)));
+          if (attZ > tp.neckZ - 0.35) continue;
+          const segAng = segmentElevationDeg(ex.rootX, ex.rootY, attZ, tp.neckX, tp.neckY, tp.neckZ, true);
+          const segLen = Math.hypot(tp.neckX - ex.rootX, tp.neckY - ex.rootY, tp.neckZ - attZ);
+          if (segAng < 46.5 || segLen > maxBranchSpanMm) continue;
+          const brR0 = Math.min(branchR, Number(ex.diameterMm || baseCheckTrunkD) * 0.45);
+          const chk = segmentClearanceCheck(grid, ex.rootX, ex.rootY, attZ, tp.neckX, tp.neckY, tp.neckZ, opts.minClearanceMm, opts.noTouchClearanceMm, brR0, 0, 1.4);
+          if (!chk.ok) continue;
+          if (attZ > ex.hubZ) { ex.hubZ = attZ; ex.segments[0].z1 = attZ; }
+          branches.push({
+            id: branches.length, trunkId: ex.id, tipId: tp.id,
+            x0: ex.rootX, y0: ex.rootY, z0: attZ,
+            x1: tp.neckX, y1: tp.neckY, z1: tp.neckZ,
+            r0: brR0, r1: Math.min(neckR, brR0),
+          });
+          tp.trunkIds.push(ex.id);
+          recordTipOnTrunk(ex.id, tp.id);
+          paired = true;
+        }
+        if (paired) continue;
+
+        // Otherwise spawn one clean opposite-side A-frame partner trunk inside the 45-deg cone.
+        const dx0 = tp.neckX - tr0.rootX;
+        const dy0 = tp.neckY - tr0.rootY;
+        const baseAng = (dx0 * dx0 + dy0 * dy0 > 1e-4) ? Math.atan2(dy0, dx0) : 0;
+        const rTry = Math.min(relaxConeR - 0.12, Math.max(1.25, relaxConeR * 0.78));
+        const angOffsets = [0, 0.7854, -0.7854, 1.5708, -1.5708];
+        for (let ai = 0; ai < angOffsets.length && !paired; ai++) {
+          const ang = baseAng + angOffsets[ai];
+          const rx = tp.neckX + Math.cos(ang) * rTry;
+          const ry = tp.neckY + Math.sin(ang) * rTry;
+          if (rx < pb.minX + padA || rx > pb.maxX - padA || ry < pb.minY + padA || ry > pb.maxY - padA) continue;
+          if (Math.hypot(rx - tr0.rootX, ry - tr0.rootY) < 1.2) continue;
+          let tooClose = false;
+          for (let j = 0; j < bayTrunks.length; j++) {
+            if (Math.hypot(rx - bayTrunks[j].rootX, ry - bayTrunks[j].rootY) < 1.0) { tooClose = true; break; }
+          }
+          if (tooClose) continue;
+          const dzMin = Math.max(0.5, rTry * TARGET_GEN_TAN);
+          const localHubZ = Math.max(islandMinAttachZ + 0.35, tp.neckZ - dzMin);
+          const cand = tryCandidateTrunk(rx, ry, localHubZ, rx, ry, bay, -1, -1, true, rx, ry);
+          if (!cand) continue;
+          const tr = addTrunkFromCandidate(cand, bay.id);
+          const attZ = Math.max(islandMinAttachZ, Math.min(tr.hubZ, tp.neckZ - Math.max(0.4, rTry * TARGET_GEN_TAN)));
+          if (attZ <= tp.neckZ - 0.35) {
+            const segAng = segmentElevationDeg(tr.rootX, tr.rootY, attZ, tp.neckX, tp.neckY, tp.neckZ, true);
+            const segLen = Math.hypot(tp.neckX - tr.rootX, tp.neckY - tr.rootY, tp.neckZ - attZ);
+            if (segAng >= 46.5 && segLen <= maxBranchSpanMm) {
+              const brR0 = Math.min(branchR, Number(tr.diameterMm || baseCheckTrunkD) * 0.45);
+              const chk = segmentClearanceCheck(grid, tr.rootX, tr.rootY, attZ, tp.neckX, tp.neckY, tp.neckZ, opts.minClearanceMm, opts.noTouchClearanceMm, brR0, 0, 1.4);
+              if (chk.ok) {
+                if (attZ > tr.hubZ) { tr.hubZ = attZ; tr.segments[0].z1 = attZ; }
+                branches.push({
+                  id: branches.length, trunkId: tr.id, tipId: tp.id,
+                  x0: tr.rootX, y0: tr.rootY, z0: attZ,
+                  x1: tp.neckX, y1: tp.neckY, z1: tp.neckZ,
+                  r0: brR0, r1: Math.min(neckR, brR0),
+                });
+                tp.trunkIds.push(tr.id);
+                recordTipOnTrunk(tr.id, tp.id);
+                bayTrunks.push(tr);
+                paired = true;
+                continue;
+              }
+            }
+          }
+          trunks.pop();
+          roots.pop();
+        }
+      }
+    }
+
     // Stamp bayId on all branches created in this bay
     for (let k = bayBranchStart; k < branches.length; k++) {
       branches[k].bayId = bay.id;
@@ -2992,7 +3090,7 @@ export function generateSupports(partMesh, userOptions = {}) {
       mb.addFrustum(sg.x0, sg.y0, sg.z0, x1, y1, z1, r0, r1, shaftSides);
       if (s > 0) mb.addJointSphere(sg.x0, sg.y0, sg.z0, r0 * 1.04);
     }
-    if (!trimmedTop) mb.addJointSphere(tr.hubX, tr.hubY, tr.hubZ, rTop * 1.08);
+    if (!trimmedTop) mb.addJointSphere(tr.hubX, tr.hubY, tr.hubZ, Math.min(rTop * 1.08, Math.max(0.1, tr.hubZ - 0.02)));
   }
 
   for (let i = 0; i < branches.length; i++) {

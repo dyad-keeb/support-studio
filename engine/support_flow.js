@@ -234,7 +234,7 @@ export function buildFlowRoutes(gross, tipTapers, options = {}) {
         for (const p of lower.pts) route.push({ p, kind: "bend" });
       } else {
         zStart = A[2];
-        route.push({ p: [tr.hubX, tr.hubY, Math.max(A[2] - o.flowOverlapMm, 0)], kind: "ext" });
+        route.push({ p: [tr.hubX, tr.hubY, Math.max(A[2] - o.flowOverlapMm, (tr.segments?.[0]?.z0 ?? 0.55))], kind: "ext" });
         route.push({ p: A, kind: "bend" });
       }
     } else {

@@ -170,10 +170,7 @@ export function gradeAndAlignTips(tips, bounds, opts = {}) {
 
   const heavyD = Number(opts.heavyTipDiameterMm ?? DEFAULT_BAY_OPTIONS.heavyTipDiameterMm);
   const mediumD = Number(opts.mediumTipDiameterMm ?? opts.tipDiameterMm ?? DEFAULT_BAY_OPTIONS.mediumTipDiameterMm);
-  const lightD = Math.min(
-    Number(opts.lightTipDiameterMm ?? DEFAULT_BAY_OPTIONS.lightTipDiameterMm),
-    Number(opts.aestheticTipDiameterMm ?? 0.30)
-  );
+  const lightD = Number(opts.lightTipDiameterMm ?? DEFAULT_BAY_OPTIONS.lightTipDiameterMm);
   const rowPitch = Math.max(2.0, Number(opts.tipSpacingMm ?? 5.5));
   const minX = bounds.minX ?? 0;
   const minY = bounds.minY ?? 0;

@@ -571,6 +571,7 @@ function reinforceOrganizedOptions(prevOpts, dominantMode, level = 1) {
 
   if (dominantMode === "rim_peel_snap" || dominantMode === "tip_tear" || dominantMode === "unsupported_island") {
     next.tipDiameterMm = Math.min(0.68, Number(((next.tipDiameterMm ?? 0.45) + 0.08).toFixed(3)));
+    next.lightTipDiameterMm = Math.min(0.56, Number(((next.lightTipDiameterMm ?? 0.30) + 0.08).toFixed(3)));
     next.mediumTipDiameterMm = Math.min(0.68, Number(((next.mediumTipDiameterMm ?? 0.45) + 0.08).toFixed(3)));
     next.heavyTipDiameterMm = Math.min(0.75, Number(((next.heavyTipDiameterMm ?? 0.58) + 0.08).toFixed(3)));
     next.criticalTipDiameterMm = Math.min(0.75, Number(((next.criticalTipDiameterMm ?? 0.48) + 0.08).toFixed(3)));
@@ -579,7 +580,24 @@ function reinforceOrganizedOptions(prevOpts, dominantMode, level = 1) {
     next.trunkDiameterMm = Math.min(2.40, Number(((next.trunkDiameterMm ?? 1.40) + 0.20).toFixed(2)));
     next.neckDiameterMm = Math.min(1.30, Number(((next.neckDiameterMm ?? 0.78) + 0.14).toFixed(2)));
     action = "Reinforced graded bay tips & pillars for " + failureModeLabel(dominantMode) + " (tip " + next.tipDiameterMm.toFixed(2) + " mm, spacing " + next.tipSpacingMm.toFixed(1) + " mm)";
-  } else if (dominantMode === "neck_bending" || dominantMode === "neck_buckle" || dominantMode === "hinge_rocking" || dominantMode === "hinge_rock" || dominantMode === "tip_deflection") {
+  } else if (dominantMode === "neck_bending" || dominantMode === "neck_buckle" || dominantMode === "tip_deflection") {
+    next.autoGradePillarDiameters = false;
+    next.neckDiameterMm = Math.min(1.35, Number(((next.neckDiameterMm ?? 0.78) + 0.16).toFixed(2)));
+    next.trunkDiameterMm = Math.min(2.40, Number(((next.trunkDiameterMm ?? 1.40) + 0.22).toFixed(2)));
+    next.braceDiameterMm = Math.min(1.20, Number(((next.braceDiameterMm ?? 0.70) + 0.15).toFixed(2)));
+    next.braceSpacingZMm = Math.max(5.5, Number(((next.braceSpacingZMm ?? 12.0) - 2.5).toFixed(2)));
+    next.tipDiameterMm = Math.min(0.68, Number(((next.tipDiameterMm ?? 0.45) + 0.07).toFixed(3)));
+    next.lightTipDiameterMm = Math.min(0.56, Number(((next.lightTipDiameterMm ?? 0.30) + 0.08).toFixed(3)));
+    next.mediumTipDiameterMm = Math.min(0.68, Number(((next.mediumTipDiameterMm ?? 0.45) + 0.07).toFixed(3)));
+    next.heavyTipDiameterMm = Math.min(0.75, Number(((next.heavyTipDiameterMm ?? 0.58) + 0.07).toFixed(3)));
+    next.tipSpacingMm = Math.max(3.8, Number(((next.tipSpacingMm ?? 5.5) * 0.88).toFixed(2)));
+    next.enableDashedBlades = true;
+    next.bladeMaxHeightMm = Math.min(22.0, Number(((next.bladeMaxHeightMm ?? 14.0) + 3.0).toFixed(1)));
+    next.bladeContactWidthMm = Math.min(0.44, Number(((next.bladeContactWidthMm ?? 0.22) + 0.08).toFixed(3)));
+    next.bladeNeckWidthMm = Math.min(0.38, Number(((next.bladeNeckWidthMm ?? 0.16) + 0.08).toFixed(3)));
+    next.bladeThicknessMm = Math.min(0.85, Number(((next.bladeThicknessMm ?? 0.55) + 0.10).toFixed(2)));
+    action = "Stiffened vertical pillars, necks, blades & X-bracing for " + failureModeLabel(dominantMode) + " (neck " + next.neckDiameterMm.toFixed(2) + " mm, braceZ " + next.braceSpacingZMm.toFixed(1) + " mm, blade " + next.bladeContactWidthMm.toFixed(2) + " mm)";
+  } else if (dominantMode === "hinge_rocking" || dominantMode === "hinge_rock") {
     next.autoGradePillarDiameters = false;
     next.neckDiameterMm = Math.min(1.35, Number(((next.neckDiameterMm ?? 0.78) + 0.16).toFixed(2)));
     next.trunkDiameterMm = Math.min(2.40, Number(((next.trunkDiameterMm ?? 1.40) + 0.22).toFixed(2)));
@@ -1314,6 +1332,51 @@ async function optimizeSingleDensity(input = {}) {
             if (isBetterCandidate(ev, bestOverall)) bestOverall = ev;
           }
         }
+      }
+    }
+    if (!bestOverall.summary.targetMet && proxyRankProb(bestOverall.summary) < 0.05) {
+      const orthoRots = [
+        { rx: 0, ry: 0, rz: 0 },
+        { rx: 180, ry: 0, rz: 0 },
+        { rx: 90, ry: 0, rz: 0 },
+        { rx: -90, ry: 0, rz: 0 },
+        { rx: 0, ry: 90, rz: 0 },
+        { rx: 0, ry: -90, rz: 0 },
+      ];
+      let orthoAdded = 0;
+      for (const rot of orthoRots) {
+        if (bestOverall.summary.targetMet) break;
+        const alreadyLifted = evaluatedCandidates.some(
+          (c) => c.pose && Number(c.pose.offsetMm?.z ?? 0) >= 5.5 && orientationDistanceDeg(c.pose.rotationDeg, rot) < 4
+        );
+        if (alreadyLifted) continue;
+        const p = cornerPlacementForOrientation(basePositions, origBounds, rot, plateBounds, "front-left", 6.0);
+        if (!p) continue;
+        p.label = "Lifted ortho " + rot.rx + "/" + rot.ry + "/" + rot.rz + " (front-left)";
+        report(47, "Stage 2b: checking lifted orthogonal pose (" + p.label + ")...", { bestPct: bestOverall?.summary?.overallPct });
+        await yieldToGc();
+        const ev = evaluatePoseWithSupports(p, baseTopoOpts, screenTrials, seed + 5300 + orthoAdded * 29, false, "peel");
+        ev.basinLabel = p.label;
+        ev.reinforceSteps = 0;
+        screened.push(ev);
+        orthoAdded++;
+        poseSearch.localEvaluated++;
+        iterations.push({
+          step: iterations.length + 1,
+          stage: "ortho_fallback",
+          basinLabel: p.label,
+          rotationDeg: p.rotationDeg,
+          overallPct: ev.summary.overallPct,
+          minZPct: ev.summary.minZPct,
+          worstZBand: ev.summary.worstZBand,
+          dominantMode: ev.summary.worstMode,
+          action: "Screened lifted orthogonal fallback pose",
+          supportVolumeMm3: Number(ev.volumeMm3.toFixed(0)),
+        });
+        if (isBetterCandidate(ev, bestOverall)) bestOverall = ev;
+      }
+      if (orthoAdded > 0) {
+        screened.sort((a, b) => (isBetterCandidate(a, b) ? -1 : isBetterCandidate(b, a) ? 1 : 0));
       }
     }
   } else {
@@ -2588,7 +2651,10 @@ async function optimizeToTargetConfidenceCore(input = {}) {
   const li = trials.findIndex((t) => t.density === "light");
   const bi = trials.findIndex((t) => t.density === "balanced");
   if (li >= 0 && bi >= 0 && trialIsHighConfidence(trials[bi], highPct) && trialIsHighConfidence(trials[li], highPct) &&
-      trials[li].overallPct >= trials[bi].overallPct - 3) best = li;
+      trials[li].overallPct >= trials[bi].overallPct - 3 &&
+      // Never downgrade to Light when it gives up confidence or gate quality versus Balanced.
+      trials[li].overallPct >= trials[bi].overallPct &&
+      gateRank(trials[li].gate) >= gateRank(trials[bi].gate)) best = li;
   if (results[best] && results[best].stage4FastProbe) {
     reverifyFullTrials(best);
   }
