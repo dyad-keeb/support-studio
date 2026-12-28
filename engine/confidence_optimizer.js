@@ -253,14 +253,18 @@ function principalFrameMatrix(pos) {
 
 function compoundTiltRotations(basePositions) {
   const F = principalFrameMatrix(basePositions);
+  const Fflip = matMul3(rotMatrixXYZ(180, 0, 0), F);
   const out = [];
   const quads = [[45, 45], [45, -45], [-45, 45], [-45, -45]];
-  for (const psi of [0, 30, 60, 90, 120, 150]) {
-    for (const [a, b] of quads) {
-      for (const yaw of [0, -20, 20]) {
-        const R = matMul3(rotMatrixXYZ(0, 0, yaw), matMul3(rotMatrixXYZ(a, b, 0), matMul3(rotMatrixXYZ(0, 0, psi), F)));
-        const e = eulerFromRotXYZ(R);
-        out.push({ rotationDeg: e, psi, a, b, yaw, label: "Compound tilt " + e.rx + "/" + e.ry + "/" + e.rz });
+  for (const flip of [0, 180]) {
+    const Fh = flip ? Fflip : F;
+    for (const psi of [0, 30, 60, 90, 120, 150]) {
+      for (const [a, b] of quads) {
+        for (const yaw of [0, -20, 20]) {
+          const R = matMul3(rotMatrixXYZ(0, 0, yaw), matMul3(rotMatrixXYZ(a, b, 0), matMul3(rotMatrixXYZ(0, 0, psi), Fh)));
+          const e = eulerFromRotXYZ(R);
+          out.push({ rotationDeg: e, flip, psi, a, b, yaw, label: "Compound tilt " + e.rx + "/" + e.ry + "/" + e.rz });
+        }
       }
     }
   }
@@ -1150,14 +1154,20 @@ async function optimizeSingleDensity(input = {}) {
   if (!seedOnly && allowOrientationChange && bestOverall && !bestOverall.summary.targetMet) {
     const stuck = nearZero(bestOverall) || screened.every((c) => nearZero(c));
     const priorSearched = Boolean(input.__priorDensitySearched);
-    const compoundBudget = stuck ? (lowMem ? 4 : (priorSearched ? 2 : 8)) : (lowMem ? 2 : (priorSearched ? 1 : 4));
+    const compoundBudget = stuck ? (lowMem ? 8 : (priorSearched ? 2 : 12)) : (lowMem ? 4 : (priorSearched ? 2 : 8));
     const localBudget = stuck ? (lowMem ? 4 : (priorSearched ? 2 : 8)) : (lowMem ? 2 : (priorSearched ? 1 : 4));
     const knownRots = () => evaluatedCandidates.map((c) => (c.pose ? c.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 }));
     const compound = compoundTiltRotations(basePositions);
     const ordered = [];
+    const psiFlipPairs = [
+      [60, 0], [120, 180], [60, 180], [120, 0],
+      [0, 0], [0, 180],
+      [30, 0], [150, 180], [30, 180], [150, 0],
+      [90, 0], [90, 180],
+    ];
     for (const yaw of [0, -20, 20]) {
-      for (const psi of [60, 0, 120, 30, 90, 150]) {
-        for (const cand of compound) if (cand.yaw === yaw && cand.psi === psi) ordered.push(cand);
+      for (const [psi, flip] of psiFlipPairs) {
+        for (const cand of compound) if (cand.yaw === yaw && cand.psi === psi && cand.flip === flip) ordered.push(cand);
       }
     }
     let added = 0;

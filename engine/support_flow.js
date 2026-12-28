@@ -983,12 +983,13 @@ export function analyzeRouteSections(rt, E = 650) {
     circularTransitionKt: ktCirc,
     transitionKtRatio: ktEll / Math.max(1e-9, ktCirc),
   };
+  const safeRatio = (a, b) => (a <= 1e-12 && b <= 1e-12 ? 1 : a / Math.max(1e-12, b));
   return {
-    vertStiffRatio: res.circ.v.dfl / Math.max(1e-12, res.ell.v.dfl),
-    latDeflRatio: res.ell.l.dfl / Math.max(1e-12, res.circ.l.dfl),
-    vertDeflRatio: res.ell.v.dfl / Math.max(1e-12, res.circ.v.dfl),
-    stressMarginRatio: res.circ.c.pk / Math.max(1e-12, res.ell.c.pk),
-    latStressRatio: res.ell.l.pk / Math.max(1e-12, res.circ.l.pk),
+    vertStiffRatio: safeRatio(res.circ.v.dfl, res.ell.v.dfl),
+    latDeflRatio: safeRatio(res.ell.l.dfl, res.circ.l.dfl),
+    vertDeflRatio: safeRatio(res.ell.v.dfl, res.circ.v.dfl),
+    stressMarginRatio: safeRatio(res.circ.c.pk, res.ell.c.pk),
+    latStressRatio: safeRatio(res.ell.l.pk, res.circ.l.pk),
     minWidthMm: minW,
     peakAspect: maxA,
     section,

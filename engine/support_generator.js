@@ -2402,14 +2402,17 @@ export function generateSupports(partMesh, userOptions = {}) {
         const px = tp.neckX, py = tp.neckY;
         const pad = opts.raftMarginMm + 0.5;
         if (px >= pb.minX + pad && px <= pb.maxX - pad && py >= pb.minY + pad && py <= pb.maxY - pad) {
-          const pinZTop = Math.max(islandMinAttachZ + 0.2, tp.neckZ - 0.15);
-          const chkPin = segmentClearanceCheck(grid, px, py, rootZ0, px, py, pinZTop, opts.minClearanceMm, opts.noTouchClearanceMm, trunkR * 0.85, 0, 0.8);
+          const pinD = autoGrade
+            ? computePillarDiameterMm(Math.max(0.1, tp.neckZ - rootZ0), opts, { loadCount: 1, hasHeavy: tp.tipGrade === "heavy" })
+            : opts.trunkDiameterMm;
+          const pinR = pinD * 0.5;
+          const pinZTop = Math.max(rootZ0 + 0.35, Math.min(tp.neckZ - 0.15, tp.z - pinR - opts.minClearanceMm - 0.15));
+          const chkPin = segmentClearanceCheck(grid, px, py, rootZ0, px, py, pinZTop, opts.minClearanceMm, opts.noTouchClearanceMm, pinR, 0, 0);
           const chkTip = segmentClearanceCheck(grid, px, py, pinZTop, tp.neckX, tp.neckY, tp.neckZ, opts.minClearanceMm, opts.noTouchClearanceMm, neckR, 0, 1.2);
           if (chkPin.ok && chkTip.ok) {
             const rootId = roots.length;
             roots.push({ id: rootId, x: px, y: py, z: 0, clusterId: bay.id, bayId: bay.id, pillarRow: -1, pillarCol: -1, isHalfPitch: false, isDirectIslandPin: true });
             const trunkId = trunks.length;
-            const pinD = Math.max(0.95, Number(opts.shortPillarDiameterMm ?? 1.20) * 0.85);
             const tr = {
               id: trunkId, rootId, clusterId: bay.id, bayId: bay.id,
               pillarRow: -1, pillarCol: -1, isHalfPitch: false, isVertical: true, isDirectIslandPin: true,
