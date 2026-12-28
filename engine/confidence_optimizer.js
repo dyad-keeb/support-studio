@@ -11,6 +11,7 @@ import { sliceMesh } from "../slicer.js";
 import { runMonteCarloSim, failureModeLabel } from "./monte_carlo.js";
 import { runPeelJob } from "../peel_worker.js";
 import { mergeCalibration, toPeelSimParams } from "./calibration_profile.js";
+import { prepareDenseMeshSolve, mapDenseMeshResultBack } from "./dense_mesh_solve.js";
 
 const DEG = Math.PI / 180;
 const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
@@ -2467,7 +2468,7 @@ function densityTrialInput(input, density) {
  * densities first. Manual modes ("light", "balanced", "heavy") and an explicit tip spacing run
  * the single solve exactly as before.
  */
-export async function optimizeToTargetConfidence(input = {}) {
+async function optimizeToTargetConfidenceCore(input = {}) {
   const mode = resolveDensityMode(input);
   if (mode !== "auto" || input.__densityTrial) {
     let single = input;
@@ -2602,4 +2603,15 @@ export async function optimizeToTargetConfidence(input = {}) {
   winner.elapsedMs = Number((now() - t0).toFixed(1));
   if (onProgress) onProgress({ pct: 100, detail: "Auto density chose " + winner.chosenDensity + "." });
   return winner;
+}
+
+/**
+ * Confidence solve. Very dense (micro-textured) meshes are solved on a simplified working copy;
+ * the contact tips are then snapped back onto the original surface.
+ */
+export async function optimizeToTargetConfidence(input = {}) {
+  const dense = prepareDenseMeshSolve(input);
+  if (!dense) return optimizeToTargetConfidenceCore(input);
+  const res = await optimizeToTargetConfidenceCore(dense.input);
+  return mapDenseMeshResultBack(res, dense);
 }
