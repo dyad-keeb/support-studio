@@ -1675,15 +1675,59 @@ export function detectBladeRuns(grid, rawOpts = {}, pointMinDistFn = null) {
     Number.isFinite(selfSupSlopeDeg) && selfSupSlopeDeg > 0 && selfSupSlopeDeg < 90 &&
     Number.isFinite(selfSupFaceNz) && selfSupFaceNz > 0
   ) {
-    return extendNearHorizontalBladeRuns(runs.filter((g) => {
+    return trimCollidingBladeEnds(extendNearHorizontalBladeRuns(runs.filter((g) => {
       if (!g.geometricEdge || !Number.isFinite(g.maxAbsFaceNz) || g.maxAbsFaceNz >= selfSupFaceNz) return true;
       const a = g[0], b = g[g.length - 1];
       const runSlopeDeg = Math.atan2(Math.abs(b.z - a.z), Math.hypot(b.x - a.x, b.y - a.y)) / DEG;
       return runSlopeDeg <= selfSupSlopeDeg;
-    }), grid, opts, pointMinDistFn);
+    }), grid, opts, pointMinDistFn), grid, opts, pointMinDistFn);
   }
 
-  return extendNearHorizontalBladeRuns(runs, grid, opts, pointMinDistFn);
+  return trimCollidingBladeEnds(extendNearHorizontalBladeRuns(runs, grid, opts, pointMinDistFn), grid, opts, pointMinDistFn);
+}
+
+
+// Trim blade run ends that sit directly above a concave part wall (e.g. an inside L-corner)
+// where dropping the vertical blade spine would slice into the lower part leg.
+function trimCollidingBladeEnds(runs, grid, opts, pointMinDistFn) {
+  if (!grid || typeof pointMinDistFn !== "function" || !Array.isArray(runs) || !runs.length) return runs;
+  const minLen = Math.max(2.0, Number(opts.bladeMinRunLengthMm ?? 5.0));
+  const out = [];
+  for (const run of runs) {
+    if (!run || run.length < 2) { out.push(run); continue; }
+    const sArr = polylineMetrics(run);
+    const L = sArr[sArr.length - 1];
+    if (L < minLen + 0.5) { out.push(run); continue; }
+    const isClear = (s) => {
+      const p = samplePolyline(run, sArr, s);
+      if (p.z < 3.5) return true; // low raft-fed run near plate
+      const d1 = pointMinDistFn(grid, p.x, p.y, p.z - 1.2, 3.0, -1);
+      const d2 = pointMinDistFn(grid, p.x, p.y, p.z - 2.0, 3.0, -1);
+      const d3 = pointMinDistFn(grid, p.x, p.y, p.z - 2.75, 3.0, -1);
+      if (d2 < 0.55 || d3 < 0.75) return false;
+      if (Number.isFinite(d1) && Number.isFinite(d3) && d3 < d1 - 0.08) return false;
+      return true;
+    };
+    const maxTrim = Math.min(6.0, L * 0.25);
+    let s0 = 0;
+    while (s0 < maxTrim && !isClear(s0)) s0 += 0.5;
+    let s1 = L;
+    while (L - s1 < maxTrim && s1 > s0 + minLen && !isClear(s1)) s1 -= 0.5;
+    if (s0 === 0 && s1 === L) { out.push(run); continue; }
+    if (s1 - s0 < minLen) continue;
+    const trimmed = [];
+    trimmed.push(samplePolyline(run, sArr, s0));
+    for (let i = 0; i < run.length; i++) {
+      if (sArr[i] > s0 + 0.05 && sArr[i] < s1 - 0.05) trimmed.push(run[i]);
+    }
+    trimmed.push(samplePolyline(run, sArr, s1));
+    if (run.geometricEdge) trimmed.geometricEdge = true;
+    if (run.maxAbsFaceNz !== undefined) trimmed.maxAbsFaceNz = run.maxAbsFaceNz;
+    if (run.overrunExtended) trimmed.overrunExtended = run.overrunExtended;
+    if (run.nearHorizontalOverrun) trimmed.nearHorizontalOverrun = run.nearHorizontalOverrun;
+    out.push(trimmed);
+  }
+  return out;
 }
 
 // Build notched blade descriptor + feed anchor plan for a single contour run.
@@ -2024,6 +2068,68 @@ export function planNotchedBladeRun(runPts, rawOpts = {}, runId = 0, raftZTop = 
     if (crackStarterEnds.some((w) => h.s > w.sStart - 0.4 && h.s < w.sEnd + 0.4)) continue;
     crackStopNotches.push({ s: h.s, r: h.radiusMm, centerDropMm: dDrop, role: "curve_corner" });
   }
+  // Crack-stop positions are distances along the contact edge (3D arc), not horizontal
+  // arc length, so a sloped edge does not stretch the flank spacing. A low-side stop that
+  // would land on a near-horizontal overrun (outside the part) moves onto the part, the
+  // same edge distance inside the low contact end.
+  {
+    const arc = [0];
+    for (let i = 1; i < runPts.length; i++) {
+      arc.push(arc[i - 1] + Math.hypot(runPts[i].x - runPts[i - 1].x, runPts[i].y - runPts[i - 1].y, runPts[i].z - runPts[i - 1].z));
+    }
+    const sToArc = (s) => {
+      const q = Math.max(0, Math.min(lengthMm, s));
+      let i = 0;
+      while (i < sArr.length - 2 && sArr[i + 1] < q) i++;
+      const ds = sArr[i + 1] - sArr[i];
+      const f = ds > 1e-9 ? (q - sArr[i]) / ds : 0;
+      return arc[i] + (arc[i + 1] - arc[i]) * f;
+    };
+    const arcToS = (a) => {
+      const q = Math.max(0, Math.min(arc[arc.length - 1], a));
+      let i = 0;
+      while (i < arc.length - 2 && arc[i + 1] < q) i++;
+      const da = arc[i + 1] - arc[i];
+      const f = da > 1e-9 ? (q - arc[i]) / da : 0;
+      return sArr[i] + (sArr[i + 1] - sArr[i]) * f;
+    };
+    const ov = runPts.nearHorizontalOverrun || null;
+    const ovStart = ov ? Math.max(0, Number(ov.startMm) || 0) : 0;
+    const ovEnd = ov ? Math.max(0, Number(ov.endMm) || 0) : 0;
+    const arcTotal = arc[arc.length - 1];
+    if (bothEndsHigh && interiorLowS !== null) {
+      const flank = Math.max(dR + 0.3, Number(opts.bladeCornerCrackStopFlankMm ?? 0.58));
+      const aLow = sToArc(interiorLowS);
+      for (const n of crackStopNotches) {
+        if (n.role !== "corner_flank") continue;
+        const sgn = n.s < interiorLowS ? -1 : 1;
+        const sn = arcToS(aLow + sgn * flank);
+        if (sn > dR + 0.3 && sn < lengthMm - dR - 0.3) n.s = Number(sn.toFixed(3));
+      }
+    }
+    for (const n of crackStopNotches) {
+      if (n.role !== "low_z_anchor") continue;
+      const lowAtStart = lowEndIndex === 0;
+      const ovLow = lowAtStart ? ovStart : ovEnd;
+      if (ovLow < 0.3) continue;
+      const contactEndArc = lowAtStart ? ovLow : arcTotal - ovLow;
+      const inset = lowAtStart ? sToArc(n.s) : arcTotal - sToArc(n.s);
+      const wantArc = lowAtStart ? contactEndArc + Math.max(inset, dR + 0.45) : contactEndArc - Math.max(inset, dR + 0.45);
+      const sn = arcToS(wantArc);
+      if (sn > dR + 0.3 && sn < lengthMm - dR - 0.3) {
+        n.s = Number(sn.toFixed(3));
+        n.movedOffOverrunMm = Number(ovLow.toFixed(2));
+      }
+    }
+    // Drop a curve stop that now sits on an overrun, or inside a starter wedge.
+    for (let i = crackStopNotches.length - 1; i >= 0; i--) {
+      const n = crackStopNotches[i];
+      if (n.role !== "curve_corner") continue;
+      const a = sToArc(n.s);
+      if ((ovStart > 0.3 && a < ovStart + dR) || (ovEnd > 0.3 && a > arcTotal - ovEnd - dR)) crackStopNotches.splice(i, 1);
+    }
+  }
+
   crackStopNotches.sort((a, b) => a.s - b.s);
   crackStopHole.count = crackStopNotches.length;
   crackStopHole.shape = "D_open_on_contact_plane";
@@ -2205,7 +2311,7 @@ export function planContinuousBladeFeatures(blade, rawOpts = {}) {
 
 // Emit watertight outward-oriented mesh geometry for a planned notched blade with a
 // continuous unbroken contact crest and fracture neck (B5 continuous blade).
-export function emitNotchedBladeMesh(mb, blade) {
+export function emitNotchedBladeMesh(mb, blade, grid = null, pointMinDistFn = null) {
   if (!blade || !blade.spineSamples || blade.spineSamples.length < 2) return;
   const twHalf = blade.thicknessMm * 0.5;
   const cwHalf = blade.contactWidthMm * 0.5;
@@ -2392,9 +2498,17 @@ export function emitNotchedBladeMesh(mb, blade) {
       const qA = prof(pad.a), qB = prof(pad.b);
       const riseA = Math.max(0.05, qA.zStripBot + 0.10 - qA.fr.zBot);
       const riseB = Math.max(0.05, qB.zStripBot + 0.10 - qB.fr.zBot);
+      // Solve |sTop - s0| = zStripBot(sTop) + 0.10 - zBot(s0) along the sloped strip so each
+      // V-notch flank stays at 45 deg from vertical AND never protrudes above the sloped edge.
+      const qA2 = prof(Math.min(pad.b, pad.a + 0.25));
+      const mA = (qA2.fr.s > qA.fr.s + 1e-4) ? ((qA2.zStripBot - qA.zStripBot) / (qA2.fr.s - qA.fr.s)) : 0;
+      const qB2 = prof(Math.max(pad.a, pad.b - 0.25));
+      const mB = (qB.fr.s > qB2.fr.s + 1e-4) ? ((qB.zStripBot - qB2.zStripBot) / (qB.fr.s - qB2.fr.s)) : 0;
+      const shiftA = riseA / Math.max(0.25, 1.0 - mA);
+      const shiftB = riseB / Math.max(0.25, 1.0 + mB);
       const maxShift = (pad.b - pad.a) * 0.45;
-      const sTopMin = pad.slopeA ? pad.a + Math.min(riseA, maxShift) : pad.a;
-      const sTopMax = pad.slopeB ? pad.b - Math.min(riseB, maxShift) : pad.b;
+      const sTopMin = pad.slopeA ? pad.a + Math.min(shiftA, maxShift) : pad.a;
+      const sTopMax = pad.slopeB ? pad.b - Math.min(shiftB, maxShift) : pad.b;
       // Keep only interior stations strictly inside (sTopMin, sTopMax) so top-edge s is strictly
       // monotonic and never folds backward into a bowtie/inverted triangle at a 45 deg V-notch.
       const sts = [pad.a];
@@ -2406,8 +2520,9 @@ export function emitNotchedBladeMesh(mb, blade) {
       for (let k = 0; k < sts.length; k++) {
         const s = sts[k];
         const q = prof(s);
-        const zT = q.zStripBot + 0.10;
         const sTop = k === 0 ? sTopMin : (k === sts.length - 1 ? sTopMax : s);
+        const qTop = sTop === s ? q : prof(sTop);
+        const zT = qTop.zStripBot + 0.10;
         secs.push([
           PT(s, swHalf, q.fr.zBot, -1), PT(s, swHalf, q.fr.zBot, +1),
           PT(sTop, swHalf, zT, +1), PT(sTop, swHalf, zT, -1),
@@ -2501,7 +2616,16 @@ export function emitNotchedBladeMesh(mb, blade) {
         const ds = Math.abs(s - f.s);
         const w = ds <= 0.7 ? 1 : Math.max(0, 1 - (ds - 0.7) / span);
         const topZ = fr.zBot + 0.18;
-        const bz = topZ - 0.12 - (topZ - 0.12 - f.zLow) * w;
+        let bz = topZ - 0.12 - (topZ - 0.12 - f.zLow) * w;
+        if (grid && typeof pointMinDistFn === "function") {
+          const minWebClear = halfW + 0.45;
+          while (bz < topZ - 0.15) {
+            const dBot = pointMinDistFn(grid, fr.x, fr.y, bz, minWebClear + 0.4, -1);
+            const dMid = pointMinDistFn(grid, fr.x, fr.y, 0.5 * (bz + topZ), minWebClear + 0.4, -1);
+            if (dBot >= minWebClear && dMid >= minWebClear) break;
+            bz += 0.35;
+          }
+        }
         secs.push([
           P(fr, halfW, topZ, -1), P(fr, halfW, topZ, +1),
           P(fr, halfW, Math.min(topZ - 0.1, bz), +1), P(fr, halfW, Math.min(topZ - 0.1, bz), -1),
@@ -2529,7 +2653,17 @@ export function emitNotchedBladeMesh(mb, blade) {
             [x + fr.nx * hw, y + fr.ny * hw, z],
           ]);
         }
-        pushWatertightLoft4(mb, tie);
+        let tieClear = true;
+        if (grid && typeof pointMinDistFn === "function") {
+          for (let k = 0; k <= nT; k++) {
+            const t = k / nT;
+            const tx = fr.x + (f.low.x - fr.x) * t;
+            const ty = fr.y + (f.low.y - fr.y) * t;
+            const tz = Math.min(zA, zB) - 0.08 + 0.45;
+            if (pointMinDistFn(grid, tx, ty, tz, 1.2, -1) < 0.70) { tieClear = false; break; }
+          }
+        }
+        if (tieClear) pushWatertightLoft4(mb, tie);
       }
     }
     if (stations.length) blade.raisedUnderside = true;
@@ -3590,6 +3724,14 @@ export function dropUnlinkedGeometricBlades({ blades, trunks, roots, branches })
       if (maxAtt === undefined || z > maxAtt) maxAtt = z;
     }
     if (maxAtt !== undefined && tr.hubZ !== undefined && maxAtt < tr.hubZ - 0.1) __trimTrunkToZ(tr, maxAtt);
+    // Reassign bayId/bladeId if this trunk's original blade was dropped so it stays in an active bracing bay.
+    if (tr.bladeId !== undefined && badIds.has(tr.bladeId)) {
+      const activeBr = branches.find((br) => br.trunkId === tr.id && br.bayId !== undefined);
+      if (activeBr) {
+        tr.bayId = activeBr.bayId;
+        if (activeBr.bladeId !== undefined) tr.bladeId = activeBr.bladeId;
+      }
+    }
   }
   return bad.length;
 }

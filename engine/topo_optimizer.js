@@ -1423,7 +1423,7 @@ export function optimizeSupports(partMesh, userOptions = {}) {
   }
 
   for (let i = 0; i < blades.length; i++) {
-    emitNotchedBladeMesh(mb, blades[i]);
+    emitNotchedBladeMesh(mb, blades[i], grid, pointMinDistToGrid);
   }
 
   for (let i = 0; i < braces.length; i++) {

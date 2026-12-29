@@ -582,7 +582,10 @@ const ICO_FACES = new Uint8Array([
   4,9,5,   2,4,11, 6,2,10, 8,6,7,   9,8,1,
 ]);
 
-// ------------------------------------------------------------------ Spatial Hash Grid (CSR Typed Arrays)
+// ------------------------------------------------------------------ Spatial Hash Grid (Two-Level AABB CSR)
+// Triangles are binned into every cell overlapped by their AABB so large flat CAD faces
+// are never missed by small-radius queries. Triangles whose AABB spans many fine cells go
+// into a coarser 5x grid (and any extraordinarily huge triangles into a tiny fallback list).
 export function buildPartSpatialGrid(positions, tags, cellSizeMm = 3.0) {
   const nTris = Math.floor(positions.length / 9);
   let minX = Infinity, maxX = -Infinity;
@@ -595,6 +598,7 @@ export function buildPartSpatialGrid(positions, tags, cellSizeMm = 3.0) {
     if (y < minY) minY = y; if (y > maxY) maxY = y;
     if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
   }
+  if (!Number.isFinite(minX)) { minX = maxX = minY = maxY = minZ = maxZ = 0; }
 
   const invCell = 1 / cellSizeMm;
   const nx = Math.max(1, Math.min(256, Math.ceil((maxX - minX) * invCell) + 1));
@@ -603,9 +607,26 @@ export function buildPartSpatialGrid(positions, tags, cellSizeMm = 3.0) {
   const nCells = nx * ny * nz;
   const counts = new Int32Array(nCells);
 
-  const triCell = new Int32Array(nTris);
+  const coarseCellSize = cellSizeMm * 5.0;
+  const invCoarse = 1 / coarseCellSize;
+  const cnx = Math.max(1, Math.min(64, Math.ceil((maxX - minX) * invCoarse) + 1));
+  const cny = Math.max(1, Math.min(64, Math.ceil((maxY - minY) * invCoarse) + 1));
+  const cnz = Math.max(1, Math.min(64, Math.ceil((maxZ - minZ) * invCoarse) + 1));
+  const nCoarseCells = cnx * cny * cnz;
+  const coarseCounts = new Int32Array(nCoarseCells);
+
   const centroids = new Float32Array(nTris * 3);
   const triRadius = new Float32Array(nTris);
+  // Tier per triangle: 0 = fine grid, 1 = coarse grid, 2 = huge fallback list
+  const triTier = new Uint8Array(nTris);
+  const triBox = new Int32Array(nTris * 6);
+  const hugeList = [];
+
+  const MAX_FINE_CELLS = 27;
+  const MAX_COARSE_CELLS = 64;
+
+  let totalFineEntries = 0;
+  let totalCoarseEntries = 0;
 
   for (let t = 0; t < nTris; t++) {
     const b = t * 9;
@@ -623,31 +644,114 @@ export function buildPartSpatialGrid(positions, tags, cellSizeMm = 3.0) {
     const r2 = Math.hypot(cx - mx, cy - my, cz - mz);
     triRadius[t] = r0 > r1 ? (r0 > r2 ? r0 : r2) : (r1 > r2 ? r1 : r2);
 
-    let ix = Math.floor((mx - minX) * invCell); if (ix < 0) ix = 0; else if (ix >= nx) ix = nx - 1;
-    let iy = Math.floor((my - minY) * invCell); if (iy < 0) iy = 0; else if (iy >= ny) iy = ny - 1;
-    let iz = Math.floor((mz - minZ) * invCell); if (iz < 0) iz = 0; else if (iz >= nz) iz = nz - 1;
-    const cell = (iz * ny + iy) * nx + ix;
-    triCell[t] = cell;
-    counts[cell]++;
+    const tx0 = ax < bx ? (ax < cx ? ax : cx) : (bx < cx ? bx : cx);
+    const tx1 = ax > bx ? (ax > cx ? ax : cx) : (bx > cx ? bx : cx);
+    const ty0 = ay < by ? (ay < cy ? ay : cy) : (by < cy ? by : cy);
+    const ty1 = ay > by ? (ay > cy ? ay : cy) : (by > cy ? by : cy);
+    const tz0 = az < bz ? (az < cz ? az : cz) : (bz < cz ? bz : cz);
+    const tz1 = az > bz ? (az > cz ? az : cz) : (bz > cz ? bz : cz);
+
+    let ix0 = Math.floor((tx0 - minX) * invCell); if (ix0 < 0) ix0 = 0; else if (ix0 >= nx) ix0 = nx - 1;
+    let ix1 = Math.floor((tx1 - minX) * invCell); if (ix1 < 0) ix1 = 0; else if (ix1 >= nx) ix1 = nx - 1;
+    let iy0 = Math.floor((ty0 - minY) * invCell); if (iy0 < 0) iy0 = 0; else if (iy0 >= ny) iy0 = ny - 1;
+    let iy1 = Math.floor((ty1 - minY) * invCell); if (iy1 < 0) iy1 = 0; else if (iy1 >= ny) iy1 = ny - 1;
+    let iz0 = Math.floor((tz0 - minZ) * invCell); if (iz0 < 0) iz0 = 0; else if (iz0 >= nz) iz0 = nz - 1;
+    let iz1 = Math.floor((tz1 - minZ) * invCell); if (iz1 < 0) iz1 = 0; else if (iz1 >= nz) iz1 = nz - 1;
+
+    const nFine = (ix1 - ix0 + 1) * (iy1 - iy0 + 1) * (iz1 - iz0 + 1);
+    if (nFine <= MAX_FINE_CELLS) {
+      triTier[t] = 0;
+      const tb = t * 6;
+      triBox[tb] = ix0; triBox[tb + 1] = ix1;
+      triBox[tb + 2] = iy0; triBox[tb + 3] = iy1;
+      triBox[tb + 4] = iz0; triBox[tb + 5] = iz1;
+      totalFineEntries += nFine;
+      for (let iz = iz0; iz <= iz1; iz++) {
+        const zOff = iz * ny;
+        for (let iy = iy0; iy <= iy1; iy++) {
+          const yOff = (zOff + iy) * nx;
+          for (let ix = ix0; ix <= ix1; ix++) counts[yOff + ix]++;
+        }
+      }
+      continue;
+    }
+
+    let cix0 = Math.floor((tx0 - minX) * invCoarse); if (cix0 < 0) cix0 = 0; else if (cix0 >= cnx) cix0 = cnx - 1;
+    let cix1 = Math.floor((tx1 - minX) * invCoarse); if (cix1 < 0) cix1 = 0; else if (cix1 >= cnx) cix1 = cnx - 1;
+    let ciy0 = Math.floor((ty0 - minY) * invCoarse); if (ciy0 < 0) ciy0 = 0; else if (ciy0 >= cny) ciy0 = cny - 1;
+    let ciy1 = Math.floor((ty1 - minY) * invCoarse); if (ciy1 < 0) ciy1 = 0; else if (ciy1 >= cny) ciy1 = cny - 1;
+    let ciz0 = Math.floor((tz0 - minZ) * invCoarse); if (ciz0 < 0) ciz0 = 0; else if (ciz0 >= cnz) ciz0 = cnz - 1;
+    let ciz1 = Math.floor((tz1 - minZ) * invCoarse); if (ciz1 < 0) ciz1 = 0; else if (ciz1 >= cnz) ciz1 = cnz - 1;
+
+    const nCoarse = (cix1 - cix0 + 1) * (ciy1 - ciy0 + 1) * (ciz1 - ciz0 + 1);
+    if (nCoarse <= MAX_COARSE_CELLS) {
+      triTier[t] = 1;
+      const tb = t * 6;
+      triBox[tb] = cix0; triBox[tb + 1] = cix1;
+      triBox[tb + 2] = ciy0; triBox[tb + 3] = ciy1;
+      triBox[tb + 4] = ciz0; triBox[tb + 5] = ciz1;
+      totalCoarseEntries += nCoarse;
+      for (let iz = ciz0; iz <= ciz1; iz++) {
+        const zOff = iz * cny;
+        for (let iy = ciy0; iy <= ciy1; iy++) {
+          const yOff = (zOff + iy) * cnx;
+          for (let ix = cix0; ix <= cix1; ix++) coarseCounts[yOff + ix]++;
+        }
+      }
+    } else {
+      triTier[t] = 2;
+      hugeList.push(t);
+    }
   }
 
   const offsets = new Int32Array(nCells + 1);
   for (let c = 0; c < nCells; c++) offsets[c + 1] = offsets[c] + counts[c];
-  const indices = new Int32Array(nTris);
+  const indices = new Int32Array(totalFineEntries);
   const cursor = offsets.slice(0, nCells);
+
+  const coarseOffsets = new Int32Array(nCoarseCells + 1);
+  for (let c = 0; c < nCoarseCells; c++) coarseOffsets[c + 1] = coarseOffsets[c] + coarseCounts[c];
+  const coarseIndices = new Int32Array(totalCoarseEntries);
+  const coarseCursor = coarseOffsets.slice(0, nCoarseCells);
+
   for (let t = 0; t < nTris; t++) {
-    const cell = triCell[t];
-    indices[cursor[cell]++] = t;
+    const tier = triTier[t];
+    if (tier === 0) {
+      const tb = t * 6;
+      const ix0 = triBox[tb], ix1 = triBox[tb + 1];
+      const iy0 = triBox[tb + 2], iy1 = triBox[tb + 3];
+      const iz0 = triBox[tb + 4], iz1 = triBox[tb + 5];
+      for (let iz = iz0; iz <= iz1; iz++) {
+        const zOff = iz * ny;
+        for (let iy = iy0; iy <= iy1; iy++) {
+          const yOff = (zOff + iy) * nx;
+          for (let ix = ix0; ix <= ix1; ix++) {
+            const cell = yOff + ix;
+            indices[cursor[cell]++] = t;
+          }
+        }
+      }
+    } else if (tier === 1) {
+      const tb = t * 6;
+      const ix0 = triBox[tb], ix1 = triBox[tb + 1];
+      const iy0 = triBox[tb + 2], iy1 = triBox[tb + 3];
+      const iz0 = triBox[tb + 4], iz1 = triBox[tb + 5];
+      for (let iz = iz0; iz <= iz1; iz++) {
+        const zOff = iz * cny;
+        for (let iy = iy0; iy <= iy1; iy++) {
+          const yOff = (zOff + iy) * cnx;
+          for (let ix = ix0; ix <= ix1; ix++) {
+            const cell = yOff + ix;
+            coarseIndices[coarseCursor[cell]++] = t;
+          }
+        }
+      }
+    }
   }
 
-  const cellMaxRadius = new Float32Array(nCells);
-  for (let t = 0; t < nTris; t++) {
-    const cell = triCell[t];
-    if (triRadius[t] > cellMaxRadius[cell]) cellMaxRadius[cell] = triRadius[t];
-  }
+  const hugeTris = new Int32Array(hugeList);
 
   return {
-    cellMaxRadius,
     positions,
     tags: tags || null,
     nTris,
@@ -657,6 +761,13 @@ export function buildPartSpatialGrid(positions, tags, cellSizeMm = 3.0) {
     nx, ny, nz,
     offsets,
     indices,
+    coarseCellSize,
+    invCoarse,
+    cnx, cny, cnz,
+    coarseOffsets,
+    coarseIndices,
+    hasCoarse: totalCoarseEntries > 0,
+    hugeTris,
     centroids,
     triRadius,
   };
@@ -728,22 +839,21 @@ export function pointMinDistToGrid(grid, px, py, pz, searchRadiusMm, onlyTag = -
     return Infinity;
   }
 
-  const inv = grid.invCell;
-  const rPad = searchRadiusMm + grid.cellSizeMm * 0.6;
-  let ix0 = Math.floor((px - rPad - minX) * inv); if (ix0 < 0) ix0 = 0;
-  let ix1 = Math.floor((px + rPad - minX) * inv); if (ix1 >= grid.nx) ix1 = grid.nx - 1;
-  let iy0 = Math.floor((py - rPad - minY) * inv); if (iy0 < 0) iy0 = 0;
-  let iy1 = Math.floor((py + rPad - minY) * inv); if (iy1 >= grid.ny) iy1 = grid.ny - 1;
-  let iz0 = Math.floor((pz - rPad - minZ) * inv); if (iz0 < 0) iz0 = 0;
-  let iz1 = Math.floor((pz + rPad - minZ) * inv); if (iz1 >= grid.nz) iz1 = grid.nz - 1;
-
   const earlyExitSafe = earlyExitDist > 1e-9 ? earlyExitDist - 1e-9 : -1;
   const earlyExitSq = earlyExitSafe > 0 ? earlyExitSafe * earlyExitSafe : -1;
   const initR = earlyExitDist > 1e-9 ? Math.min(searchRadiusMm, earlyExitDist + 1e-4) : searchRadiusMm;
   let bestSq = initR * initR;
   let bestLen = initR;
-  const { offsets, indices, centroids, triRadius, positions, tags, nx, ny, cellMaxRadius } = grid;
-  const cellSize = grid.cellSizeMm;
+  const { offsets, indices, centroids, triRadius, positions, tags, nx, ny, nz, invCell } = grid;
+
+  // 1. Fine AABB-binned grid: every fine triangle whose closest point is within searchRadiusMm
+  // overlaps at least one cell in [px - searchRadiusMm, px + searchRadiusMm].
+  let ix0 = Math.floor((px - searchRadiusMm - minX) * invCell); if (ix0 < 0) ix0 = 0;
+  let ix1 = Math.floor((px + searchRadiusMm - minX) * invCell); if (ix1 >= nx) ix1 = nx - 1;
+  let iy0 = Math.floor((py - searchRadiusMm - minY) * invCell); if (iy0 < 0) iy0 = 0;
+  let iy1 = Math.floor((py + searchRadiusMm - minY) * invCell); if (iy1 >= ny) iy1 = ny - 1;
+  let iz0 = Math.floor((pz - searchRadiusMm - minZ) * invCell); if (iz0 < 0) iz0 = 0;
+  let iz1 = Math.floor((pz + searchRadiusMm - minZ) * invCell); if (iz1 >= nz) iz1 = nz - 1;
 
   for (let iz = iz0; iz <= iz1; iz++) {
     const zOff = iz * ny;
@@ -752,15 +862,6 @@ export function pointMinDistToGrid(grid, px, py, pz, searchRadiusMm, onlyTag = -
       for (let ix = ix0; ix <= ix1; ix++) {
         const cell = yOff + ix;
         const start = offsets[cell], end = offsets[cell + 1];
-        if (cellMaxRadius && start < end) {
-          // Closest possible point of any triangle whose centroid is binned in this cell.
-          const cx0 = minX + ix * cellSize, cy0 = minY + iy * cellSize, cz0 = minZ + iz * cellSize;
-          const ddx = px < cx0 ? cx0 - px : (px > cx0 + cellSize ? px - (cx0 + cellSize) : 0);
-          const ddy = py < cy0 ? cy0 - py : (py > cy0 + cellSize ? py - (cy0 + cellSize) : 0);
-          const ddz = pz < cz0 ? cz0 - pz : (pz > cz0 + cellSize ? pz - (cz0 + cellSize) : 0);
-          const bnd = bestLen + cellMaxRadius[cell];
-          if (ddx * ddx + ddy * ddy + ddz * ddz >= bnd * bnd) continue;
-        }
         for (let k = start; k < end; k++) {
           const t = indices[k];
           if (onlyTag >= 0 && (!tags || tags[t] !== onlyTag)) continue;
@@ -779,6 +880,64 @@ export function pointMinDistToGrid(grid, px, py, pz, searchRadiusMm, onlyTag = -
       }
     }
   }
+
+  // 2. Coarse AABB-binned grid for large triangles
+  if (grid.hasCoarse) {
+    const { coarseOffsets, coarseIndices, cnx, cny, cnz, invCoarse } = grid;
+    let cix0 = Math.floor((px - bestLen - minX) * invCoarse); if (cix0 < 0) cix0 = 0;
+    let cix1 = Math.floor((px + bestLen - minX) * invCoarse); if (cix1 >= cnx) cix1 = cnx - 1;
+    let ciy0 = Math.floor((py - bestLen - minY) * invCoarse); if (ciy0 < 0) ciy0 = 0;
+    let ciy1 = Math.floor((py + bestLen - minY) * invCoarse); if (ciy1 >= cny) ciy1 = cny - 1;
+    let ciz0 = Math.floor((pz - bestLen - minZ) * invCoarse); if (ciz0 < 0) ciz0 = 0;
+    let ciz1 = Math.floor((pz + bestLen - minZ) * invCoarse); if (ciz1 >= cnz) ciz1 = cnz - 1;
+
+    for (let iz = ciz0; iz <= ciz1; iz++) {
+      const zOff = iz * cny;
+      for (let iy = ciy0; iy <= ciy1; iy++) {
+        const yOff = (zOff + iy) * cnx;
+        for (let ix = cix0; ix <= cix1; ix++) {
+          const cell = yOff + ix;
+          const start = coarseOffsets[cell], end = coarseOffsets[cell + 1];
+          for (let k = start; k < end; k++) {
+            const t = coarseIndices[k];
+            if (onlyTag >= 0 && (!tags || tags[t] !== onlyTag)) continue;
+            const dx = px - centroids[t * 3];
+            const dy = py - centroids[t * 3 + 1];
+            const dz = pz - centroids[t * 3 + 2];
+            const bound = bestLen + triRadius[t];
+            if (dx * dx + dy * dy + dz * dz > bound * bound) continue;
+            const dSq = pointToTriDistSq(px, py, pz, positions, t);
+            if (dSq < bestSq) {
+              if (earlyExitSq > 0 && dSq < earlyExitSq) return Math.sqrt(dSq);
+              bestSq = dSq;
+              bestLen = Math.sqrt(dSq);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Huge triangle fallback (triangles spanning > 64 coarse cells)
+  const hugeTris = grid.hugeTris;
+  if (hugeTris && hugeTris.length > 0) {
+    for (let k = 0; k < hugeTris.length; k++) {
+      const t = hugeTris[k];
+      if (onlyTag >= 0 && (!tags || tags[t] !== onlyTag)) continue;
+      const dx = px - centroids[t * 3];
+      const dy = py - centroids[t * 3 + 1];
+      const dz = pz - centroids[t * 3 + 2];
+      const bound = bestLen + triRadius[t];
+      if (dx * dx + dy * dy + dz * dz > bound * bound) continue;
+      const dSq = pointToTriDistSq(px, py, pz, positions, t);
+      if (dSq < bestSq) {
+        if (earlyExitSq > 0 && dSq < earlyExitSq) return Math.sqrt(dSq);
+        bestSq = dSq;
+        bestLen = Math.sqrt(dSq);
+      }
+    }
+  }
+
   return bestSq < searchRadiusMm * searchRadiusMm ? Math.sqrt(bestSq) : Infinity;
 }
 
@@ -791,7 +950,7 @@ export function segmentClearanceCheck(grid, x0, y0, z0, x1, y1, z1, minClearMm, 
   const tEnd = Math.max(0, 1 - excludeEndMm / len);
   if (tEnd <= tStart) return { ok: true, minDist: Infinity, noTouchDist: Infinity };
 
-  const stepMm = 1.8;
+  const stepMm = 0.9;
   const steps = Math.max(2, Math.ceil(((tEnd - tStart) * len) / stepMm));
   const searchR = Math.max(minClearMm, noTouchClearMm) + radiusMm + 0.5;
   let worstDist = Infinity;
@@ -3340,7 +3499,7 @@ export function generateSupports(partMesh, userOptions = {}) {
     if (bl && bl.feedMode === "tree" && !bl.undersideButtress) {
       bl.feedBranches = branches.filter((br) => br && br.bladeId === bl.id && (br.kind === "blade_feed" || br.bladeId !== undefined));
     }
-    emitNotchedBladeMesh(mb, bl);
+    emitNotchedBladeMesh(mb, bl, grid, pointMinDistToGrid);
   }
 
   for (let i = 0; i < braces.length; i++) {
@@ -3695,6 +3854,8 @@ function closeResidualIslands(partPositions, supportPositions, grid, tags, opts,
         report.partIslands++;
         if (isProtected(x, y, z)) { report.skippedProtected++; continue; }
         const neckZ = Math.max(raftTop + 0.3, z - 2.2);
+        // Verify the vertical tip neck from neckZ up to just below the island does not pierce a solid floor.
+        const neckClear = (z - neckZ <= 0.45) || segmentClearanceCheck(grid, x, y, neckZ, x, y, z - 0.35, 0.05, noTouchClear, tipR * 0.8, 0, 0.15).ok;
         // Branch to existing scaffold
         const cands = [];
         for (const s of skeleton) {
@@ -3713,7 +3874,7 @@ function closeResidualIslands(partPositions, supportPositions, grid, tags, opts,
         }
         if (neckZ - raftTop > 0.3) cands.push({ ax: x, ay: y, az: raftTop, len: neckZ - raftTop, pin: true });
         cands.sort((a, b) => a.len - b.len);
-        for (const cd of cands) {
+        for (const cd of (neckClear ? cands : [])) {
           const r = cd.pin ? 0.5 : branchR;
           const chk = segmentClearanceCheck(grid, cd.ax, cd.ay, cd.az, x, y, neckZ, minClear, noTouchClear, r, 0.3, 0.2);
           if (!chk.ok) continue;
@@ -3724,7 +3885,7 @@ function closeResidualIslands(partPositions, supportPositions, grid, tags, opts,
           break;
         }
         // Offset pin beside the island when the column straight below is blocked
-        if (!done) {
+        if (!done && neckClear) {
           for (let rad = 0.8; rad <= 6.0 && !done; rad += 0.4) {
             for (let ai = 0; ai < 24 && !done; ai++) {
               const th = (ai * Math.PI) / 12;
@@ -3748,7 +3909,7 @@ function closeResidualIslands(partPositions, supportPositions, grid, tags, opts,
         const below = highestSurfaceBelow(positions, x, y, z, 0.08);
         if (Number.isFinite(below) && z - below < 12) {
           const chk = segmentClearanceCheck(grid, x, y, below, x, y, z, 0.1, 0.1, 0.2, 0.05, 0.05, true);
-          if (chk.ok || chk.minDist > -0.05) {
+          if (chk.ok) {
             mb.addFrustum(x, y, below - 0.05, x, y, z + 0.05, 0.22, 0.22, 8);
             report.closedByLink++;
             done = true;
@@ -3773,7 +3934,8 @@ function closeResidualIslands(partPositions, supportPositions, grid, tags, opts,
           const len = Math.hypot(lat, dz);
           if (!best || len < best.len) {
             const r = 0.18;
-            const chk = segmentClearanceCheck(grid, ax, ay, az, x, y, z + 0.02, 0.05, 0.05, r, 0.1, 0.6);
+            const endExcl = isPart ? 0.25 : 0.05;
+            const chk = segmentClearanceCheck(grid, ax, ay, az, x, y, z + 0.02, 0.08, 0.08, r, 0.1, endExcl);
             if (chk.ok) best = { ax, ay, az, len };
           }
         }
@@ -3801,17 +3963,18 @@ function closeResidualIslands(partPositions, supportPositions, grid, tags, opts,
           if (lat > 0.25 && span < lat) return false; // keep >= 45 deg
           if (isProtected(fx, fy, floorZ)) return false;
           const len = Math.hypot(lat, span);
-          const excl = Math.min(0.85, len * 0.25);
-          const chk = segmentClearanceCheck(grid, fx, fy, floorZ, x, y, z, 0.12, noTouchClear, strutR, excl, excl);
+          const localR = span < 2.5 ? tipR : strutR;
+          const excl = Math.min(0.85, len * (span < 2.5 ? 0.35 : 0.25));
+          const chk = segmentClearanceCheck(grid, fx, fy, floorZ, x, y, z, 0.12, noTouchClear, localR, excl, excl);
           if (!chk.ok) return false;
           const taper = Math.min(0.8, Math.max(0.2, len * 0.25));
           const uLo = taper / len;
           const uHi = 1 - taper / len;
           const xLo = fx + (x - fx) * uLo, yLo = fy + (y - fy) * uLo, zLo = floorZ + span * uLo;
           const xHi = fx + (x - fx) * uHi, yHi = fy + (y - fy) * uHi, zHi = floorZ + span * uHi;
-          mb.addFrustum(fx, fy, floorZ - 0.05, xLo, yLo, zLo, tipR, strutR, 8);
-          if (uHi > uLo + 0.02) mb.addFrustum(xLo, yLo, zLo, xHi, yHi, zHi, strutR, strutR, 8);
-          mb.addFrustum(uHi > uLo ? xHi : xLo, uHi > uLo ? yHi : yLo, uHi > uLo ? zHi : zLo, x, y, z + 0.05, strutR, tipR, 8);
+          mb.addFrustum(fx, fy, floorZ - 0.05, xLo, yLo, zLo, tipR, localR, 8);
+          if (uHi > uLo + 0.02) mb.addFrustum(xLo, yLo, zLo, xHi, yHi, zHi, localR, localR, 8);
+          mb.addFrustum(uHi > uLo ? xHi : xLo, uHi > uLo ? yHi : yLo, uHi > uLo ? zHi : zLo, x, y, z + 0.05, localR, tipR, 8);
           partStrutsThisPass.push({ x, y, z });
           report.closedByPartStrut++;
           return true;
