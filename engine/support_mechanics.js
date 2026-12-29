@@ -293,26 +293,76 @@ export function evaluateLayerMechanics(layer, membrane, grid, contacts, contactS
   const phiV = (-a12 * M_long + a11 * M_short) / det;
   const delta0 = totalVerticalForceN / Math.max(sumK, 1e-9);
 
-  // --- Mode 3: Base Hinge Rocking Margin ---
-  // True geometric overturning check: compute minor principal radius of gyration rMin of the
-  // stiffness-weighted contact footprint, and compare to the peel-load eccentricity dEcc.
-  // Collinear tip rows (tiny rMin) with an offset peel load rock like a hinge; broad 2D support footprints are stable.
-  const Iuu = Kuu / Math.max(sumK, 1e-9); // variance in short direction
-  const Ivv = Kvv / Math.max(sumK, 1e-9); // variance in long direction
-  const Iuv = Kuv / Math.max(sumK, 1e-9);
-  const tr = Iuu + Ivv;
-  const disc = Math.sqrt(Math.max(0.0, (Iuu - Ivv) * (Iuu - Ivv) + 4.0 * Iuv * Iuv));
-  const lambdaMin = Math.max(0.25, 0.5 * (tr - disc));
-  const rMin = Math.sqrt(lambdaMin);
-  // Effective overturning lever arm from peel centroid + peel moment
+  // --- Mode 3: Base Hinge Rocking Capability Ratio (Moment Equilibrium + Rotational Stiffness) ---
+  // Compare the actual peel overturning moment M_req about the support stiffness centroid (uc, vc)
+  // against:
+  //   (a) Strength: elastic restoring moment capacity of the active contacts' green-resin tensile
+  //       sections (after subtracting each contact's share of vertical peel tension), plus each
+  //       contact's own local neck bending resistance M_local = sigma_tear * S_neck;
+  //   (b) Stiffness: rocking tilt angle phi = M_req / K_rot producing vertical lift w_rock = phi * dEcc
+  //       at the peel centroid, compared against resin.maxTipDeflectionMm.
+  const M_req = Math.hypot(M_long, M_short);
   const dEcc = Math.hypot(
     dCentroidU + membrane.peakMomentShortNmm / Math.max(totalVerticalForceN, 0.2),
     dCentroidV + membrane.peakMomentLongNmm / Math.max(totalVerticalForceN, 0.2)
   );
-  // Stability margin: restoring moment capacity scales with 2.2 * rMin (kern edge of support hull)
-  // Plus a small floor (4 mm) for the part's own torsional/bending stiffness at small start corners
-  const restoringArm = 2.2 * rMin + 4.0;
-  const rockingMargin = dEcc > 1e-6 ? Math.min(99.0, restoringArm / dEcc) : 99.0;
+  let rockingMargin = 99.0;
+  if (M_req > 1e-6 && sumK > 1e-9) {
+    const eu = M_short / M_req;
+    const ev = M_long / M_req;
+    let K_rot = 0.0;
+    let K_rot_local = 0.0;
+    let M_local_cap = 0.0;
+    for (let a = 0; a < nActive; a++) {
+      const idx = activeIdx[a];
+      const c = contacts[idx];
+      if (c.rockingExclude) continue;
+      const st = contactStiffnesses[idx];
+      const d = (c.longMm - uc) * eu + (c.shortMm - vc) * ev;
+      K_rot += st.kAxial * d * d;
+      const dNeckLocal = Math.max(0.15, Number(c.neckDiameterMm ?? c.tipDiameterMm ?? 0.35));
+      const iLocal = st.sNeck * 0.5 * dNeckLocal;
+      K_rot_local += (resin.greenModulusMpa * iLocal) / Math.max(1.0, st.lUnbraced);
+      M_local_cap += resin.tipTearStrengthMpa * st.sNeck;
+    }
+    const K_rot_tot = K_rot + K_rot_local;
+
+    // (a) Strength limit: elastic group restoring moment capacity (first tension-side contact tear),
+    //     bounded above by couple equilibrium capacity.
+    let maxDemandRatio = 0.0;
+    let hasTensionContact = false;
+    let coupleCapNmm = M_local_cap;
+    for (let a = 0; a < nActive; a++) {
+      const idx = activeIdx[a];
+      const c = contacts[idx];
+      if (c.rockingExclude) continue;
+      const st = contactStiffnesses[idx];
+      const d = (c.longMm - uc) * eu + (c.shortMm - vc) * ev;
+      const areaEff = Math.min(st.areaTip, st.areaNeck);
+      const fCap = resin.tipTearStrengthMpa * areaEff;
+      const fVert = totalVerticalForceN * (st.kAxial / sumK);
+      const fAvail = Math.max(0.0, fCap - fVert);
+      coupleCapNmm += 0.5 * fAvail * Math.abs(d);
+      if (d > 1e-4) {
+        hasTensionContact = true;
+        const fRock = K_rot_tot > 1e-9 ? (M_req * st.kAxial * d) / K_rot_tot : Infinity;
+        const ratio = fAvail > 1e-9 ? (fRock / fAvail) : 999.0;
+        if (ratio > maxDemandRatio) maxDemandRatio = ratio;
+      }
+    }
+    const marginElastic = hasTensionContact && maxDemandRatio > 1e-9
+      ? (1.0 / maxDemandRatio)
+      : (M_local_cap / M_req);
+    const marginCouple = coupleCapNmm / M_req;
+    const marginRockStrength = Math.min(marginElastic, marginCouple);
+
+    // (b) Stiffness limit: rocking lift at peel load eccentricity vs maxTipDeflectionMm
+    const phiRock = K_rot_tot > 1e-9 ? (M_req / K_rot_tot) : 999.0;
+    const wRockMm = phiRock * Math.max(dEcc, 1.0);
+    const marginRockStiff = wRockMm > 1e-9 ? (resin.maxTipDeflectionMm / wRockMm) : 99.0;
+
+    rockingMargin = Math.min(99.0, Math.max(0.0, Math.min(marginRockStrength, marginRockStiff)));
+  }
 
   // --- Map local peel-front nodal concentration with stiffness-weighted Gaussian sharing ---
   // Each contact receives a blend of:

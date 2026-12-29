@@ -4,6 +4,7 @@
 import { denseMeshInfo, simplifyDenseMesh, SIMPLIFY_FEATURE_MM } from "./mesh_simplify.js";
 import { transformPartPositions } from "./autopose.js";
 import { runClearanceGate } from "./clearance_gate.js";
+import { extractSharpCreaseEdges } from "./notched_blade.js";
 
 const asF32 = (a) => (a instanceof Float32Array ? a : Float32Array.from(a || []));
 
@@ -131,7 +132,8 @@ export function prepareDenseMeshSolve(input) {
     if (!worldMap) return null; // cannot keep frames consistent; solve on the original mesh
     simpWorld = worldMap(simpBase);
   }
-  const next = { ...input, __denseSimplified: true, basePositions: simpBase, worldPositions: simpWorld };
+  const origCreaseEdges = extractSharpCreaseEdges(baseF, 25, 1.5);
+  const next = { ...input, __denseSimplified: true, basePositions: simpBase, worldPositions: simpWorld, _origCreaseEdges: origCreaseEdges };
   const tags = input.faceTags;
   if (tags && tags.length === Math.floor(baseF.length / 9)) next.faceTags = transferTags(baseF, tags, simpBase);
   else if (tags) next.faceTags = null;

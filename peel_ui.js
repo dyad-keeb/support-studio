@@ -574,7 +574,7 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
   root.appendChild(vRow);
   const dl = el(doc, "dl");
   const rows = {};
-  for (const [k, label] of [["minMargin", "Min margin"], ["mode", "Dominant failure mode"], ["worstZ", "Worst Z height"], ["risk", "Risk score"], ["runtime", "Runtime"]]) {
+  for (const [k, label] of [["minMargin", "Min capability ratio"], ["mode", "Dominant failure mode"], ["worstZ", "Worst Z height"], ["risk", "Risk score"], ["runtime", "Runtime"]]) {
     const d = el(doc, "div");
     d.append(el(doc, "dt", null, label), (rows[k] = el(doc, "dd", null, "-")));
     dl.appendChild(d);
@@ -595,12 +595,12 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
   const tlHost = timelineEl || containerEl;
   const tlWrap = el(doc, "div", "peeltimeline");
   const tlHead = el(doc, "div", "tlhead");
-  const tlTitle = el(doc, "span", null, "Min margin by height");
+  const tlTitle = el(doc, "span", null, "Capability ratio by height");
   const tlRead = el(doc, "span", null, "");
   tlHead.append(tlTitle, tlRead);
   const canvas = doc.createElement("canvas");
   const legend = el(doc, "div", "legend");
-  legend.innerHTML = '<span><i style="background:#1d1d1f"></i>Min margin</span><span><i style="background:#34a853"></i>3.0x</span><span><i style="background:#d9483b"></i>1.0x</span>';
+  legend.innerHTML = '<span><i style="background:#1d1d1f"></i>Capability ratio</span><span><i style="background:#34a853"></i>3.0x</span><span><i style="background:#d9483b"></i>1.0x</span>';
   tlWrap.append(tlHead, canvas, legend);
   tlHost.appendChild(tlWrap);
 
@@ -846,7 +846,7 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
     if (!result) {
       ctx.fillStyle = "#6e6e73";
       ctx.textAlign = "center";
-      ctx.fillText("Run the peel sim to see min margin by height.", w / 2, h / 2);
+      ctx.fillText("Run the peel sim to see capability ratio by height.", w / 2, h / 2);
       return;
     }
     const s = buildTimelineData(result);
@@ -903,7 +903,7 @@ export function createPeelUI({ containerEl, timelineEl, scene, getState, onSelec
       ctx.strokeStyle = "#0071e3"; ctx.lineWidth = 1;
       ctx.beginPath(); ctx.moveTo(x, PAD.t); ctx.lineTo(x, PAD.t + ph); ctx.stroke();
       const i = nearestTimelineIndex(s, activeZ);
-      if (i >= 0) tlRead.textContent = "Z " + fmt(activeZ, 2) + " mm, margin " + fmt(s.margin[i], 2) + "x";
+      if (i >= 0) tlRead.textContent = "Z " + fmt(activeZ, 2) + " mm, capability ratio " + fmt(s.margin[i], 2) + "x";
     } else tlRead.textContent = "";
     canvas._geom = { X, zLo, zHi, pw };
   }

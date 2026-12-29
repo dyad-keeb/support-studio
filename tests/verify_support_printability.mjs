@@ -358,7 +358,7 @@ const chartState = await page.evaluate(() => ({
   title: document.querySelector(".peeltimeline .tlhead span")?.textContent?.trim() || "",
   legend: document.querySelector(".peeltimeline .legend")?.textContent?.trim() || "",
 }));
-check("peel_chart_min_margin_only", chartState.title === "Min margin by height" && !/Risk score/.test(chartState.legend), JSON.stringify(chartState));
+check("peel_chart_min_margin_only", chartState.title === "Capability ratio by height" && !/Risk score/.test(chartState.legend), JSON.stringify(chartState));
 
 await page.screenshot({ path: path.join(here, "support_v2_autorun_ui.png"), fullPage: false });
 

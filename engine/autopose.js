@@ -1152,7 +1152,7 @@ function evaluateCandidateStage3(positions, faceTags, origBounds, cand, simParam
     rationaleParts.push("centered on build plate");
   }
   rationaleParts.push(
-    "peel margin " + peelMargin.toFixed(2) + "x (" + peel.verdict + ", " + peel.dominantFailureMode + " at z=" + peel.worstLayerZMm.toFixed(1) + " mm)"
+    "peel capability ratio " + peelMargin.toFixed(2) + "x (" + peel.verdict + ", " + peel.dominantFailureMode + " at z=" + peel.worstLayerZMm.toFixed(1) + " mm)"
   );
   if (Number.isFinite(cand.unsupportedMinima)) {
     rationaleParts.push(cand.unsupportedMinima + " unsupported local minima");
@@ -2301,6 +2301,11 @@ export function searchAutoPose(partMesh, userOptions = {}) {
         for (const rz of [0, 45]) combos.push([rx, ry, rz]);
       }
     }
+    for (const rx of [45, -45, 135, -135]) {
+      for (const ry of [45, -45]) {
+        combos.push([rx, ry, 0]);
+      }
+    }
     for (const [rx, ry, rz] of combos) {
       if (stage3Queue.some((q) => near(q, rx, ry, rz, 2))) continue;
       const line = bottomLineStart(positions, { rx, ry, rz });
@@ -2340,6 +2345,16 @@ export function searchAutoPose(partMesh, userOptions = {}) {
       kept.push(c);
     };
     for (const c of compound) { if (kept.length >= 6) break; tryKeep(c); }
+    for (const absRx of [45, 135]) {
+      const group = compound.filter((c) => c.grid && Math.abs(c.rx) === absRx && Math.abs(c.ry) === 45);
+      let added = 0;
+      for (const c of group) {
+        if (added >= 2) break;
+        const before = kept.length;
+        tryKeep(c);
+        if (kept.length > before) added++;
+      }
+    }
     const moderate = compound.filter((c) => c.grid && Math.max(Math.abs(c.rx), Math.abs(c.ry)) <= 30);
     let modAdded = 0;
     for (const c of moderate) {
@@ -2487,6 +2502,19 @@ export function searchAutoPose(partMesh, userOptions = {}) {
       recommendations.push({ rank: recommendations.length + 1, ...c });
     }
   }
+  if (opts.topK >= 4) {
+    for (const targetAbsRx of [45, 135]) {
+      const isCorner = (r) =>
+        Math.abs(Math.abs(r.rotationDeg.rx) - targetAbsRx) < 5 &&
+        Math.abs(Math.abs(r.rotationDeg.ry) - 45) < 5;
+      if (!recommendations.some(isCorner)) {
+        const bestC = evaluated.find(isCorner);
+        if (bestC) {
+          recommendations.push({ rank: recommendations.length + 1, ...bestC });
+        }
+      }
+    }
+  }
 
   // Step 4: For flat-edged parts, compare single-axis continuous notched blade edge start
   // against the best 2-axis corner start using first-layer peel margin.
@@ -2544,7 +2572,7 @@ export function searchAutoPose(partMesh, userOptions = {}) {
         firstLayerStart: bb.firstLayerStart,
         supportEstimate: bb.supportEstimate,
         score: Number((cmpRes.cornerCand.score + Math.max(0.01, startComparison.marginDelta * 10.0)).toFixed(2)),
-        rationale: "Single-axis blade-edge start (" + bb.bladeLengthMm.toFixed(1) + " mm notched blade) beat 2-axis corner start on first-layer peel margin (" +
+        rationale: "Single-axis blade-edge start (" + bb.bladeLengthMm.toFixed(1) + " mm notched blade) beat 2-axis corner start on first-layer peel capability ratio (" +
           startComparison.bladeEdgeStart.firstLayerPeelMargin.toFixed(3) + "x vs " +
           startComparison.cornerStart.firstLayerPeelMargin.toFixed(3) + "x)",
         _mcData: { layers, contacts: bb._contacts },

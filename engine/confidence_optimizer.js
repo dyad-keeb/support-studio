@@ -12,6 +12,7 @@ import { runMonteCarloSim, failureModeLabel } from "./monte_carlo.js";
 import { runPeelJob } from "../peel_worker.js";
 import { mergeCalibration, toPeelSimParams } from "./calibration_profile.js";
 import { prepareDenseMeshSolve, mapDenseMeshResultBack } from "./dense_mesh_solve.js";
+import { transformSharpCreaseEdges } from "./notched_blade.js";
 
 const DEG = Math.PI / 180;
 const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
@@ -458,9 +459,25 @@ function isBetterCandidate(a, b) {
       const ga0 = gateRank(a.gateVerdict), gb0 = gateRank(b.gateVerdict);
       if (ga0 !== gb0) return ga0 > gb0;
     }
-    // Tertiary: worst-layer nominal margin, then median layer margin.
+    // Tertiary: when both poses are already saturated (>= 95% survival, 0 islands, PASS gate,
+    // strong peel margin >= 1.5), prefer a grounded blade-only / fewer-tip solution for easy removal.
     const minMA = Number(a.summary.minMargin ?? a.summary.peelMinMargin ?? 0);
     const minMB = Number(b.summary.minMargin ?? b.summary.peelMinMargin ?? 0);
+    const bothSaturated =
+      a.summary.minZProb >= 0.95 && b.summary.minZProb >= 0.95 &&
+      minMA >= 1.0 && minMB >= 1.0 &&
+      (a.islands || 0) === 0 && (b.islands || 0) === 0 &&
+      gateRank(a.gateVerdict) === gateRank(b.gateVerdict) && gateRank(a.gateVerdict) >= 2;
+    if (bothSaturated) {
+      const tipsA = Number(a.sup?.stats?.tipCount ?? Infinity);
+      const tipsB = Number(b.sup?.stats?.tipCount ?? Infinity);
+      const cwA = Boolean((a.sup?.blades || []).some((bl) => bl && bl.cornerWrapped && bl.undersideButtress));
+      const cwB = Boolean((b.sup?.blades || []).some((bl) => bl && bl.cornerWrapped && bl.undersideButtress));
+      if (cwA !== cwB && Math.min(tipsA, tipsB) <= 4) return cwA;
+      if (Number.isFinite(tipsA) && Number.isFinite(tipsB) && tipsA !== tipsB && Math.min(tipsA, tipsB) <= 6) {
+        return tipsA < tipsB;
+      }
+    }
     if (Math.abs(minMA - minMB) > 0.03) return minMA > minMB;
     const medA = Number(a.summary.medianMargin ?? 0);
     const medB = Number(b.summary.medianMargin ?? 0);
@@ -499,7 +516,27 @@ function isBetterCandidate(a, b) {
       const bv0 = Number.isFinite(b.volumeMm3) && b.volumeMm3 > 0 ? b.volumeMm3 : 1e9;
       return av0 < bv0;
     }
-    // Tertiary: higher median margin
+    // Tertiary: when both poses are already saturated (>= 95% survival, 0 islands, PASS gate,
+    // strong peel margin >= 1.5), prefer a grounded blade-only / fewer-tip solution for easy removal.
+    const minMA = Number(a.summary.minMargin ?? a.mc?.nominalMinMargin ?? 0);
+    const minMB = Number(b.summary.minMargin ?? b.mc?.nominalMinMargin ?? 0);
+    const bothSaturatedMC =
+      a.summary.minZProb >= 0.95 && b.summary.minZProb >= 0.95 &&
+      a.summary.overallProb >= 0.95 && b.summary.overallProb >= 0.95 &&
+      minMA >= 1.0 && minMB >= 1.0 &&
+      (a.islands || 0) === 0 && (b.islands || 0) === 0 &&
+      gateRank(a.gateVerdict) === gateRank(b.gateVerdict) && gateRank(a.gateVerdict) >= 2;
+    if (bothSaturatedMC) {
+      const tipsA = Number(a.sup?.stats?.tipCount ?? Infinity);
+      const tipsB = Number(b.sup?.stats?.tipCount ?? Infinity);
+      const cwA = Boolean((a.sup?.blades || []).some((bl) => bl && bl.cornerWrapped && bl.undersideButtress));
+      const cwB = Boolean((b.sup?.blades || []).some((bl) => bl && bl.cornerWrapped && bl.undersideButtress));
+      if (cwA !== cwB && Math.min(tipsA, tipsB) <= 4) return cwA;
+      if (Number.isFinite(tipsA) && Number.isFinite(tipsB) && tipsA !== tipsB && Math.min(tipsA, tipsB) <= 6) {
+        return tipsA < tipsB;
+      }
+    }
+    // Higher median margin
     const mA = Number(a.mc?.marginDistribution?.p50 ?? 0);
     const mB = Number(b.mc?.marginDistribution?.p50 ?? 0);
     if (Math.abs(mA - mB) > 0.03) return mA > mB;
@@ -556,7 +593,7 @@ function reinforceTopoOptions(prevOpts, dominantMode, level = 1) {
     next.targetMargin = Math.min(5.5, Number((next.targetMargin ?? 3.0) + 0.6 * level));
     next.tipDiameterMm = Math.min(0.68, Number(((next.tipDiameterMm ?? 0.45) + 0.06).toFixed(3)));
     next.initTrunkDiameterMm = Math.min(2.95, Number(((next.initTrunkDiameterMm ?? 2.35) + 0.18).toFixed(2)));
-    action = "Global support reinforcement (target margin " + next.targetMargin.toFixed(1) + "x)";
+    action = "Global support reinforcement (target capability ratio " + next.targetMargin.toFixed(1) + "x)";
   }
 
   return { topoOpts: next, action };
@@ -644,7 +681,7 @@ function diagnoseBottleneck(best, targetConfidence, cal) {
       parts.push("Top-layer rim peel snap at " + zBand + " is limited by part wall thickness and green resin strength" + (topDriver ? " (top driver: " + topDriver.label + ")" : "") + ".");
     }
   } else if (mode === "base_adhesion") {
-    parts.push("Early-layer base adhesion at " + zBand + " is limited by build-plate leveling scatter; tightening plate leveling or increasing bottom exposure improves margin.");
+    parts.push("Early-layer base adhesion at " + zBand + " is limited by build-plate leveling scatter; tightening plate leveling or increasing bottom exposure improves capability ratio.");
   } else {
     parts.push("Dominant limit is " + failureModeLabel(mode) + " at " + zBand + (topDriver ? " (top driver: " + topDriver.label + ")" : "") + ".");
   }
@@ -806,11 +843,20 @@ async function optimizeSingleDensity(input = {}) {
         localMinima: meta.localMinima,
         sliceRes: meta.sliceRes,
       };
+      let poseCreaseEdges = gridEntry.poseCreaseEdges;
+      if (poseCreaseEdges === undefined && Array.isArray(input._origCreaseEdges) && input._origCreaseEdges.length) {
+        poseCreaseEdges = pose
+          ? transformSharpCreaseEdges(input._origCreaseEdges, basePositions, posedPositions, pose.rotationDeg)
+          : input._origCreaseEdges;
+        gridEntry.poseCreaseEdges = poseCreaseEdges;
+      }
       const runOrg = {
         ...topoOpts,
+        bladeNearHorizontalOverrun: topoOpts.bladeNearHorizontalOverrun,
         cylinderSides: 10,
         closeResidualIslands: Boolean(fullQuality),
         _poseCache: poseCache,
+        ...(poseCreaseEdges ? { _poseCreaseEdges: poseCreaseEdges } : {}),
       };
       sup = generateSupports({ positions: posedPositions, tags: faceTags }, runOrg);
       gridEntry.grid = poseCache.grid;
@@ -858,7 +904,10 @@ async function optimizeSingleDensity(input = {}) {
       });
       summary = summarizeMc(mc, targetConfidence);
     }
-    const volumeMm3 = Number(sup.stats?.volumeMm3 ?? sup.optimization?.finalVolumeMm3 ?? 0);
+    const rawVol = Number(sup.stats?.volumeMm3 ?? sup.optimization?.finalVolumeMm3 ?? 0);
+    const volumeMm3 = rawVol > 0 ? rawVol : supportMeshVolumeMm3(sup.positions);
+    const tipCount = Number(sup?.stats?.tipCount ?? 0);
+    const hasGroundedBlade = Boolean(Array.isArray(sup?.blades) && sup.blades.some((bl) => bl && (bl.feedMode === "raft" || bl.undersideButtress)));
     const gateVerdict = sup && sup.gate && sup.gate.verdict ? String(sup.gate.verdict) : "PASS";
     const floatingIslands = sup?.islandClosureReport?.finalFloatingIslands;
     const islands = Array.isArray(floatingIslands) ? floatingIslands.length : undefined;
@@ -877,7 +926,7 @@ async function optimizeSingleDensity(input = {}) {
       } : mc;
       sup = null;
     }
-    const out = { pose, topoOpts, sup, mc: keptMc, summary, volumeMm3, gateVerdict, islands, edgeStart: fp.edge, faceStart: fp.face, bottomFootprint: fp, fullQuality, trials, trialSeed, profile, contactMinorMm, projectedMinorMm };
+    const out = { pose, topoOpts, sup, mc: keptMc, summary, volumeMm3, tipCount, hasGroundedBlade, gateVerdict, islands, edgeStart: fp.edge, faceStart: fp.face, bottomFootprint: fp, fullQuality, trials, trialSeed, profile, contactMinorMm, projectedMinorMm };
     if (peelCacheKey) peelEvalCache.set(peelCacheKey, out);
     evaluatedCandidates.push(out);
     return out;
@@ -1007,6 +1056,24 @@ async function optimizeSingleDensity(input = {}) {
     // (often filled by one corner family and its yaw copies) leaves out. They are screened in
     // place of near-duplicate corner-tilt tweaks so genuinely different orientations get tested.
     distant = [];
+    // Ensure both right-side-up (|rx|~45) and inverted (|rx|~135) corner-on-plate basins from
+    // Auto-Pose are screened when not already in distinctBasins (key for corner-wrapped blade starts).
+    for (const targetAbsRx of [135, 45]) {
+      const c45 = apRecs.find((r) =>
+        r.rotationDeg &&
+        Math.abs(Math.abs(r.rotationDeg.rx) - targetAbsRx) < 5 &&
+        Math.abs(Math.abs(r.rotationDeg.ry) - 45) < 5
+      );
+      if (c45 && !distinctBasins.concat(distant).some((b) => orientationDistanceDeg(b.rotationDeg, c45.rotationDeg) < 20.0)) {
+        distant.push({
+          label: c45.label || ("Corner " + c45.rotationDeg.rx + "/" + c45.rotationDeg.ry),
+          posLabel: c45.posLabel || "front-left",
+          rotationDeg: { ...c45.rotationDeg },
+          offsetMm: { ...c45.offsetMm },
+          distantBasin: true,
+        });
+      }
+    }
     const distantPool = (ap.evaluatedOrientations || []).slice().sort((x, y) => (y.scoreBeforeCornerFirst ?? y.score ?? 0) - (x.scoreBeforeCornerFirst ?? x.score ?? 0));
     for (const c of distantPool) {
       if (distant.length >= 4) break;
@@ -2115,6 +2182,130 @@ async function optimizeSingleDensity(input = {}) {
     if (isWorseScore(verified, bestVerified)) verified = bestVerified;
     verified.basinLabel = verified.basinLabel || bestOverall.basinLabel;
 
+    // Blade-only lean pass: when the verified winner already meets target confidence with a PASS
+    // clearance gate, test suppressing secondary Pass 2 overhang tips (keeping Pass 1a/1b true
+    // islands and slice island closure) on the winning pose AND (when orientation changes are
+    // allowed) up to 3 promising distinct corner-first poses from screening. Prefer the leanest
+    // passing pose (fewest tips, lowest support resin, PASS gate, 0 floating islands).
+    const hasGroundedBlade = Boolean(
+      supportEngine === "organized" &&
+      Array.isArray(verified.sup?.blades) &&
+      verified.sup.blades.some((bl) => bl && (bl.feedMode === "raft" || bl.undersideButtress))
+    );
+    const curTips = Number(verified.sup?.stats?.tipCount || 0);
+    const curVol = verified.volumeMm3 > 0 ? verified.volumeMm3 : supportMeshVolumeMm3(verified.sup?.positions);
+    if (
+      supportEngine === "organized" &&
+      curTips > 0 &&
+      verified.summary?.targetMet &&
+      String(verified.gateVerdict || verified.sup?.gate?.verdict || "").toUpperCase() === "PASS" &&
+      !verifiedTopoOpts.bladeOnly
+    ) {
+      try {
+        const leanCandidates = [];
+        if (hasGroundedBlade) {
+          leanCandidates.push({ pose: bestOverall.pose, basinLabel: verified.basinLabel, topoOpts: verifiedTopoOpts });
+        }
+        if (allowOrientationChange !== false && Array.isArray(screened) && screened.length) {
+          const cornerPool = screened
+            .filter((c) => c && c.pose && !c.edgeStart && !c.faceStart &&
+              String(c.gateVerdict || "").toUpperCase() !== "STOP" &&
+              (c.summary?.overallProb ?? 0) >= Math.max(0.50, targetConfidence - 0.12))
+            .slice()
+            .sort((a, b) => (a.volumeMm3 - b.volumeMm3) || ((b.summary?.overallProb ?? 0) - (a.summary?.overallProb ?? 0)));
+          for (const c of cornerPool) {
+            if (leanCandidates.length >= 6) break;
+            const rot = c.pose.rotationDeg || { rx: 0, ry: 0, rz: 0 };
+            const dup = leanCandidates.some((k) => {
+              const kr = k.pose?.rotationDeg || { rx: 0, ry: 0, rz: 0 };
+              return orientationDistanceDeg(kr, rot) < 12.0;
+            });
+            if (!dup) leanCandidates.push({ pose: c.pose, basinLabel: c.basinLabel || "corner-lean", topoOpts: c.topoOpts || verifiedTopoOpts });
+          }
+        }
+        // Fast peel-proxy screen across the small candidate set, then run ONE full Stage 4 MC
+        // verification on the leanest passing grounded-blade candidate.
+        let bestLeanProxy = null;
+        for (let li = 0; li < leanCandidates.length; li++) {
+          const lc = leanCandidates[li];
+          const evP = evaluatePoseWithSupports(
+            lc.pose,
+            { ...lc.topoOpts, bladeOnly: true },
+            24,
+            seed + 7700 + li * 37,
+            false,
+            "peel"
+          );
+          const pGrounded = Boolean(evP.hasGroundedBlade || (Array.isArray(evP.sup?.blades) && evP.sup.blades.some((bl) => bl && (bl.feedMode === "raft" || bl.undersideButtress))));
+          if (!pGrounded) continue;
+          const pGate = String(evP.gateVerdict || evP.sup?.gate?.verdict || "").toUpperCase();
+          if (pGate === "STOP") continue;
+          if ((evP.summary?.overallProb ?? 0) < targetConfidence - 0.05) continue;
+          const pTips = Number.isFinite(evP.tipCount) ? evP.tipCount : Number(evP.sup?.stats?.tipCount ?? 999);
+          const pVol = evP.volumeMm3 > 0 ? evP.volumeMm3 : supportMeshVolumeMm3(evP.sup?.positions);
+          const cand = { lc, pTips, pVol, pGate, pProb: evP.summary?.overallProb ?? 0 };
+          if (!bestLeanProxy ||
+              (cand.pGate === "PASS" && bestLeanProxy.pGate !== "PASS") ||
+              (cand.pGate === bestLeanProxy.pGate && (cand.pTips < bestLeanProxy.pTips || (cand.pTips === bestLeanProxy.pTips && cand.pVol < bestLeanProxy.pVol)))) {
+            bestLeanProxy = cand;
+          }
+        }
+        if (bestLeanProxy) {
+          const pick = bestLeanProxy.lc;
+          await yieldToGc();
+          const evLean = evaluatePoseWithSupports(
+            pick.pose,
+            { ...pick.topoOpts, bladeOnly: true },
+            stage4Trials,
+            seed + 7777,
+            true
+          );
+          const leanPartPos = pick.pose
+            ? transformPartPositions(basePositions, { rotationDeg: pick.pose.rotationDeg, offsetMm: pick.pose.offsetMm, absoluteZ: true })
+            : verifiedPartPos;
+          const leanSupPos = evLean.sup?.positions;
+          let leanFloating = evLean.sup?.islandClosureReport?.finalFloatingIslands;
+          if (!Array.isArray(leanFloating) && leanSupPos && leanSupPos.length) {
+            const combined = new Float32Array(leanPartPos.length + leanSupPos.length);
+            combined.set(leanPartPos, 0);
+            combined.set(leanSupPos, leanPartPos.length);
+            const sl = sliceMesh(combined, 0.05);
+            leanFloating = (sl.islandList || []).filter((isl) => !isl.on_plate && isl.z >= 1.2);
+          }
+          const leanIslands = Array.isArray(leanFloating) ? leanFloating.length : 999;
+          const leanTips = Number(evLean.sup?.stats?.tipCount || 0);
+          const leanVol = evLean.volumeMm3 > 0 ? evLean.volumeMm3 : supportMeshVolumeMm3(evLean.sup?.positions);
+          const leanOk = Boolean(
+            evLean.summary?.targetMet &&
+            String(evLean.gateVerdict || evLean.sup?.gate?.verdict || "").toUpperCase() === "PASS" &&
+            leanIslands === 0 &&
+            leanTips <= curTips &&
+            leanVol < curVol * 0.95 &&
+            (leanTips < curTips || leanVol < curVol * 0.88) &&
+            evLean.summary.overallProb >= Math.max(targetConfidence, verified.summary.overallProb - 0.06)
+          );
+          iterations.push({
+            step: iterations.length + 1,
+            stage: "blade_only_lean",
+            basinLabel: pick.basinLabel || verified.basinLabel,
+            rotationDeg: pick.pose ? pick.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 },
+            overallPct: evLean.summary.overallPct,
+            minZPct: evLean.summary.minZPct,
+            worstZBand: evLean.summary.worstZBand,
+            dominantMode: evLean.summary.worstMode,
+            action: (leanOk ? "Kept" : "Tried") + " blade-only lean pass (" + curTips + "->" + leanTips + " tips, " + Math.round(curVol) + "->" + Math.round(leanVol) + " mm3, screened " + leanCandidates.length + " poses)",
+            supportVolumeMm3: Number(leanVol.toFixed(0)),
+          });
+          if (leanOk) {
+            evLean.basinLabel = pick.basinLabel || verified.basinLabel;
+            verified = evLean;
+            bestVerified = evLean;
+            verifiedTopoOpts = { ...pick.topoOpts, bladeOnly: true };
+          }
+        }
+      } catch (_) {}
+    }
+
   }
 
   const targetAchieved = verified.summary.targetMet;
@@ -2318,7 +2509,7 @@ export function selfHealZBands(input = {}) {
   const meets = (ev) => ev.minMargin >= targetMargin && (input.passRateTarget == null || ev.passRate >= Number(input.passRateTarget));
 
   for (let pass = 1; pass <= maxPasses; pass++) {
-    if (meets(best)) { stopReason = "target margin reached"; break; }
+    if (meets(best)) { stopReason = "target capability ratio reached"; break; }
     const weak = findWeakZBands(best.peel, targetMargin, { maxBands: 2 });
     if (!weak.length) { stopReason = "no weak Z-band"; break; }
     // Escalate reinforcement on bands already tried; add new weak bands.
@@ -2347,10 +2538,10 @@ export function selfHealZBands(input = {}) {
       noImprove = 0;
     } else {
       noImprove++;
-      if (noImprove >= 2) { stopReason = "plateau: 2 passes without margin gain"; break; }
+      if (noImprove >= 2) { stopReason = "plateau: 2 passes without capability ratio gain"; break; }
     }
   }
-  if (meets(best) && stopReason === "max passes reached") stopReason = "target margin reached";
+  if (meets(best) && stopReason === "max passes reached") stopReason = "target capability ratio reached";
 
   return {
     baseline: {

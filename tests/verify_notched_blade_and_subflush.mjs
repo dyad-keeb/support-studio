@@ -234,8 +234,8 @@ try {
     sStd.blades.every((b) => b.isNotched && b.notchDepthMm >= 0.8 && b.thicknessMm >= 0.35 && b.neckWidthMm >= 0.10 && b.dutyCycle > 0 && b.dutyCycle < 0.9),
     "minDepth=" + sStd.bladeAudit.minNotchDepthMm + " minNeck=" + sStd.bladeAudit.minNeckWidthMm + " minWeb=" + sStd.bladeAudit.minBladeThicknessMm);
   check("blade_std_box_tree_fed_no_fence",
-    sStd.blades.every((b) => b.feedMode === "tree" && b.trunkIds.length >= 1) && sStd.bladeAudit.unbracedVerticalFenceCount === 0,
-    "feedModes=" + [...new Set(sStd.blades.map((b) => b.feedMode))].join(",") + " trunks=" + sStd.blades.map((b) => b.trunkIds.length).join(",") + " vertCols=" + sStd.blades.map((b) => b.verticalColumnCount).join(","));
+    sStd.blades.every((b) => (b.feedMode === "raft" || Boolean(b.undersideButtress)) || (b.feedMode === "tree" && b.trunkIds.length >= 1)) && sStd.bladeAudit.unbracedVerticalFenceCount === 0,
+    "feedModes=" + [...new Set(sStd.blades.map((b) => b.undersideButtress ? "buttress" : b.feedMode))].join(",") + " trunks=" + sStd.blades.map((b) => b.trunkIds.length).join(",") + " vertCols=" + sStd.blades.map((b) => b.verticalColumnCount).join(","));
   check("blade_std_box_watertight_supports", countOpenEdges(sStd.positions) === 0, "openEdges=" + countOpenEdges(sStd.positions));
   check("blade_std_box_printability_and_gate_pass", sStd.printability.printable && gStd.verdict === "PASS",
     "gate=" + gStd.verdict + " reasons=" + sStd.printability.reasons.join(";"));
@@ -334,16 +334,18 @@ try {
 
   // Continuous-contact blades keep an unbroken fracture neck along the full edge, so their peel
   // contact uses the full neck length (duty 1). Discrete-tooth blades keep the tooth duty cycle.
-  const bContacts = sStd.peelContacts.filter((c) => c.kind === "blade");
+  const bContacts = sStd.peelContacts.filter((c) => c.kind === "blade" && !c.rockingOnly);
   const sampleBC = bContacts[0];
   const stNotched = computeContactStiffness(sampleBC, { greenModulusMpa: 650 });
+  const stDiscrete = computeContactStiffness({ ...sampleBC, isNotched: true, continuousContact: false, dutyCycle: 0.5 }, { greenModulusMpa: 650 });
   const stSolid = computeContactStiffness({ ...sampleBC, isNotched: false, dutyCycle: 1.0, toothCount: 0, toothWidthMm: 0 }, { greenModulusMpa: 650 });
   check("blade_peel_contacts_notched_area_smaller_than_solid",
     bContacts.length === sStd.blades.length &&
+    stDiscrete.areaNeck < stSolid.areaNeck * 0.85 &&
     (sStd.blades.every((b) => b.continuousContact)
       ? stNotched.areaNeck >= stSolid.areaNeck * 0.99 && sampleBC.dutyCycle === 1
       : stNotched.areaNeck < stSolid.areaNeck * 0.85),
-    "notchedArea=" + stNotched.areaNeck.toFixed(3) + " solidArea=" + stSolid.areaNeck.toFixed(3) + " duty=" + sampleBC.dutyCycle);
+    "contArea=" + stNotched.areaNeck.toFixed(3) + " discArea=" + stDiscrete.areaNeck.toFixed(3) + " solidArea=" + stSolid.areaNeck.toFixed(3) + " duty=" + sampleBC.dutyCycle);
 
   // Flexible part guard keeps notched blades OFF (tree-only)
   const sFlex = generateSupports({ positions: box, tags: boxTags }, { bladeMode: "auto", partType: "flexible" });
@@ -357,8 +359,8 @@ try {
     sD45.blades.length >= 1 &&
     sD45.bladeAudit.totalTeeth >= 2 &&
     sD45.bladeAudit.totalCrackStopHoles >= sD45.blades.length &&
-    sD45.blades.every((b) => (b.crackStopHole?.anchorCount ?? 1) === 1) &&
-    sD45.bladeAudit.totalCrackStarters === sD45.blades.length &&
+    sD45.blades.every((b) => (b.crackStopHole?.anchorCount ?? 1) === (b.bothEndsHigh ? 2 : 1)) &&
+    sD45.bladeAudit.totalCrackStarters === sD45.blades.reduce((n, b) => n + (b.bothEndsHigh ? 2 : 1), 0) &&
     countOpenEdges(sD45.positions) === 0 &&
     sD45.printability.printable &&
     sD45.gate.verdict === "PASS",
@@ -471,7 +473,8 @@ try {
   }
 
   // --- Finding 2: blade feeds are angled 47-80 deg tree branches, never vertical posts
-  const feedCases = [["test_box", sStd], ["d45", sD45]];
+  const sStdTree = generateSupports({ positions: box, tags: boxTags }, { bladeMode: "auto", partType: "rigid", enableDimples: true, bladeUndersideButtress: false });
+  const feedCases = [["test_box", sStdTree], ["d45", sD45]];
   for (const [nm, res] of feedCases) {
     const angs = bladeFeedAngles(res);
     const vert = angs.filter((a) => a >= 82).length;
@@ -608,7 +611,7 @@ try {
     const narrow = makeBox(80, 50, 10, 120, 51.0, 18);
     const nTags = new Uint8Array(12); nTags[0] = CLASS_DIMPLE_ALLOWED; nTags[1] = CLASS_DIMPLE_ALLOWED;
     const sNar = generateSupports({ positions: narrow, tags: nTags }, { enableDimples: true, bladeMode: "off" });
-    const carveFail = sNar.skippedDimples.filter((x) => String(x.reason).startsWith("carve_")).length;
+    const carveFail = sNar.skippedDimples.filter((x) => String(x.reason).startsWith("carve_") || x.reason === "near_non_mating").length;
     const plunged = sNar.tips.filter((t) => Math.abs(t.contactZ - t.z) > 0.005).length;
     check("reg6_uncarved_dimple_tips_restored_to_surface",
       carveFail >= 1 && sNar.dimples.length === 0 && plunged === 0 && sNar.tips.every((t) => !t.dimple),
@@ -739,8 +742,9 @@ try {
   const bladePart = makeTiltedBoxAxis(102, 60, 10.0, 26, 8, 6, 10, "x");
   const bladeGen = generateSupports({ positions: bladePart }, { bladeMode: "on", partType: "rigid", bladeToothPitchMm: 2.4, bladeToothWidthMm: 1.2, bladeNotchDepthMm: 1.25 });
   const closeupAngles = bladeFeedAngles(bladeGen);
+  const closeupGrounded = bladeGen.blades.filter((b) => b.feedMode === "raft" || Boolean(b.undersideButtress)).length;
   check("closeup_real_generator_output_has_blades_and_angled_feeds",
-    bladeGen.blades.length >= 1 && closeupAngles.length >= 1 && closeupAngles.every((x) => x >= 47 && x <= 80),
+    bladeGen.blades.length >= 1 && (closeupGrounded === bladeGen.blades.length || (closeupAngles.length >= 1 && closeupAngles.every((x) => x >= 47 && x <= 80))),
     "blades=" + bladeGen.blades.length + " feeds=" + closeupAngles.length + " angles=" + closeupAngles.map((x) => x.toFixed(1)).join(","));
   // Look at the sloped side edge blade (runs along Y) from the front-left, slightly below.
   const sideBlade = bladeGen.blades.slice().sort((u, v) => Math.abs(u.x1 - u.x0) - Math.abs(v.x1 - v.x0))[0];

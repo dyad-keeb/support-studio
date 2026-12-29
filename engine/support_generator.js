@@ -14,6 +14,7 @@ import {
   detectBladeRuns,
   planNotchedBladeRun,
   emitNotchedBladeMesh,
+  planBladeUndersideButtresses,
   connectBladesWithTreeFeeds,
   dropUnlinkedGeometricBlades,
   bladePeelContacts,
@@ -1110,25 +1111,72 @@ function detectContactsAndLowestEdges(grid, opts, precomputedBladeRuns = null) {
     }
   }
 
-  const distToBladePolyline = (x, y, z, bl) => {
+  const distToBladePolyline = (x, y, z, bl, excludeWedge = true) => {
     const pts = bl.spineSamples && bl.spineSamples.length >= 2
       ? bl.spineSamples
-      : [{ x: bl.x0, y: bl.y0, z: bl.z0 }, { x: bl.x1, y: bl.y1, z: bl.z1 }];
+      : [{ x: bl.x0, y: bl.y0, zEdge: bl.z0, s: 0 }, { x: bl.x1, y: bl.y1, zEdge: bl.z1, s: bl.lengthMm || 1 }];
+    const w = excludeWedge ? bl.crackStarterEndCut : null;
+    const wedges = excludeWedge ? (Array.isArray(bl.crackStarterEnds) && bl.crackStarterEnds.length ? bl.crackStarterEnds : (w ? [w] : [])) : [];
     let best = Infinity;
     for (let k = 1; k < pts.length; k++) {
       const a = pts[k - 1], b = pts[k];
-      const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+      const az = a.zEdge ?? a.z ?? a.zTop ?? 0;
+      const bz = b.zEdge ?? b.z ?? b.zTop ?? 0;
+      const dx = b.x - a.x, dy = b.y - a.y, dz = bz - az;
       const l2 = dx * dx + dy * dy + dz * dz;
-      const u = l2 > 1e-8 ? Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy + (z - a.z) * dz) / l2)) : 0;
-      const d = Math.hypot(x - (a.x + dx * u), y - (a.y + dy * u), z - (a.z + dz * u));
+      const u = l2 > 1e-8 ? Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy + (z - az) * dz) / l2)) : 0;
+      if (w && a.s !== undefined && b.s !== undefined) {
+        const sHit = a.s + (b.s - a.s) * u;
+        if (wedges.some((ww) => sHit > ww.sStart + 0.05 && sHit < ww.sEnd - 0.05)) continue;
+      }
+      const d = Math.hypot(x - (a.x + dx * u), y - (a.y + dy * u), z - (az + dz * u));
       if (d < best) best = d;
     }
     return best;
   };
 
+  // Plan grounded underside buttresses up front so tip suppression only runs along
+  // blades that are guaranteed grounded to the raft (never along elevated tree-fed blades
+  // that may be dropped during Stage 4c or carry neighboring redundancy on large parts).
+  const _earlyRaftZTop = opts.enableSplitRafts !== false ? Number(opts.raftThicknessMm ?? 0.8) : 0.0;
+  planBladeUndersideButtresses({
+    blades: bladeEdges,
+    grid,
+    opts,
+    raftZTop: _earlyRaftZTop,
+    pointMinDistFn: pointMinDistToGrid,
+  });
+
   const nearAnyBlade = (x, y, z, tolMm) => {
     for (let b = 0; b < bladeEdges.length; b++) {
-      if (distToBladePolyline(x, y, z, bladeEdges[b]) < tolMm) return true;
+      const bl = bladeEdges[b];
+      if (!bl || (bl.feedMode !== "raft" && !bl.undersideButtress)) continue;
+      if (distToBladePolyline(x, y, z, bl, false) < tolMm) return true;
+    }
+    return false;
+  };
+
+  // Check if a non-island overhang point sits on a thin-wall lip (<= xyTol laterally,
+  // within [-zBelow, +zAbove] vertically) cantilevered directly off a continuous grounded blade.
+  const nearGroundedBladeBand = (x, y, z, xyTol, zBelow, zAbove, cornerWrappedOnly = false) => {
+    for (let b = 0; b < bladeEdges.length; b++) {
+      const bl = bladeEdges[b];
+      if (!bl || (bl.feedMode !== "raft" && !bl.undersideButtress)) continue;
+      if (cornerWrappedOnly && !bl.cornerWrapped) continue;
+      const pts = bl.spineSamples && bl.spineSamples.length >= 2
+        ? bl.spineSamples
+        : [{ x: bl.x0, y: bl.y0, zEdge: bl.z0 }, { x: bl.x1, y: bl.y1, zEdge: bl.z1 }];
+      for (let k = 1; k < pts.length; k++) {
+        const a = pts[k - 1], bp = pts[k];
+        const az = a.zEdge ?? a.z ?? a.zTop ?? 0;
+        const bz = bp.zEdge ?? bp.z ?? bp.zTop ?? 0;
+        const dx = bp.x - a.x, dy = bp.y - a.y, dz = bz - az;
+        const l2 = dx * dx + dy * dy + dz * dz;
+        const u = l2 > 1e-8 ? Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy + (z - az) * dz) / l2)) : 0;
+        const dxy = Math.hypot(x - (a.x + dx * u), y - (a.y + dy * u));
+        const zDiff = z - (az + dz * u);
+        if (dxy <= xyTol && zDiff >= -zBelow && zDiff <= zAbove) return true;
+      }
     }
     return false;
   };
@@ -1190,7 +1238,10 @@ function detectContactsAndLowestEdges(grid, opts, precomputedBladeRuns = null) {
   meshMinimaCands.sort((a, b) => (a.mz - b.mz) || (a.mx - b.mx) || (a.my - b.my));
   for (let i = 0; i < meshMinimaCands.length && tips.length < islandLimit; i++) {
     const c = meshMinimaCands[i];
-    // Always preserve exact mesh_minima islands even near blades (guards against V-notch gaps)
+    // Continuous-crest blades anchor their full edge; skip redundant mesh_minima tips right on the crest.
+    if (c.tag !== CLASS_CRITICAL_EDGE && c.tag !== CLASS_DIMPLE_ALLOWED && (nearAnyBlade(c.mx, c.my, c.mz, 1.0) || nearGroundedBladeBand(c.mx, c.my, c.mz, 1.5, 0.65, 0.65, true))) {
+      continue;
+    }
     const closeTips = [];
     for (let j = 0; j < tips.length; j++) {
       const tp = tips[j];
@@ -1220,7 +1271,7 @@ function detectContactsAndLowestEdges(grid, opts, precomputedBladeRuns = null) {
   sliceIslandCands.sort((a, b) => (a.mz - b.mz) || (b.score - a.score) || (a.mx - b.mx) || (a.my - b.my));
   for (let i = 0; i < sliceIslandCands.length && tips.length < opts.maxTips; i++) {
     const c = sliceIslandCands[i];
-    if (c.tag !== CLASS_CRITICAL_EDGE && c.tag !== CLASS_DIMPLE_ALLOWED && nearAnyBlade(c.mx, c.my, c.mz, 0.75)) {
+    if (c.tag !== CLASS_CRITICAL_EDGE && c.tag !== CLASS_DIMPLE_ALLOWED && (nearAnyBlade(c.mx, c.my, c.mz, 1.15) || nearGroundedBladeBand(c.mx, c.my, c.mz, 1.5, 0.65, 0.65, true))) {
       continue;
     }
     let tooClose = false;
@@ -1238,10 +1289,19 @@ function detectContactsAndLowestEdges(grid, opts, precomputedBladeRuns = null) {
   // Pass 2: Deterministic Poisson-disk / blue-noise sampling across overhang candidates.
   // Preserves all island anchors and blade segments; spaces secondary overhang tips uniformly
   // (prioritizing the ideal annulus [r, 1.55*r] around accepted tips, then farthest-point blue-noise fill).
+  const hasGroundedBladeForOnly = Boolean(opts.bladeOnly && (bladeEdges || []).some((bl) => bl && (bl.feedMode === 'raft' || bl.undersideButtress)));
   const pool = [];
-  for (let i = 0; i < overhangCands.length; i++) {
+  const bladeSuppressMm = 1.15;
+  for (let i = 0; !hasGroundedBladeForOnly && i < overhangCands.length; i++) {
     const c = overhangCands[i];
-    if (c.tag !== CLASS_CRITICAL_EDGE && c.tag !== CLASS_DIMPLE_ALLOWED && nearAnyBlade(c.mx, c.my, c.mz, 0.75)) {
+    const isTrueIslandSrc = c.source === "mesh_minima" || c.source === "slice_island";
+    if (c.tag !== CLASS_CRITICAL_EDGE && c.tag !== CLASS_DIMPLE_ALLOWED && (
+      nearAnyBlade(c.mx, c.my, c.mz, bladeSuppressMm) ||
+      (!isTrueIslandSrc && (
+        nearGroundedBladeBand(c.mx, c.my, c.mz, 3.0, 1.0, 1.5, false) ||
+        nearGroundedBladeBand(c.mx, c.my, c.mz, 3.6, 1.0, 1.5, true)
+      ))
+    )) {
       continue;
     }
     const sp = spacingForCand(c);
@@ -1263,7 +1323,7 @@ function detectContactsAndLowestEdges(grid, opts, precomputedBladeRuns = null) {
     }
   };
 
-  // Seed pool NN distances against hard-required island tips (and blade tooth centers softly if close)
+  // Seed pool NN distances against hard-required island tips and active blade contact crests
   for (let j = 0; j < tips.length; j++) {
     updatePoolNN(tips[j].x, tips[j].y, tips[j].z, tips[j].spacing);
   }
@@ -1451,13 +1511,23 @@ function normalizeAntiRockBands(raw) {
  * peel-eccentricity (tension) side and the direction that widens the narrow axis of the attached
  * contact footprint. Cosmetic and no-touch faces are never used.
  */
-function addAntiRockOutriggers(tips, candidates, bands, grid, opts) {
+function addAntiRockOutriggers(tips, candidates, bands, grid, opts, bladeEdges = []) {
   const report = { bands: bands.length, addedTips: 0, addedByBand: [] };
   if (!bands.length || !Array.isArray(candidates) || !candidates.length) return report;
   const pos = grid.positions;
+  const groundedBlades = (bladeEdges || []).filter((bl) => bl && (bl.feedMode === "raft" || bl.undersideButtress));
   for (const band of bands) {
     const zTop = band.zMaxMm + 0.5;
     const attached = tips.filter((t) => t.z <= zTop && t.z >= 1.0);
+    for (const bl of groundedBlades) {
+      const ss = bl.spineSamples || [];
+      const step = Math.max(1, Math.floor(ss.length / 8));
+      for (let i = 0; i < ss.length; i += step) {
+        const sp = ss[i];
+        const sz = sp.zEdge ?? sp.zTop ?? 0;
+        if (sz <= zTop && sz >= 0.5) attached.push({ x: sp.x, y: sp.y, z: sz });
+      }
+    }
     let added = 0;
     if (attached.length >= 1) {
       let cx = 0, cy = 0;
@@ -1468,6 +1538,17 @@ function addAntiRockOutriggers(tips, candidates, bands, grid, opts) {
       for (const t of attached) { const dx = t.x - cx, dy = t.y - cy; cxx += dx * dx; cyy += dy * dy; cxy += dx * dy; }
       const theta = 0.5 * Math.atan2(2 * cxy, cxx - cyy); // major axis angle
       const minor = { x: -Math.sin(theta), y: Math.cos(theta) };
+      // If grounded blades + tips already form a wide 2D footprint along the minor axis, skip redundant outriggers.
+      let minMinor = Infinity, maxMinor = -Infinity;
+      for (const t of attached) {
+        const p = (t.x - cx) * minor.x + (t.y - cy) * minor.y;
+        if (p < minMinor) minMinor = p;
+        if (p > maxMinor) maxMinor = p;
+      }
+      if (groundedBlades.length > 0 && (maxMinor - minMinor) >= 4.5) {
+        report.addedByBand.push(0);
+        continue;
+      }
       // Tension side: explicit direction if given, otherwise from the contact centroid toward the
       // centroid of the part cross-section around the band (peel load acts over the printed area).
       let tx = band.dirX, ty = band.dirY;
@@ -1798,7 +1879,7 @@ export function generateSupports(partMesh, userOptions = {}) {
   // 1a-rock. Optional anti-rocking outriggers: stabilizer tips at or below a hinge-rocking band
   // that widen the attached contact footprint and pull its centroid toward the peel load.
   const antiRockBands = normalizeAntiRockBands(opts.antiRockBands);
-  const antiRockOutriggers = antiRockBands.length ? addAntiRockOutriggers(tips, reinforcementCandidates, antiRockBands, grid, opts) : null;
+  const antiRockOutriggers = antiRockBands.length ? addAntiRockOutriggers(tips, reinforcementCandidates, antiRockBands, grid, opts, bladeEdges) : null;
 
   // 1a-seed. Slice-verified island closure: the optimizer's island-closing pass re-slices the
   // part plus supports and passes any floating island starts back as seedIslands. Add one
@@ -1843,6 +1924,20 @@ export function generateSupports(partMesh, userOptions = {}) {
   if (cosmetic.tips !== tips) {
     tips.length = 0;
     for (const tp of cosmetic.tips) tips.push(tp);
+  }
+  // 1a-contact-guard. General surface-contact verification: never emit a tip floating in thin air.
+  {
+    const maxTipSurfaceDistMm = Number(opts.maxTipSurfaceDistMm ?? 0.25);
+    let keptN = 0;
+    for (let i = 0; i < tips.length; i++) {
+      const tp = tips[i];
+      const dSurf = pointMinDistToGrid(grid, tp.x, tp.y, tp.z, maxTipSurfaceDistMm + 0.15, -1);
+      if (dSurf <= maxTipSurfaceDistMm) {
+        tp.id = keptN;
+        tips[keptN++] = tp;
+      }
+    }
+    tips.length = keptN;
   }
 
   // 1b. Grade tips (heavy/medium/light), align row/column order, and assign non-overlapping local bays
@@ -2621,6 +2716,15 @@ export function generateSupports(partMesh, userOptions = {}) {
     }
   }
 
+  // 4b-2. Plan vaulted buttress piers transitioning unobstructed blade undersides down to the raft
+  planBladeUndersideButtresses({
+    blades: bladeEdges,
+    grid,
+    opts,
+    raftZTop,
+    pointMinDistFn: pointMinDistToGrid,
+  });
+
   // 4c. Tie elevated notched blade spines into planned organized backbone pillars (or local blade pillar bays)
   const bladeFeedStats = connectBladesWithTreeFeeds({
     blades: bladeEdges,
@@ -2874,11 +2978,37 @@ export function generateSupports(partMesh, userOptions = {}) {
   if (opts.enableSplitRafts) {
     const anchors = [];
     for (let i = 0; i < roots.length; i++) anchors.push({ x: roots[i].x, y: roots[i].y, kind: "root", refId: roots[i].id });
+    const raftFootStrips = [];
     for (let i = 0; i < bladeEdges.length; i++) {
       const bl = bladeEdges[i];
       if (bl.feedMode === "raft") {
         for (let s = 0; s < bl.spineSamples.length; s++) {
           anchors.push({ x: bl.spineSamples[s].x, y: bl.spineSamples[s].y, kind: "blade", refId: i });
+        }
+        // Spine samples follow polyline vertices, so a straight foot can have samples only
+        // near its ends. Resample the same spine so the raft can run under the whole foot.
+        const ss = bl.spineSamples || [];
+        if (ss.length >= 2) {
+          const s0 = ss[0].s, s1 = ss[ss.length - 1].s;
+          const span = Math.max(0, s1 - s0);
+          const n = Math.max(1, Math.ceil(span / 1.5));
+          const strip = [];
+          for (let k = 0; k <= n; k++) {
+            const target = s0 + span * (k / n);
+            let idx = 0;
+            while (idx < ss.length - 2 && ss[idx + 1].s < target) idx++;
+            const a = ss[idx], b = ss[idx + 1];
+            const f = Math.max(0, Math.min(1, (target - a.s) / Math.max(1e-6, b.s - a.s)));
+            strip.push({ x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f });
+          }
+          raftFootStrips.push(strip);
+          for (const p of strip) anchors.push({ x: p.x, y: p.y, kind: "blade", refId: i });
+        }
+      } else if (bl.undersideButtress && bl.undersideButtress.piers) {
+        for (const pr of bl.undersideButtress.piers) {
+          anchors.push({ x: pr.x0, y: pr.y0, kind: "blade", refId: i });
+          anchors.push({ x: pr.x, y: pr.y, kind: "blade", refId: i });
+          anchors.push({ x: pr.x1, y: pr.y1, kind: "blade", refId: i });
         }
       }
     }
@@ -2891,6 +3021,7 @@ export function generateSupports(partMesh, userOptions = {}) {
       const raftZTopQ = Number(opts.raftThicknessMm);
       const raftOpts = {
         ...opts,
+        raftFootStrips,
         raftClearanceAt: (x, y, needDist) => {
           const qr = Number.isFinite(needDist) ? needDist + 0.05 : raftQueryR;
           if (grid.bounds.minZ > raftZTopQ + qr) return Infinity;
@@ -3205,7 +3336,11 @@ export function generateSupports(partMesh, userOptions = {}) {
 
   beginChunk("shared", -1);
   for (let i = 0; i < bladeEdges.length; i++) {
-    emitNotchedBladeMesh(mb, bladeEdges[i]);
+    const bl = bladeEdges[i];
+    if (bl && bl.feedMode === "tree" && !bl.undersideButtress) {
+      bl.feedBranches = branches.filter((br) => br && br.bladeId === bl.id && (br.kind === "blade_feed" || br.bladeId !== undefined));
+    }
+    emitNotchedBladeMesh(mb, bl);
   }
 
   for (let i = 0; i < braces.length; i++) {

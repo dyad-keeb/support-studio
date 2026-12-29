@@ -138,7 +138,7 @@ export function createSupportUI({ containerEl, getInput, onGenerated, onRunPeel,
         '<label class="supslider">Removability priority <span data-el="remVal">0.75</span>' +
           '<input type="range" data-el="rem" min="0" max="1.5" step="0.05" value="0.75"></label>' +
         '<div class="grid2 supsizes">' +
-          '<label>Target margin (x)<input type="number" data-el="targetMargin" value="2.0" min="0.5" max="10" step="0.1"></label>' +
+          '<label>Target capability ratio (x)<input type="number" data-el="targetMargin" value="2.0" min="0.5" max="10" step="0.1"></label>' +
           '<label>Tip spacing (mm)<input type="number" data-el="tipSpacing" placeholder="Auto" min="2" max="12" step="0.1"></label>' +
         "</div>" +
         '<label class="chk"><input type="checkbox" data-el="n1" checked> Hard N-1 redundancy</label>' +

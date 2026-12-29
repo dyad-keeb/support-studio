@@ -75,6 +75,12 @@ export function buildContouredRafts(anchors, clusters, opts, plateBounds) {
     if (a.x < minX) minX = a.x; if (a.x > maxX) maxX = a.x;
     if (a.y < minY) minY = a.y; if (a.y > maxY) maxY = a.y;
   }
+  for (const strip of opts.raftFootStrips || []) {
+    for (const a of strip) {
+      if (a.x < minX) minX = a.x; if (a.x > maxX) maxX = a.x;
+      if (a.y < minY) minY = a.y; if (a.y > maxY) maxY = a.y;
+    }
+  }
   minX -= pad; minY -= pad; maxX += pad; maxY += pad;
   const nx = Math.ceil((maxX - minX) / h) + 1; // cells
   const ny = Math.ceil((maxY - minY) / h) + 1;
@@ -110,6 +116,11 @@ export function buildContouredRafts(anchors, clusters, opts, plateBounds) {
   };
   for (const a of anchors) stampDisk(a.x, a.y, seatR, flare + h);
   for (const [a, b] of ties) stampSeg(a, b, tieW, flare + h);
+  // Grounded blade feet: a continuous seat strip along the whole foot, even when spine
+  // samples cluster at the ends and the end clusters are farther apart than the raft merge distance.
+  for (const strip of opts.raftFootStrips || []) {
+    for (let i = 1; i < strip.length; i++) stampSeg(strip[i - 1], strip[i], seatR, flare + h);
+  }
 
   // Cell classes: 1 = core, 2 = skirt (top only), 0 = outside. Clip cell corners to plate (>= 0.2 mm inset).
   const cls = new Uint8Array(nx * ny);

@@ -64,7 +64,7 @@ export function createPlateLayoutUI({ containerEl, getInput, onApplyOffsets, onE
       '<div><dt>Active parts</dt><dd data-el="count">0</dd></div>' +
       '<div><dt>Min inter-part gap</dt><dd data-el="gap">-</dd></div>' +
       '<div><dt>Load balance</dt><dd data-el="balance">-</dd></div>' +
-      '<div><dt>Worst part margin</dt><dd data-el="margin">-</dd></div>' +
+      '<div><dt>Worst capability ratio</dt><dd data-el="margin">-</dd></div>' +
     '</dl>' +
     '<label class="chk platelock"><input type="checkbox" data-el="lockRot"> Lock rotation</label>' +
     '<button type="button" class="btn secondary wide platebtn" data-act="balance" disabled>Balance plate</button>' +
@@ -172,7 +172,7 @@ export function createPlateLayoutUI({ containerEl, getInput, onApplyOffsets, onE
       const srcNote = res.source === "remote-worker" ? " [remote]" : "";
       setStatus(
         "Balanced " + res.after.partCount + " parts: gap " + f1(res.minInterPartGapAfterMm) +
-        " mm, worst margin " + f2(res.worstPartPeelMarginAfter) + "x (was " + f2(res.worstPartPeelMarginBefore) +
+        " mm, worst capability ratio " + f2(res.worstPartPeelMarginAfter) + "x (was " + f2(res.worstPartPeelMarginBefore) +
         "x), " + Math.round(res.runtimeMs || 0) + " ms" + srcNote + "."
       );
       return res;

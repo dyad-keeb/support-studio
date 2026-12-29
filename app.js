@@ -2339,7 +2339,7 @@ async function runAutoWorkflow(partObj, runIdOverride = null) {
     if (!autoDensityFirst && !initPassed && generated.result && generated.part === part) {
       setAutoRunBanner({
         visible: true, title: 'Auto workflow (4/5)',
-        detail: 'Self-healing weak support Z-bands (min margin ' + (initMargin !== null ? initMargin.toFixed(2) + 'x' : '-') + ')...', pct: 70, btnText: 'Cancel',
+        detail: 'Self-healing weak support Z-bands (min capability ratio ' + (initMargin !== null ? initMargin.toFixed(2) + 'x' : '-') + ')...', pct: 70, btnText: 'Cancel',
       });
       try {
         const sinp = supportInput();
@@ -2443,7 +2443,7 @@ async function runAutoWorkflow(partObj, runIdOverride = null) {
       stopReason: healRes.stopReason,
     } : null;
     const healText = healSummary
-      ? ' | Z-band heal ' + healSummary.passes + (healSummary.passes === 1 ? ' pass' : ' passes') + ': min margin ' + healSummary.beforeMinMargin.toFixed(2) + 'x -> ' + healSummary.afterMinMargin.toFixed(2) + 'x, resin ' + (healSummary.resinDeltaPct >= 0 ? '+' : '') + healSummary.resinDeltaPct.toFixed(1) + '%'
+      ? ' | Z-band heal ' + healSummary.passes + (healSummary.passes === 1 ? ' pass' : ' passes') + ': min capability ratio ' + healSummary.beforeMinMargin.toFixed(2) + 'x -> ' + healSummary.afterMinMargin.toFixed(2) + 'x, resin ' + (healSummary.resinDeltaPct >= 0 ? '+' : '') + healSummary.resinDeltaPct.toFixed(1) + '%'
       : '';
 
     autoRunLastSummary = {
@@ -5050,10 +5050,10 @@ function s4RiskSections(which) {
     parts.push(h + '</section>');
   }
   if (which === 'peel' || peel.length) {
-    let h = '<section class="risksec"><h2>Low peel margin layers</h2>';
-    if (!(peelUI && peelUI.result)) h += '<p class="riskempty">Run the peel check to list low margin layers.</p>';
+    let h = '<section class="risksec"><h2>Low capability ratio layers</h2>';
+    if (!(peelUI && peelUI.result)) h += '<p class="riskempty">Run the peel check to list low capability ratio layers.</p>';
     else if (!peel.length) h += '<p class="riskempty">No layers under 3.0x.</p>';
-    else h += '<ul class="risklist">' + peel.map((r, i) => s4RiskItem('peel', i, 'Z ' + s4Fmt(r.z) + ' mm, margin ' + s4Fmt(r.margin, 2) + 'x', r.margin < 1 ? 'high' : 'medium', false)).join('') + '</ul>';
+    else h += '<ul class="risklist">' + peel.map((r, i) => s4RiskItem('peel', i, 'Z ' + s4Fmt(r.z) + ' mm, capability ratio ' + s4Fmt(r.margin, 2) + 'x', r.margin < 1 ? 'high' : 'medium', false)).join('') + '</ul>';
     parts.push(h + '</section>');
   }
   if (which !== 'peel' || bands.length) {
@@ -5111,7 +5111,7 @@ function computePrintReadiness() {
   rows.push({ id: 'fits', label: 'Fits build plate', state: fits ? 'ok' : 'action', value: fits ? 'Yes' : ((sum && sum.clearanceIssues[0]) || 'No') });
   rows.push({ id: 'supports', label: 'Supports generated', state: gen ? 'ok' : 'review', value: gen ? 'Yes' : 'Not yet' });
   rows.push({ id: 'minima', label: 'Unsupported minima', state: uncovered === 0 ? 'ok' : (gen ? 'action' : 'review'), value: String(uncovered) });
-  rows.push({ id: 'peel', label: 'Peel margin', state: margin === null ? 'none' : margin < 1 ? 'action' : margin < 3 ? 'review' : 'ok', value: margin === null ? 'Not run' : margin.toFixed(2) + 'x' });
+  rows.push({ id: 'peel', label: 'Capability ratio', state: margin === null ? 'none' : margin < 1 ? 'action' : margin < 3 ? 'review' : 'ok', value: margin === null ? 'Not run' : margin.toFixed(2) + 'x' });
   rows.push({ id: 'jumps', label: 'Stiffness jumps', state: high ? 'review' : 'ok', value: bands.length ? bands.length + (high ? ' (' + high + ' high)' : '') : '0' });
   const action = rows.some((r) => r.state === 'action');
   const review = rows.filter((r) => r.state === 'review').length;
@@ -6317,22 +6317,22 @@ function computeSolveSummary() {
     bad.push({ text: (totalIsl - uncovered.length) + ' of ' + totalIsl + ' islands are supported, ' + uncovered.length + ' without support near ' + zs, hint: 'Use Add Support on the marked islands, or re-solve with Heavy density', at: { x: uncovered[0].x, y: uncovered[0].y, z: uncovered[0].z } });
   }
   if (minMargin !== null && minMargin !== undefined) {
-    if (minMargin >= 3) good.push({ text: 'Peel margin is healthy (lowest ' + minMargin.toFixed(2) + 'x)' });
-    else if (minMargin >= 2) good.push({ text: 'Peel margin stays above 2x (lowest ' + minMargin.toFixed(2) + 'x)' });
+    if (minMargin >= 3) good.push({ text: 'Capability ratio is healthy (lowest ' + minMargin.toFixed(2) + 'x)' });
+    else if (minMargin >= 2) good.push({ text: 'Capability ratio stays above 2x (lowest ' + minMargin.toFixed(2) + 'x)' });
   }
   if (passLayerPct !== null && confPct >= targetPct) {
     if (passLayerPct >= 90) good.push({ text: passLayerPct + '% of layers at 90% or higher confidence' });
   }
   for (const bnd of bands.slice().sort((a, b) => a.minP - b.minP).slice(0, 3)) {
     const zTxt = bnd.zHi - bnd.zLo < 0.6 ? 'Z ' + fmtZ((bnd.zLo + bnd.zHi) / 2) + ' mm' : 'Z ' + fmtZ(bnd.zLo) + '-' + fmtZ(bnd.zHi) + ' mm';
-    const mTxt = bnd.minMargin !== null && Number.isFinite(bnd.minMargin) && bnd.minMargin < 90 ? ', ' + bnd.minMargin.toFixed(2) + 'x margin' : '';
+    const mTxt = bnd.minMargin !== null && Number.isFinite(bnd.minMargin) && bnd.minMargin < 90 ? ', ' + bnd.minMargin.toFixed(2) + 'x capability ratio' : '';
     const modeTxt = plainModeLabel(bnd.mode);
     const pctTxt = Math.round(bnd.minP * 100) + '% survival';
     bad.push({ text: 'Weak layers ' + zTxt.replace(/^Z /, 'at ').replace(/(\d)-(?=-?\d)/, '$1 to ') + ': ' + pctTxt + (modeTxt ? ', ' + modeTxt : '') + mTxt, hint: 'Re-solve with more passes or Heavy density, or add supports in this band with Add Support', at: { x: c.x, y: c.y, z: (bnd.zLo + bnd.zHi) / 2 } });
   }
   if (minMargin !== null && minMargin !== undefined && minMargin < 3 && !bands.length) {
     const wz = peel && Number.isFinite(Number(peel.worstLayerZMm)) ? Number(peel.worstLayerZMm) : null;
-    bad.push({ text: 'Low peel margin (min ' + minMargin.toFixed(2) + 'x)' + (wz !== null ? ' at Z ' + fmtZ(wz) + ' mm' : ''), at: wz !== null ? { x: c.x, y: c.y, z: wz } : null });
+    bad.push({ text: 'Low capability ratio (min ' + minMargin.toFixed(2) + 'x)' + (wz !== null ? ' at Z ' + fmtZ(wz) + ' mm' : ''), at: wz !== null ? { x: c.x, y: c.y, z: wz } : null });
   }
   const wc = weakContacts();
   if (wc.length) {
@@ -6340,7 +6340,7 @@ function computeSolveSummary() {
     const parts = [];
     if (nLow) parts.push(nLow + ' below 2.0x');
     if (nMid) parts.push(nMid + ' between 2.0x and 3.0x');
-    bad.push({ text: wc.length + (wc.length === 1 ? ' weak contact' : ' weak contacts') + ' below 3.0x margin (lowest ' + wc[0].margin.toFixed(2) + 'x)', hint: 'Re-solve with Heavy density or add nearby supports with Add Support', at: { x: wc[0].x, y: wc[0].y, z: wc[0].z } });
+    bad.push({ text: wc.length + (wc.length === 1 ? ' weak contact' : ' weak contacts') + ' below 3.0x capability ratio (lowest ' + wc[0].margin.toFixed(2) + 'x)', hint: 'Re-solve with Heavy density or add nearby supports with Add Support', at: { x: wc[0].x, y: wc[0].y, z: wc[0].z } });
   }
   const jumpZ = (j) => Number.isFinite(j.zMidMm) ? j.zMidMm : (j.zLoMm + j.zHiMm) / 2;
   const jumpsInWeak = jumps.filter((j) => bands.some((b) => jumpZ(j) >= b.zLo - 1 && jumpZ(j) <= b.zHi + 1));

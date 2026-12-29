@@ -265,7 +265,7 @@ export function createMonteCarloUI({ containerEl, getInput, getOptimizeInput, on
     el.ciPill.className = "supbadge " + band;
 
     const md = res.marginDistribution || {};
-    el.margins.textContent = "Margin p05 " + f2(md.p05) + "x | median " + f2(md.p50) + "x | p95 " + f2(md.p95) + "x";
+    el.margins.textContent = "Capability ratio p05 " + f2(md.p05) + "x | median " + f2(md.p50) + "x | p95 " + f2(md.p95) + "x";
     const srcLabel = res.source === "remote-worker" ? "remote worker" : (res.workerCount || 1) + " local workers";
     el.meta.textContent =
       (res.trialCount || 0) + " trials (" + (res.preset || "typical").replace("_", " ") + ") in " +

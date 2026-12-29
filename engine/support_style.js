@@ -239,8 +239,13 @@ export function resolveSupportStyle(requestedStyle, grid, opts = {}, bladeRuns =
     m.bladeTotalLengthMm >= 60 &&
     m.bladeRunCount >= 3 &&
     m.bladeEdgeDensity >= 0.08;
+  const hasCornerWrappedBlade =
+    Array.isArray(bladeRuns) &&
+    bladeRuns.some((r) => r && r.cornerWrapped) &&
+    m.bladeTotalLengthMm >= 12;
   if (
     hasRigidBladeDominance ||
+    hasCornerWrappedBlade ||
     m.top6NormalShare >= 0.55 ||
     (m.downFlatFraction >= 0.45 && m.top6NormalShare >= 0.40)
   ) {
