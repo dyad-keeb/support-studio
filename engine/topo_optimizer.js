@@ -42,6 +42,7 @@ import {
   detectBladeRuns,
   planNotchedBladeRun,
   emitNotchedBladeMesh,
+  emitRelocatedStarterAttachments,
   connectBladesWithTreeFeeds,
   dropUnlinkedGeometricBlades,
   bladePeelContacts,
@@ -1425,6 +1426,7 @@ export function optimizeSupports(partMesh, userOptions = {}) {
   for (let i = 0; i < blades.length; i++) {
     emitNotchedBladeMesh(mb, blades[i], grid, pointMinDistToGrid);
   }
+  emitRelocatedStarterAttachments(mb, blades, [branches, braces, [], trunks], grid, pointMinDistToGrid);
 
   for (let i = 0; i < braces.length; i++) {
     const br = braces[i];

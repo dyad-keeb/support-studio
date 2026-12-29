@@ -1727,6 +1727,45 @@ function trimCollidingBladeEnds(runs, grid, opts, pointMinDistFn) {
     if (run.nearHorizontalOverrun) trimmed.nearHorizontalOverrun = run.nearHorizontalOverrun;
     out.push(trimmed);
   }
+  // Where the blade edge actually meets the part. Stored overrun length includes the
+  // part shortfall, so it is not the contact end. Only overrun runs are measured.
+  for (const run of out) {
+    if (!run || !run.nearHorizontalOverrun || run.length < 2) continue;
+    const sArr = polylineMetrics(run);
+    const L = sArr[sArr.length - 1];
+    if (!(L > 1)) continue;
+    const contactTol = 0.15;
+    const dist = (q) => {
+      const p = samplePolyline(run, sArr, q);
+      return pointMinDistFn(grid, p.x, p.y, p.z, 3.0, -1);
+    };
+    const n = Math.max(1, Math.ceil(L / 0.1));
+    // Use the longest contiguous contact span so isolated near points do not extend it.
+    let best = null, curStart = -1, prevOn = false;
+    for (let i = 0; i <= n; i++) {
+      const q = L * i / n;
+      const on = dist(q) < contactTol;
+      if (on && !prevOn) curStart = q;
+      if (prevOn && !on || on && i === n) {
+        const endQ = on ? q : L * (i - 1) / n;
+        if (!best || endQ - curStart > best[1] - best[0]) best = [curStart, endQ];
+      }
+      prevOn = on;
+    }
+    if (best && best[1] - best[0] > 1.0) {
+      const refine = (inside, outside) => {
+        for (let k = 0; k < 6; k++) {
+          const mid = 0.5 * (inside + outside);
+          if (dist(mid) < contactTol) inside = mid; else outside = mid;
+        }
+        return inside;
+      };
+      let [c0, c1] = best;
+      if (c0 > 0) c0 = refine(c0, Math.max(0, c0 - L / n));
+      if (c1 < L) c1 = refine(c1, Math.min(L, c1 + L / n));
+      run.partContactSpanS = { s0: Number(c0.toFixed(3)), s1: Number(c1.toFixed(3)) };
+    }
+  }
   return out;
 }
 
@@ -2130,6 +2169,74 @@ export function planNotchedBladeRun(runPts, rawOpts = {}, runId = 0, raftZTop = 
     }
   }
 
+  // Overrun ends: the wedge is a void under the part. Its apex sits one wedge length
+  // inside the actual contact end, and the wedge opens at that end. Beyond it the
+  // overrun remains as a free lip. Use the final crack-stop positions to clamp short spans.
+  const contactSpan = runPts.partContactSpanS || null;
+  if (contactSpan && runPts.nearHorizontalOverrun) {
+    const arc = [0];
+    for (let i = 1; i < runPts.length; i++) {
+      arc.push(arc[i - 1] + Math.hypot(runPts[i].x - runPts[i - 1].x, runPts[i].y - runPts[i - 1].y, runPts[i].z - runPts[i - 1].z));
+    }
+    const interp = (from, to, v) => {
+      const q = Math.max(from[0], Math.min(from[from.length - 1], v));
+      let i = 0;
+      while (i < from.length - 2 && from[i + 1] < q) i++;
+      const d = from[i + 1] - from[i];
+      const f = d > 1e-9 ? (q - from[i]) / d : 0;
+      return to[i] + (to[i + 1] - to[i]) * f;
+    };
+    const toArc = (v) => interp(sArr, arc, v);
+    const toS = (v) => interp(arc, sArr, v);
+    const ov = runPts.nearHorizontalOverrun;
+    const c0 = Math.max(0, contactSpan.s0), c1 = Math.min(lengthMm, contactSpan.s1);
+    const a0 = toArc(c0), a1 = toArc(c1);
+    let changed = false;
+    for (const w of crackStarterEnds) {
+      const atStart = w.endIndex === 0;
+      const overrun = Number(atStart ? ov.startMm : ov.endMm) || 0;
+      if (!(overrun > 0)) continue;
+      const outside = atStart ? w.sStart < c0 - 0.01 : w.sEnd > c1 + 0.01;
+      if (!outside) continue;
+      const dir = atStart ? 1 : -1;
+      const outer = atStart ? c0 : c1;
+      const outerArc = toArc(outer);
+      // Keep some of the contact span solid; share the span when both ends have starters.
+      const others = crackStarterEnds.some((o) => o !== w);
+      let available = (a1 - a0) * (bothEndsHigh || others ? 0.35 : 0.5);
+      for (const h of crackStopNotches) {
+        const ha = toArc(h.s);
+        const inward = (ha - outerArc) * dir;
+        if (inward < 0) continue;
+        const room = inward - (Number(h.r) || dR) - 0.4;
+        available = Math.min(available, room);
+      }
+      const len = Math.min(Number(w.lengthMm) || wedgeNom, available);
+      if (!(len > 0.05)) continue;
+      const apex = toS(outerArc + dir * len);
+      // Use the slope across the relocated wedge itself.
+      const p0 = samplePolyline(runPts, sArr, Math.min(apex, outer));
+      const p1 = samplePolyline(runPts, sArr, Math.max(apex, outer));
+      const dh = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+      const slope = dh > 1e-6 ? (p1.z - p0.z) / dh : w.contactSlope;
+      Object.assign(w, {
+        sStart: Number((atStart ? outer : apex).toFixed(3)),
+        sEnd: Number((atStart ? apex : outer).toFixed(3)),
+        lengthMm: Number(len.toFixed(3)),
+        lengthAlongSMm: Number(Math.abs(apex - outer).toFixed(3)),
+        dropMm: Number((len * Math.sin(wedgeDeg * DEG)).toFixed(3)),
+        gapNormalMm: Number((len * Math.sin(wedgeDeg * DEG)).toFixed(3)),
+        contactSlope: Number(slope.toFixed(4)),
+        movedToContactEnd: true,
+      });
+      changed = true;
+    }
+    if (changed) {
+      const primary = crackStarterEnds.find((w) => w.endIndex === highEndIndex) || crackStarterEnds[0];
+      Object.assign(crackStarterEndCut, primary);
+    }
+  }
+
   crackStopNotches.sort((a, b) => a.s - b.s);
   crackStopHole.count = crackStopNotches.length;
   crackStopHole.shape = "D_open_on_contact_plane";
@@ -2311,6 +2418,8 @@ export function planContinuousBladeFeatures(blade, rawOpts = {}) {
 
 // Emit watertight outward-oriented mesh geometry for a planned notched blade with a
 // continuous unbroken contact crest and fracture neck (B5 continuous blade).
+const relocatedStarterProfiles = new WeakMap();
+
 export function emitNotchedBladeMesh(mb, blade, grid = null, pointMinDistFn = null) {
   if (!blade || !blade.spineSamples || blade.spineSamples.length < 2) return;
   const twHalf = blade.thicknessMm * 0.5;
@@ -2385,6 +2494,16 @@ export function emitNotchedBladeMesh(mb, blade, grid = null, pointMinDistFn = nu
       const alpha = Math.atan(m);
       const beta = atStart ? alpha + w.angleDeg * DEG : alpha - w.angleDeg * DEG;
       const horiz = Math.hypot(fr.x - fA.x, fr.y - fA.y);
+      const sOuter = atStart ? w.sStart : w.sEnd;
+      if (w.movedToContactEnd && (atStart ? s <= sOuter : s >= sOuter)) {
+        // Hold the free overrun lip at the drop reached where the wedge opens.
+        const fO = bladeFrameAt(blade, sOuter);
+        const hO = Math.hypot(fO.x - fA.x, fO.y - fA.y);
+        const zO = fA.zEdge + embed + Math.tan(beta) * hO * (atStart ? -1 : 1);
+        const drop = Math.max(0, fO.zEdge + embed - zO);
+        if (contactTop - drop < z) z = contactTop - drop;
+        continue;
+      }
       const zLine = fA.zEdge + embed + Math.tan(beta) * horiz * (atStart ? -1 : 1);
       if (zLine < z) z = zLine;
     }
@@ -2418,6 +2537,8 @@ export function emitNotchedBladeMesh(mb, blade, grid = null, pointMinDistFn = nu
     zStripBot = Math.max(zStripBot, fr.zBot + 0.05);
     return { fr, zCrest, zNeck, zFlare, zStripBot };
   };
+  if (starterList.some((w) => w.movedToContactEnd)) relocatedStarterProfiles.set(blade, prof);
+  else relocatedStarterProfiles.delete(blade);
   const P = (fr, hw, z, side) => [fr.x + fr.nx * hw * side, fr.y + fr.ny * hw * side, z];
   const PT = (s, hw, z, side) => { const fr = bladeFrameAt(blade, s); return P(fr, hw, z, side); };
 
@@ -2724,6 +2845,362 @@ export function emitNotchedBladeMesh(mb, blade, grid = null, pointMinDistFn = nu
       if (ribSecs.length >= 2) pushWatertightLoft4(mb, ribSecs);
     }
   }
+}
+
+const connectorRayIndexes = new WeakMap();
+const CONNECTOR_PART_CLEARANCE_MM = 0.25;
+
+const connectorLerp = (a, b, t) => [
+  a[0] + (b[0] - a[0]) * t,
+  a[1] + (b[1] - a[1]) * t,
+  a[2] + (b[2] - a[2]) * t,
+];
+
+function connectorPoint(A, B, u, v, w) {
+  const at = (S) => connectorLerp(connectorLerp(S[0], S[1], u), connectorLerp(S[3], S[2], u), v);
+  return connectorLerp(at(A), at(B), w);
+}
+
+function connectorSection(S, trim) {
+  const u0 = trim[0], u1 = 1 - trim[1], v0 = trim[2], v1 = 1 - trim[3];
+  return [
+    connectorPoint(S, S, u0, v0, 0),
+    connectorPoint(S, S, u1, v0, 0),
+    connectorPoint(S, S, u1, v1, 0),
+    connectorPoint(S, S, u0, v1, 0),
+  ];
+}
+
+function connectorInsidePart(grid, p) {
+  const P = grid.positions, bd = grid.bounds;
+  if (!P || !bd) return true;
+  if (p[0] < bd.minX || p[0] > bd.maxX || p[1] < bd.minY || p[1] > bd.maxY ||
+      p[2] < bd.minZ || p[2] > bd.maxZ) return false;
+  let idx = connectorRayIndexes.get(grid);
+  if (!idx) {
+    let cell = 3.0;
+    while (((bd.maxX - bd.minX) / cell + 1) * ((bd.maxY - bd.minY) / cell + 1) > 4096) cell *= 2;
+    const minX = bd.minX - 0.001, minY = bd.minY - 0.001;
+    const nx = Math.max(1, Math.ceil((bd.maxX - minX) / cell) + 1);
+    const ny = Math.max(1, Math.ceil((bd.maxY - minY) / cell) + 1);
+    const buckets = Array.from({ length: nx * ny }, () => []);
+    const large = [];
+    const clamp = (v, n) => Math.max(0, Math.min(n - 1, v));
+    for (let t = 0; t + 8 < P.length; t += 9) {
+      const i0 = clamp(Math.floor((Math.min(P[t], P[t + 3], P[t + 6]) - minX) / cell), nx);
+      const i1 = clamp(Math.floor((Math.max(P[t], P[t + 3], P[t + 6]) - minX) / cell), nx);
+      const j0 = clamp(Math.floor((Math.min(P[t + 1], P[t + 4], P[t + 7]) - minY) / cell), ny);
+      const j1 = clamp(Math.floor((Math.max(P[t + 1], P[t + 4], P[t + 7]) - minY) / cell), ny);
+      if ((i1 - i0 + 1) * (j1 - j0 + 1) > 64) { large.push(t); continue; }
+      for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) buckets[j * nx + i].push(t);
+    }
+    idx = { nx, ny, buckets, large, minX, minY, cell };
+    connectorRayIndexes.set(grid, idx);
+  }
+  const x = p[0] + 0.0000137, y = p[1] + 0.0000271;
+  const i = Math.floor((x - idx.minX) / idx.cell), j = Math.floor((y - idx.minY) / idx.cell);
+  if (i < 0 || j < 0 || i >= idx.nx || j >= idx.ny) return false;
+  const hits = [];
+  const test = (t) => {
+    const ax = P[t], ay = P[t + 1], bx = P[t + 3], by = P[t + 4], cx = P[t + 6], cy = P[t + 7];
+    if (x < Math.min(ax, bx, cx) || x > Math.max(ax, bx, cx) ||
+        y < Math.min(ay, by, cy) || y > Math.max(ay, by, cy)) return;
+    const d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+    if (Math.abs(d) < 1e-12) return;
+    const l1 = ((by - cy) * (x - cx) + (cx - bx) * (y - cy)) / d;
+    const l2 = ((cy - ay) * (x - cx) + (ax - cx) * (y - cy)) / d;
+    const l3 = 1 - l1 - l2;
+    if (l1 < 0 || l2 < 0 || l3 < 0) return;
+    const z = l1 * P[t + 2] + l2 * P[t + 5] + l3 * P[t + 8];
+    if (z > p[2]) hits.push(z);
+  };
+  for (const t of idx.buckets[j * idx.nx + i]) test(t);
+  for (const t of idx.large) test(t);
+  hits.sort((a, b) => a - b);
+  let count = 0;
+  for (let k = 0; k < hits.length; k++) if (k === 0 || hits[k] - hits[k - 1] > 1e-6) count++;
+  return (count & 1) === 1;
+}
+
+function connectorSpineDistance(b, x, y) {
+  let best = Infinity;
+  const sp = b.spineSamples;
+  for (let i = 1; i < sp.length; i++) {
+    const a = sp[i - 1], c = sp[i];
+    const dx = c.x - a.x, dy = c.y - a.y, l2 = dx * dx + dy * dy;
+    const t = l2 > 1e-12 ? Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / l2)) : 0;
+    best = Math.min(best, Math.hypot(x - a.x - dx * t, y - a.y - dy * t));
+  }
+  return best;
+}
+
+// Restore connections that previously rested on the top of a blade whose starter moved.
+// Emit only local extensions below the attached support; leave the lower blade's wedge open.
+export function emitRelocatedStarterAttachments(mb, blades, structures = [], grid = null, pointMinDistFn = null) {
+  const list = (blades || []).filter((b) => b && b.spineSamples && b.spineSamples.length >= 2);
+  const lowered = list.filter((b) => relocatedStarterProfiles.has(b));
+  if (!lowered.length) return 0;
+  let emitted = 0;
+  const project = (b, x, y) => {
+    const sp = b.spineSamples;
+    let best = null;
+    for (let i = 1; i < sp.length; i++) {
+      const a = sp[i - 1], c = sp[i];
+      const dx = c.x - a.x, dy = c.y - a.y, l2 = dx * dx + dy * dy;
+      if (l2 < 1e-12) continue;
+      const t = ((x - a.x) * dx + (y - a.y) * dy) / l2;
+      if (t < 0 || t > 1) continue;
+      const d = Math.hypot(x - (a.x + dx * t), y - (a.y + dy * t));
+      if (!best || d < best.d) best = { d, s: a.s + (c.s - a.s) * t };
+    }
+    if (!best) return null;
+    const pr = relocatedStarterProfiles.get(b)(best.s);
+    const embed = (b.teeth && b.teeth.length) ? (b.teeth[0].zCrest - b.teeth[0].z) : 0.03;
+    return { ...best, fr: pr.fr, oldTop: pr.fr.zEdge + embed, newTop: pr.zCrest };
+  };
+  // Check edges, faces and interior of each loft segment. Distance to the part
+  // is 1-Lipschitz, so a center farther away than clearance plus cell radius
+  // proves that the whole cell is clear.
+  const segmentClear = (A, B, required = CONNECTOR_PART_CLEARANCE_MM) => {
+    if (!grid || !pointMinDistFn) return false;
+    for (const p of [...A, ...B]) {
+      if (!p.every(Number.isFinite)) return false;
+      if (!(pointMinDistFn(grid, p[0], p[1], p[2], required, -1) >= required)) return false;
+    }
+    const stack = [[0, 1, 0, 1, 0, 1]];
+    let visited = 0;
+    while (stack.length) {
+      if (++visited > 20000) return false;
+      const cell = stack.pop();
+      const [u0, u1, v0, v1, w0, w1] = cell;
+      const u = (u0 + u1) / 2, v = (v0 + v1) / 2, w = (w0 + w1) / 2;
+      const c = connectorPoint(A, B, u, v, w);
+      let radius = 0;
+      for (let k = 0; k < 8; k++) {
+        const p = connectorPoint(A, B, k & 1 ? u1 : u0, k & 2 ? v1 : v0, k & 4 ? w1 : w0);
+        radius = Math.max(radius, Math.hypot(p[0] - c[0], p[1] - c[1], p[2] - c[2]));
+      }
+      const d = pointMinDistFn(grid, c[0], c[1], c[2], required + radius + 0.001, -1);
+      if (!(d >= required)) return false;
+      if (d >= required + radius) continue;
+      if (radius <= 0.01) {
+        // Check the corners as well before accepting a cell at sampling resolution.
+        for (let k = 0; k < 8; k++) {
+          const p = connectorPoint(A, B, k & 1 ? u1 : u0, k & 2 ? v1 : v0, k & 4 ? w1 : w0);
+          if (!(pointMinDistFn(grid, p[0], p[1], p[2], required, -1) >= required)) return false;
+        }
+        continue;
+      }
+      const lengths = [0, 1, 2].map((axis) => {
+        let len = 0;
+        for (let k = 0; k < 4; k++) {
+          const lo = [u0, v0, w0], hi = [u0, v0, w0];
+          const others = [0, 1, 2].filter((a) => a !== axis);
+          lo[others[0]] = hi[others[0]] = k & 1 ? cell[others[0] * 2 + 1] : cell[others[0] * 2];
+          lo[others[1]] = hi[others[1]] = k & 2 ? cell[others[1] * 2 + 1] : cell[others[1] * 2];
+          hi[axis] = cell[axis * 2 + 1];
+          const a = connectorPoint(A, B, ...lo), b = connectorPoint(A, B, ...hi);
+          len = Math.max(len, Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]));
+        }
+        return len;
+      });
+      let axis = 0;
+      if (lengths[1] > lengths[axis]) axis = 1;
+      if (lengths[2] > lengths[axis]) axis = 2;
+      const first = cell.slice(), second = cell.slice();
+      const mid = (cell[axis * 2] + cell[axis * 2 + 1]) / 2;
+      first[axis * 2 + 1] = mid;
+      second[axis * 2] = mid;
+      stack.push(first, second);
+    }
+    return !connectorInsidePart(grid, connectorPoint(A, B, 0.5, 0.5, 0.5));
+  };
+
+  // If the full connector is too close to the part, trim its sides while keeping
+  // an overlap with both supports. Trimming never changes the blade starter wedge.
+  const fitConnector = (original, isClear, overlap, twoAxes = false) => {
+    if (isClear(original, CONNECTOR_PART_CLEARANCE_MM)) return original;
+    const initialOverlap = overlap(original);
+    if (initialOverlap.some((v) => v <= 0)) return null;
+    const S = original[0];
+    const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    const widths = [dist(S[0], S[1]), dist(S[0], S[3])];
+    const score = (cand) => {
+      const sections = cand;
+      let penalty = 0;
+      const pairs = sections.length === 1 ? 1 : sections.length - 1;
+      for (let s = 0; s < pairs; s++) {
+        const A = sections[s], B = sections[Math.min(s + 1, sections.length - 1)];
+        for (let i = 0; i <= 8; i++) for (let j = 0; j <= 4; j++) {
+          for (let k = 0; k <= 1; k++) {
+            const p = connectorPoint(A, B, i / 8, j / 4, k);
+            const d = pointMinDistFn(grid, p[0], p[1], p[2], CONNECTOR_PART_CLEARANCE_MM + 0.1, -1);
+            penalty += Math.max(0, CONNECTOR_PART_CLEARANCE_MM + 0.02 - d);
+          }
+        }
+      }
+      return -penalty;
+    };
+    let state = [0, 0, 0, 0];
+    for (let iter = 0; iter < 80; iter++) {
+      let best = null;
+      for (let side = 0; side < (twoAxes ? 4 : 2); side++) {
+        const axis = side >> 1;
+        const next = state.slice();
+        next[side] += 0.04 / Math.max(widths[axis], 1e-6);
+        const remaining = (1 - next[axis * 2] - next[axis * 2 + 1]) * widths[axis];
+        if (remaining < Math.min(0.20, widths[axis]) - 1e-9) continue;
+        const cand = original.map((sec) => connectorSection(sec, next));
+        const ov = overlap(cand);
+        if (ov.some((v, k) => v + 1e-9 < Math.min(0.15, initialOverlap[k] * 0.5) || v <= 0)) continue;
+        if (isClear(cand, CONNECTOR_PART_CLEARANCE_MM + 0.02)) return cand;
+        const sc = score(cand);
+        if (!best || sc > best.sc + 1e-9) best = { next, cand, sc };
+      }
+      if (!best) return null;
+      if (isClear(best.cand, CONNECTOR_PART_CLEARANCE_MM + 0.01)) return best.cand;
+      state = best.next;
+    }
+    return null;
+  };
+
+  for (const lo of lowered) {
+    const loHalf = lo.spineWidthMm * 0.5;
+    for (const up of list) {
+      if (up === lo) continue;
+      const sp = up.spineSamples;
+      const L = sp[sp.length - 1].s;
+      const upHalf = up.spineWidthMm * 0.5;
+      const n = Math.max(1, Math.ceil(L / 0.2));
+      let secs = [];
+      const flush = () => {
+        if (secs.length >= 2) { pushWatertightLoft4(mb, secs); emitted++; }
+        secs = [];
+      };
+      for (let i = 0; i <= n; i++) {
+        const uf = bladeFrameAt(up, sp[0].s + (L - sp[0].s) * i / n);
+        const q = project(lo, uf.x, uf.y);
+        if (!q) { flush(); continue; }
+        const movedCut = (lo.crackStarterEnds || []).some((w) => w.movedToContactEnd &&
+          (w.endIndex === 0 ? q.s < w.sEnd : q.s > w.sStart));
+        if (!movedCut || q.oldTop - q.newTop < 0.01) { flush(); continue; }
+
+        // Measure lateral overlap across the lower blade, allowing crossing blades.
+        const lf = q.fr;
+        const upperHalfOnLower = upHalf;
+        const lateralGap = Math.max(0, q.d - upperHalfOnLower);
+        const originallyResting = uf.zEdge > q.oldTop + 0.3 &&
+          uf.zBot <= q.oldTop + 0.10 && uf.zBot > q.newTop - 0.05 &&
+          lateralGap < loHalf + 0.05;
+        if (!originallyResting) { flush(); continue; }
+
+        // Bridge the lateral offset between the two blades as well as the vertical gap.
+        const lat = (lf.x - uf.x) * uf.nx + (lf.y - uf.y) * uf.ny;
+        // Use the overlap along the upper blade normal; transverse direction is handled below.
+        const sideA = Math.min(-upHalf, lat - Math.min(loHalf, upHalf));
+        const sideB = Math.max(upHalf, lat + Math.min(loHalf, upHalf));
+        let ax = uf.x + uf.nx * sideA, ay = uf.y + uf.ny * sideA;
+        let bx = uf.x + uf.nx * sideB, by = uf.y + uf.ny * sideB;
+        const alignment = Math.abs(uf.nx * lf.nx + uf.ny * lf.ny);
+        if (alignment < 0.5) {
+          // Crossing blades: put the short vertical connector on the lower blade center.
+          ax = lf.x - lf.nx * Math.min(loHalf, upHalf);
+          ay = lf.y - lf.ny * Math.min(loHalf, upHalf);
+          bx = lf.x + lf.nx * Math.min(loHalf, upHalf);
+          by = lf.y + lf.ny * Math.min(loHalf, upHalf);
+        }
+        const bottom = Math.max(lf.zBot + 0.05, Math.min(uf.zBot - 0.03, q.newTop - 0.15));
+        const top = uf.zBot + 0.12;
+        if (top <= bottom) { flush(); continue; }
+        const original = [[[ax, ay, bottom], [bx, by, bottom], [bx, by, top], [ax, ay, top]]];
+        const overlap = (cand) => {
+          const S = cand[0];
+          const width = Math.hypot(S[1][0] - S[0][0], S[1][1] - S[0][1]);
+          let upper = 0, lower = 0;
+          const samples = 40;
+          for (let k = 0; k < samples; k++) {
+            const p = connectorLerp(S[0], S[1], (k + 0.5) / samples);
+            if (connectorSpineDistance(up, p[0], p[1]) <= upHalf + 1e-6) upper += width / samples;
+            if (connectorSpineDistance(lo, p[0], p[1]) <= loHalf + 1e-6) lower += width / samples;
+          }
+          return [upper, lower];
+        };
+        const prev = secs.length ? secs[secs.length - 1] : null;
+        let fitted = fitConnector(original,
+          (cand, req) => segmentClear(prev || cand[0], cand[0], req) &&
+            (!prev || segmentClear(cand[0], cand[0], req)),
+          overlap);
+        if (!fitted && prev) {
+          // Start a separate connector if the joint with the previous section cannot clear.
+          flush();
+          fitted = fitConnector(original,
+            (cand, req) => segmentClear(cand[0], cand[0], req), overlap);
+        }
+        if (!fitted) { flush(); continue; }
+        secs.push(fitted[0]);
+      }
+      flush();
+    }
+
+    // Struts whose lower end originally rested on this blade.
+    for (const group of structures || []) {
+      for (const item of group || []) {
+        if (!item) continue;
+        const segs = Array.isArray(item.segments) && item.segments.length ? item.segments : [item];
+        for (const seg of segs) {
+          for (const e of [0, 1]) {
+            const o = 1 - e;
+            const x = seg["x" + e], y = seg["y" + e], z = seg["z" + e], zo = seg["z" + o];
+            if (![x, y, z, zo].every(Number.isFinite) || zo <= z + 0.05) continue;
+            const q = project(lo, x, y);
+            if (!q || q.oldTop - q.newTop < 0.01) continue;
+            const cut = (lo.crackStarterEnds || []).some((w) => w.movedToContactEnd &&
+              (w.endIndex === 0 ? q.s < w.sEnd : q.s > w.sStart));
+            if (!cut) continue;
+            const r = Math.max(0.12, Number(seg["r" + e]) || (Number(item.diameterMm) || 0.4) * 0.5);
+            if (q.d > loHalf + r * 0.5) continue;
+            if (z < q.oldTop - 0.30 || z > q.oldTop + 0.30 || z - r >= q.oldTop + 0.30) continue;
+            if (z <= q.newTop - 0.05) continue;
+            const lf = q.fr;
+            const bottom = Math.max(lf.zBot + 0.05, q.newTop - 0.15);
+            const hw = Math.max(0.12, Math.min(r, loHalf));
+            const lat = (x - lf.x) * lf.nx + (y - lf.y) * lf.ny;
+            const a = Math.min(-hw, lat - hw), b = Math.max(hw, lat + hw);
+            // Limit the connector to the width needed to join the strut and blade.
+            const tangent = [-lf.ny, lf.nx];
+            const cx = lf.x, cy = lf.y;
+            const along = (x - lf.x) * tangent[0] + (y - lf.y) * tangent[1];
+            const mx = cx + tangent[0] * along, my = cy + tangent[1] * along;
+            const ring = [[a, -hw], [b, -hw], [b, hw], [a, hw]].map(([u, v]) =>
+              [mx + lf.nx * u + tangent[0] * v, my + lf.ny * u + tangent[1] * v]);
+            const bottomRing = ring.map((p) => [p[0], p[1], bottom]);
+            const topRing = ring.map((p) => [p[0], p[1], z + 0.05]);
+            if (z + 0.05 <= bottom) continue;
+            const overlap = (cand) => {
+              const S = cand[0];
+              const area = Math.hypot(S[1][0] - S[0][0], S[1][1] - S[0][1]) *
+                Math.hypot(S[3][0] - S[0][0], S[3][1] - S[0][1]);
+              let strut = 0, lower = 0;
+              const samples = 12;
+              for (let i = 0; i < samples; i++) for (let j = 0; j < samples; j++) {
+                const p = connectorPoint(S, S, (i + 0.5) / samples, (j + 0.5) / samples, 0);
+                if (Math.hypot(p[0] - x, p[1] - y) <= r + 1e-6) strut += area / (samples * samples);
+                if (connectorSpineDistance(lo, p[0], p[1]) <= loHalf + 1e-6) lower += area / (samples * samples);
+              }
+              // Return equivalent widths for the common minimum-overlap test.
+              return [Math.sqrt(strut), Math.sqrt(lower)];
+            };
+            const fitted = fitConnector([bottomRing, topRing],
+              (cand, req) => segmentClear(cand[0], cand[1], req), overlap, true);
+            if (!fitted) continue;
+            pushWatertightLoft4(mb, fitted);
+            emitted++;
+          }
+        }
+      }
+    }
+  }
+  return emitted;
 }
 
 // Plan vaulted >=54 deg buttress piers transitioning unobstructed blade undersides cleanly down to the raft.

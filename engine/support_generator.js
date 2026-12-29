@@ -14,6 +14,7 @@ import {
   detectBladeRuns,
   planNotchedBladeRun,
   emitNotchedBladeMesh,
+  emitRelocatedStarterAttachments,
   planBladeUndersideButtresses,
   connectBladesWithTreeFeeds,
   dropUnlinkedGeometricBlades,
@@ -3501,6 +3502,7 @@ export function generateSupports(partMesh, userOptions = {}) {
     }
     emitNotchedBladeMesh(mb, bl, grid, pointMinDistToGrid);
   }
+  emitRelocatedStarterAttachments(mb, bladeEdges, [branches, braces, windowTies, trunks], grid, pointMinDistToGrid);
 
   for (let i = 0; i < braces.length; i++) {
     const br = braces[i];
