@@ -4,6 +4,7 @@
 // Zero-dependency ES module: runs in Browser Web Worker and Headless Node.
 
 import { searchAutoPose, transformPartPositions } from "./autopose.js";
+import { createFaceAngleEvaluator, resolvePreferredFaceAngle } from "./face_angle.js";
 import { optimizeSupports, DEFAULT_TOPO_OPTIONS } from "./topo_optimizer.js";
 import { generateSupports, DEFAULT_SUPPORT_OPTIONS } from "./support_generator.js";
 import { runClearanceGate } from "./clearance_gate.js";
@@ -2308,6 +2309,296 @@ async function optimizeSingleDensity(input = {}) {
 
   }
 
+  // ---------------------------------------------------------------- Face-angle report and deferred pass
+  // Record how the winning pose sits against the printer's preferred face angle. The pass that may
+  // swap in a pose with less shallow large-face area runs once per solve, after automatic density
+  // selection has picked the winner (see applyFaceAnglePass), so it never repeats per density.
+  let faceAngle = null;
+  let faceAnglePass = null;
+  const preferredFaceAngle = resolvePreferredFaceAngle(input);
+  if (preferredFaceAngle !== null && verified && verified.pose) {
+    try {
+      const faEval = createFaceAngleEvaluator(basePositions, preferredFaceAngle);
+      const rotOf = (c) => (c && c.pose && !c.pose.keepCurrent ? c.pose.rotationDeg : { rx: 0, ry: 0, rz: 0 });
+      const reportOf = (fa, extra) => ({
+        preferredDeg: Number(preferredFaceAngle.toFixed(1)),
+        minLargeFaceAngleDeg: Number(fa.minLargeFaceAngleDeg.toFixed(1)),
+        shallowFraction: Number(fa.shallowFraction.toFixed(3)),
+        changed: false,
+        ...(extra || {}),
+      });
+      faceAngle = reportOf(faEval.evaluate(rotOf(verified)));
+      faceAnglePass = async () => {
+        const winFa = faEval.evaluate(rotOf(verified));
+        const rotBefore = rotOf(verified);
+        faceAngle = reportOf(winFa);
+        if (!allowOrientationChange || !(winFa.cost > 0.005) || supportEngine !== "organized") return { verified, verifiedTopoOpts, faceAngle };
+        const winCornerFirst = !(verified.edgeStart || verified.faceStart);
+        const winOverall = Number(verified.summary?.overallProb ?? 0);
+        const winGate = gateRank(verified.gateVerdict || verified.sup?.gate?.verdict);
+        // Replacement guards. A pose with less shallow face area is only taken when it keeps the
+        // existing confidence, gate, island and corner-first checks and does not give up much
+        // support strength: the capability ratio must not leave the healthy band (3.0x and up),
+        // and below that band it may drop only a little; support resin must not grow much; and a
+        // clean blade-supported pose (grounded blade, at most 2 tips) must not turn into a
+        // tip-supported or cluttered one.
+        const CAP_HEALTHY = 3.0;
+        const CAP_MAX_DROP_ABS = 0.15;
+        const CAP_MAX_DROP_FRAC = 0.10;
+        const RESIN_MAX_GROWTH = 0.15;
+        const CLEAN_BLADE_MAX_TIPS = 2;
+        const SMALL_GAIN_DEG = 8;
+        const capOf = (c) => {
+          const v = Number(c?.summary?.minMargin);
+          return Number.isFinite(v) ? v : null;
+        };
+        const volOf = (c) => {
+          const v = Number(c?.volumeMm3);
+          if (Number.isFinite(v) && v > 0) return v;
+          return c?.sup?.positions ? supportMeshVolumeMm3(c.sup.positions) : null;
+        };
+        const winCap = capOf(verified);
+        const winVol = volOf(verified);
+        const winTips = Number(verified.tipCount ?? verified.sup?.stats?.tipCount ?? 0);
+        const winBlades = Array.isArray(verified.sup?.blades) ? verified.sup.blades.length : 0;
+        const winCleanBlade = Boolean(verified.hasGroundedBlade) && winTips <= CLEAN_BLADE_MAX_TIPS;
+        const strengthIssue = (c) => {
+          const cap = capOf(c);
+          if (winCap !== null && cap !== null) {
+            if (winCap >= CAP_HEALTHY && cap < CAP_HEALTHY) return "capability ratio would drop out of the healthy band";
+            if (cap < CAP_HEALTHY && (cap < winCap - CAP_MAX_DROP_ABS || cap < winCap * (1 - CAP_MAX_DROP_FRAC))) return "capability ratio would drop";
+          }
+          const vol = volOf(c);
+          if (winVol && vol && vol > winVol * (1 + RESIN_MAX_GROWTH)) return "support resin would grow too much";
+          const tips = Number(c.tipCount ?? 0);
+          if (winCleanBlade && (!c.hasGroundedBlade || tips > CLEAN_BLADE_MAX_TIPS)) return "clean blade-supported pose would be given up";
+          if (Array.isArray(c.sup?.blades) && winBlades > 0 && c.sup.blades.length === 0 && tips > winTips) return "blade support would be given up for tips";
+          if (tips > winTips + Math.max(3, Math.ceil(0.25 * winTips))) return "supports would get more cluttered";
+          return null;
+        };
+        const screenOk = (c) => {
+          if (!c || c === verified || !c.summary) return false;
+          const fa = faEval.evaluate(rotOf(c));
+          if (!(fa.cost < winFa.cost - 0.01)) return false;
+          if (winCornerFirst && (c.edgeStart || c.faceStart)) return false;
+          // Screening confidence is a coarse proxy, so only skip candidates that are clearly weak here;
+          // the full-quality re-check below decides.
+          if (Number(c.summary.overallProb ?? 0) < Math.min(winOverall, targetConfidence) - 0.10) return false;
+          if (gateRank(c.gateVerdict) < winGate) return false;
+          if (Number.isFinite(c.islands) && Number.isFinite(verified.islands) && c.islands > verified.islands) return false;
+          return true;
+        };
+        const rejected = [];
+        const fullChecked = new Set();
+        let fullChecks = 0;
+        const MAX_FULL_CHECKS = 4;
+        // Small rotations may use at most this many full checks, so the wider search keeps some.
+        const MAX_SMALL_FULL_CHECKS = 2;
+        const accepted = [];
+        // Full-quality re-check of candidates in order; records every acceptable candidate.
+        const tryFull = async (list, stageLabel, limit = MAX_FULL_CHECKS) => {
+          for (const cand of list) {
+            if (fullChecks >= Math.min(MAX_FULL_CHECKS, limit)) break;
+            if (fullChecked.has(cand)) continue;
+            fullChecked.add(cand);
+            const issue = strengthIssue(cand);
+            if (issue) { rejected.push(issue); continue; }
+            fullChecks++;
+            await yieldToGc();
+            const evFa = evaluatePoseWithSupports(cand.pose, { ...(cand.topoOpts || verifiedTopoOpts || {}) }, Math.max(48, stage4Trials || finalTrials), seed + 8881, true);
+            const evOverall = Number(evFa?.summary?.overallProb ?? 0);
+            const evGate = gateRank(evFa?.gateVerdict || evFa?.sup?.gate?.verdict);
+            const evIslands = evFa?.islands;
+            let why = null;
+            if (!(evFa && evFa.sup && evFa.sup.positions)) why = "no supports";
+            else if (!(evOverall >= winOverall - 0.03 && (winOverall < targetConfidence || evOverall >= targetConfidence))) why = "confidence target";
+            else if (!(evGate >= winGate)) why = "gate";
+            else if (Number.isFinite(evIslands) && Number.isFinite(verified.islands) && evIslands > verified.islands) why = "islands";
+            else why = strengthIssue(evFa);
+            const candFa = faEval.evaluate(rotOf(cand));
+            iterations.push({
+              step: iterations.length + 1,
+              stage: "face_angle",
+              basinLabel: cand.basinLabel || cand.pose.label,
+              rotationDeg: rotOf(cand),
+              overallPct: evFa?.summary?.overallPct,
+              minZPct: evFa?.summary?.minZPct,
+              worstZBand: evFa?.summary?.worstZBand,
+              dominantMode: evFa?.summary?.worstMode,
+              action: (why ? "Tried" : "Kept") + " " + stageLabel + " (preferred " + preferredFaceAngle.toFixed(1) + " deg, lowest large face " +
+                winFa.minLargeFaceAngleDeg.toFixed(1) + " -> " + candFa.minLargeFaceAngleDeg.toFixed(1) + " deg)" + (why ? "; not kept: " + why : ""),
+              supportVolumeMm3: Number((evFa?.volumeMm3 || 0).toFixed(0)),
+            });
+            if (!why) accepted.push({ evFa, cand, candFa, kind: stageLabel.startsWith("small") ? "small_rotation" : "wide_search" });
+            else rejected.push(why);
+          }
+          return null;
+        };
+        const accept = (hit, kind) => {
+          hit.evFa.basinLabel = hit.cand.basinLabel || hit.cand.pose.label;
+          faceAngle = reportOf(faEval.evaluate(rotOf(hit.evFa)), { changed: true, previousRotationDeg: { ...rotBefore }, replacement: kind });
+          return { verified: hit.evFa, verifiedTopoOpts: { ...(hit.cand.topoOpts || verifiedTopoOpts || {}) }, faceAngle };
+        };
+
+        // Place new face-angle candidates the way the winning pose is placed on the plate.
+        // Auto-Pose corner placements and the corner placement used here can sit a few mm apart
+        // on the plate, and the peel result depends on where the part sits, so a candidate placed
+        // differently from the winner is not compared fairly. Shift each new candidate so its
+        // footprint meets the same plate corner (or plate center) as the winner's footprint.
+        const winPoseForPlace = verified.pose && !verified.pose.keepCurrent ? verified.pose : null;
+        const winPosLabel = String((winPoseForPlace && winPoseForPlace.posLabel) || "");
+        const placeCorner = /^(front|back)-(left|right)$/.test(winPosLabel) ? winPosLabel : "front-left";
+        const winPlaceZ = Number(winPoseForPlace && winPoseForPlace.offsetMm ? winPoseForPlace.offsetMm.z : NaN);
+        const placedBoundsOf = (pose) => boundsOf(transformPartPositions(basePositions, {
+          rotationDeg: pose.rotationDeg, offsetMm: pose.offsetMm, absoluteZ: true,
+        }));
+        const winPlacedBounds = winPoseForPlace ? placedBoundsOf(winPoseForPlace) : null;
+        const placeFaceAngleCandidate = (rot) => {
+          const p = cornerPlacementForOrientation(basePositions, origBounds, rot, plateBounds, placeCorner, Number.isFinite(winPlaceZ) ? winPlaceZ : 6.0);
+          if (!p || !winPlacedBounds) return p;
+          const cb = placedBoundsOf(p);
+          let dx = 0, dy = 0;
+          if (winPosLabel === "center" || winPosLabel === "current" || !winPosLabel) {
+            dx = winPlacedBounds.cx - cb.cx;
+            dy = winPlacedBounds.cy - cb.cy;
+          } else {
+            dx = placeCorner.endsWith("left") ? winPlacedBounds.minX - cb.minX : winPlacedBounds.maxX - cb.maxX;
+            if (placeCorner.startsWith("front")) dy = winPlacedBounds.minY - cb.minY;
+            else if (placeCorner.startsWith("back")) dy = winPlacedBounds.maxY - cb.maxY;
+            else dy = winPlacedBounds.cy - cb.cy;
+            if (winPosLabel.endsWith("edge")) dx = winPlacedBounds.cx - cb.cx;
+          }
+          if (Math.abs(dx) < 0.005 && Math.abs(dy) < 0.005) return p;
+          return { ...p, offsetMm: { ...p.offsetMm, x: Number((p.offsetMm.x + dx).toFixed(2)), y: Number((p.offsetMm.y + dy).toFixed(2)) } };
+        };
+
+        // Step 1: small rotations of the winning pose (tilt only, up to 30 deg from it, 5 deg steps).
+        // These keep the character of the chosen pose while lifting a shallow face.
+        const winRz = Number(rotBefore.rz) || 0;
+        const small = [];
+        for (let dx = -30; dx <= 30; dx += 5) {
+          for (let dy = -30; dy <= 30; dy += 5) {
+            if (dx === 0 && dy === 0) continue;
+            const rot = { rx: (Number(rotBefore.rx) || 0) + dx, ry: (Number(rotBefore.ry) || 0) + dy, rz: winRz };
+            const fa = faEval.evaluate(rot);
+            if (!(fa.cost < winFa.cost - 0.01)) continue;
+            small.push({ rot, cost: fa.cost, dist: Math.hypot(dx, dy) });
+          }
+        }
+        // Spread the screened candidates across tilt sizes so gentle tilts are tried too, not only
+        // the lowest-penalty ones (which tend to be the largest tilts). Each tilt band (up to 10 deg,
+        // 10 to 20 deg, 20 to 30 deg) offers its lowest-penalty candidate, and the candidate with the
+        // best penalty reduction per degree of tilt is added as well.
+        const bandOf = (d) => (d <= 10 + 1e-6 ? 0 : d <= 20 + 1e-6 ? 1 : 2);
+        const byCost = (a, b) => (Math.abs(a.cost - b.cost) <= 0.005 ? a.dist - b.dist : a.cost - b.cost);
+        const order = [];
+        for (const band of [0, 1, 2]) {
+          const inBand = small.filter((q) => bandOf(q.dist) === band).sort(byCost);
+          if (inBand.length) order.push(inBand[0]);
+        }
+        const gainPerDeg = (q) => (winFa.cost - q.cost) / Math.max(5, q.dist);
+        const efficient = small.slice().sort((a, b) => gainPerDeg(b) - gainPerDeg(a) || a.dist - b.dist)[0];
+        if (efficient && !order.includes(efficient)) order.push(efficient);
+        for (const q of small.slice().sort(byCost)) if (!order.includes(q)) order.push(q);
+        const smallPicked = [];
+        for (const pr of order) {
+          if (smallPicked.length >= 4) break;
+          if (smallPicked.some((q) => orientationDistanceDeg(q.rot, pr.rot) < 8)) continue;
+          const pose = placeFaceAngleCandidate(pr.rot);
+          if (!pose) continue;
+          const posed = transformPartPositions(basePositions, { rotationDeg: pose.rotationDeg, offsetMm: pose.offsetMm, absoluteZ: true });
+          const fp = bottomFootprint(posed);
+          if (winCornerFirst && (fp.edge || fp.face)) continue;
+          await yieldToGc();
+          const ev = evaluatePoseWithSupports(pose, { ...baseTopoOpts }, screenTrials, seed + 8900 + smallPicked.length * 17, false, "peel");
+          ev.basinLabel = "Face angle small rotation " + pr.rot.rx + "/" + pr.rot.ry + "/" + pr.rot.rz;
+          ev.smallRotation = true;
+          smallPicked.push({ ...pr, ev });
+        }
+        const smallList = smallPicked.map((q) => q.ev).filter(screenOk);
+        // Keep the spread order (one candidate per tilt band, then the most efficient tilt).
+        await tryFull(smallList, "small rotation for face angle", MAX_SMALL_FULL_CHECKS);
+
+        // Step 2: the wider search (poses already evaluated during the solve plus a coarse tilt sweep).
+        const pool = [];
+        for (const c of evaluatedCandidates.concat(screened || [])) {
+          if (!c || !c.pose || !c.summary) continue;
+          if (pool.includes(c)) continue;
+          pool.push(c);
+        }
+        // Coarse sweep over tilt only (rx, ry). Yaw (rz) turns the part about the vertical axis and
+        // does not change any face angle, so each proposal keeps the winner's yaw.
+        const proposals = [];
+        const step = 10;
+        for (let rx = -180; rx < 180; rx += step) {
+          for (let ry = -90; ry <= 90; ry += step) {
+            const rot = { rx, ry, rz: winRz };
+            const fa = faEval.evaluate(rot);
+            if (!(fa.cost < winFa.cost - 0.01)) continue;
+            proposals.push({ rot, cost: fa.cost });
+          }
+        }
+        proposals.sort((a, b) => a.cost - b.cost);
+        const picked = [];
+        for (const pr of proposals) {
+          if (picked.length >= 3) break;
+          if (pool.some((c) => c.pose && orientationDistanceDeg(rotOf(c), pr.rot) < 8)) continue;
+          if (smallPicked.some((q) => orientationDistanceDeg(q.rot, pr.rot) < 8)) continue;
+          if (picked.some((q) => orientationDistanceDeg(q, pr.rot) < 20)) continue;
+          const pose = placeFaceAngleCandidate(pr.rot);
+          if (!pose) continue;
+          const posed = transformPartPositions(basePositions, { rotationDeg: pose.rotationDeg, offsetMm: pose.offsetMm, absoluteZ: true });
+          const fp = bottomFootprint(posed);
+          // A corner-first winner (keycaps, corner-down cases) is only replaced by another corner-first pose.
+          if (winCornerFirst && (fp.edge || fp.face)) continue;
+          picked.push(pr.rot);
+          await yieldToGc();
+          const ev = evaluatePoseWithSupports(pose, { ...baseTopoOpts }, screenTrials, seed + 8800 + picked.length * 17, false, "peel");
+          ev.basinLabel = "Face angle " + pr.rot.rx + "/" + pr.rot.ry + "/" + pr.rot.rz;
+          pool.push(ev);
+        }
+        const wideList = pool.filter((c) => !c.smallRotation && screenOk(c));
+        wideList.sort((a, b) => {
+          const ca = faEval.evaluate(rotOf(a)).cost, cb = faEval.evaluate(rotOf(b)).cost;
+          if (Math.abs(ca - cb) > 1e-6) return ca - cb;
+          return isBetterCandidate(a, b) ? -1 : 1;
+        });
+        await tryFull(wideList, "face-angle pose");
+        if (accepted.length) {
+          // Choose the best acceptable candidate instead of the first one that passes: lowest
+          // shallow-face penalty first; near ties prefer the stronger, then the lighter, then the
+          // one with fewer tips. A blade-only pose does not gain tips for a small angle gain.
+          const tipsOf = (h) => Number(h.evFa.tipCount ?? h.evFa.sup?.stats?.tipCount ?? 0);
+          const winBladeOnly = winBlades > 0 && winTips === 0;
+          const pool2 = accepted.filter((h) => !(winBladeOnly && tipsOf(h) > 0 &&
+            h.candFa.minLargeFaceAngleDeg < winFa.minLargeFaceAngleDeg + SMALL_GAIN_DEG &&
+            accepted.some((g) => tipsOf(g) <= winTips)));
+          const ranked = (pool2.length ? pool2 : accepted).slice().sort((a, b) => {
+            const ca = a.candFa.cost, cb = b.candFa.cost;
+            if (Math.abs(ca - cb) > 0.005) return ca - cb;
+            const pa = capOf(a.evFa) ?? -Infinity, pb = capOf(b.evFa) ?? -Infinity;
+            if (Math.abs(pa - pb) > 1e-6) return pb - pa;
+            const va = volOf(a.evFa) ?? Infinity, vb = volOf(b.evFa) ?? Infinity;
+            if (Math.abs(va - vb) > 1e-6) return va - vb;
+            return tipsOf(a) - tipsOf(b);
+          });
+          const best = ranked[0];
+          return accept(best, best.kind);
+        }
+        const triedAny = smallPicked.length > 0 || picked.length > 0 || rejected.length > 0 || fullChecked.size > 0;
+        faceAngle = reportOf(winFa, {
+          note: rejected.length
+            ? "A pose with less shallow face area was tried but not kept (" + Array.from(new Set(rejected)).join("; ") + ")."
+            : (triedAny ? "No other pose lowered the shallow-face penalty while keeping the existing checks." : "No other pose lowered the shallow-face penalty."),
+        });
+        return { verified, verifiedTopoOpts, faceAngle };
+      };
+    } catch (e) {
+      faceAngle = { preferredDeg: Number(preferredFaceAngle.toFixed(1)), changed: false, error: String((e && e.message) || e) };
+      faceAnglePass = null;
+    }
+  }
+
   const targetAchieved = verified.summary.targetMet;
   const bottleneck = targetAchieved ? null : diagnoseBottleneck(verified, targetConfidence, cal);
   const elapsedMs = Number((now() - t0).toFixed(1));
@@ -2318,6 +2609,8 @@ async function optimizeSingleDensity(input = {}) {
     targetConfidence,
     targetPct: Math.round(targetConfidence * 100),
     allowOrientationChange,
+    faceAngle,
+    __faceAnglePass: faceAnglePass,
     winningPose: verified.pose || {
       label: "Current pose",
       posLabel: "current",
@@ -2735,8 +3028,9 @@ async function optimizeToTargetConfidenceCore(input = {}) {
       }
       if (DENSITY_TIP_SPACING_MM[mode] !== null) single.tipSpacingMm = DENSITY_TIP_SPACING_MM[mode];
     }
-    const res = await optimizeSingleDensity(single);
+    let res = await optimizeSingleDensity(single);
     if (!input.__densityTrial) {
+      res = await applyFaceAnglePass(res, single);
       res.chosenDensity = mode;
       res.autoDensity = false;
     }
@@ -2849,7 +3143,8 @@ async function optimizeToTargetConfidenceCore(input = {}) {
   if (results[best] && results[best].stage4FastProbe) {
     reverifyFullTrials(best);
   }
-  const winner = results[best];
+  let winner = results[best];
+  winner = await applyFaceAnglePass(winner, input);
   winner.chosenDensity = trials[best].density;
   winner.autoDensity = true;
   winner.densityTrials = trials;
@@ -2860,6 +3155,59 @@ async function optimizeToTargetConfidenceCore(input = {}) {
   winner.elapsedMs = Number((now() - t0).toFixed(1));
   if (onProgress) onProgress({ pct: 100, detail: "Auto density chose " + winner.chosenDensity + "." });
   return winner;
+}
+
+// ---------------------------------------------------------------- Face-angle pass (once per solve)
+// Runs on the final winner after density selection. A replacement pose is rebuilt into the result
+// the same way optimizeSingleDensity reports its winner.
+async function applyFaceAnglePass(res, input) {
+  if (!res || typeof res.__faceAnglePass !== "function") { if (res) delete res.__faceAnglePass; return res; }
+  const pass = res.__faceAnglePass;
+  delete res.__faceAnglePass;
+  const t0 = now();
+  try {
+    const out = await pass();
+    res.faceAngle = out.faceAngle;
+    const v = out.verified;
+    if (out.faceAngle && out.faceAngle.changed && v && v.sup && v.sup.positions) {
+      const base = input.basePositions instanceof Float32Array ? input.basePositions : Float32Array.from(input.basePositions || input.worldPositions || []);
+      const origBounds = boundsOf(base);
+      res.winningPose = v.pose || {
+        label: "Current pose",
+        posLabel: "current",
+        rotationDeg: { rx: 0, ry: 0, rz: 0 },
+        offsetMm: { x: 0, y: 0, z: Math.max(0, origBounds.minZ) },
+        keepCurrent: true,
+      };
+      res.winningSupports = {
+        ...res.winningSupports,
+        positions: v.sup.positions,
+        triCount: v.sup.triCount,
+        stats: v.sup.stats,
+        optimization: v.sup.optimization,
+        gate: v.sup.gate,
+        printability: v.sup.printability,
+        peelContacts: v.sup.peelContacts,
+        dimples: v.sup.dimples,
+        skippedDimples: v.sup.skippedDimples || [],
+        bays: v.sup.bays || [],
+        bayAudit: v.sup.bayAudit || null,
+        bladeLinkage: v.sup.bladeLinkage || null,
+        blades: v.sup.blades || [],
+        bladeAudit: v.sup.bladeAudit || null,
+        dimpleAudit: v.sup.dimpleAudit || null,
+        touchupSnapshot: v.sup.touchupSnapshot || null,
+      };
+      res.monteCarlo = { ...v.mc, source: input.source || "local-workers" };
+      res.summary = v.summary;
+      res.targetAchieved = v.summary.targetMet;
+      if (Number.isFinite(Number(v.topoOpts?.tipSpacingMm))) res.tipSpacingMm = Number(v.topoOpts.tipSpacingMm);
+    }
+  } catch (e) {
+    res.faceAngle = { ...(res.faceAngle || {}), changed: false, error: String((e && e.message) || e) };
+  }
+  res.faceAngleMs = Number((now() - t0).toFixed(1));
+  return res;
 }
 
 /**

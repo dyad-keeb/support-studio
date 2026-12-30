@@ -776,3 +776,8 @@ label.sschk{flex-direction:row;justify-content:flex-start;align-items:center;gap
 
 .legendshort{display:none}
 @media (max-width:600px){.legendlong{display:none}.legendshort{display:inline}.layerlegendbar{width:56px}}
+
+/* Preferred face angle readout under Advanced settings */
+.sfrow{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 12px;font-size:13px}
+.sfface{margin:10px 0 0}
+.sfface + .hint{margin-top:2px}

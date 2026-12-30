@@ -2,7 +2,8 @@
 // Printer frame: origin at the front-left LCD corner, +X right, +Y back (vat hinge), Z up. Units mm.
 import * as THREE from 'three';
 import { OrbitControls } from './vendor/three/controls/OrbitControls.js';
-import { PRINTERS, LCD_MM, DEFAULT_PRINTER_ID } from './presets.js';
+import { PRINTERS, LCD_MM, DEFAULT_PRINTER_ID, PRINTER_PIXEL_PITCH_MM } from './presets.js';
+import { preferredFaceAngleDeg } from './engine/face_angle.js';
 import { saveSession, loadSession, clearSession } from './session.js';
 import { parseSTL, writeBinarySTL, boundsOf, transformPositions, createSliceRunner } from './slicer.js';
 import { buildSelectionMesh, rleEncodeTags, rleDecodeTags } from './selection_engine.js';
@@ -1165,6 +1166,7 @@ async function restoreSession() {
     const pr = PRINTERS.find((p) => p.id === snap.printerId);
     if (pr) { state.printer = pr; $('printerSel').value = pr.id; buildPlate(); }
     state.layerHeight = snap.layerHeight || 0.05; $('layerH').value = state.layerHeight;
+    syncFaceAngleUI();
     state.overhangAngleDeg = snap.overhangAngleDeg || 45; $('overhangAng').value = state.overhangAngleDeg;
     $('showSupports').checked = snap.showSupports !== false;
     $('showOverhang').checked = snap.showOverhang !== false;
@@ -1593,6 +1595,7 @@ function autoPoseInput() {
     ...analysisCopy(baseFramePositions(o), tags && tags.length === o.triangles ? tags : null),
     // Surface intent tags (Aesthetic, No-Touch / No-Support, Dimple allowed) drive Auto-Pose cosmetic protection.
     plateBounds: { minX: 0, maxX: d.lcdLong, minY: 0, maxY: d.lcdShort },
+    ...faceAngleOptions(),
   };
 }
 
@@ -1673,6 +1676,24 @@ calibrationStore.subscribe(() => { syncCalibrationPills(); if (supportUI) suppor
 syncCalibrationPills();
 
 // ---------------------------------------------------------------- wiring
+// Preferred face angle: atan(layer height / smaller pixel pitch) for the printer chosen in the top bar.
+function faceAnglePixelConfirmed() {
+  const id = state.printer && state.printer.id;
+  return Boolean(PRINTER_PIXEL_PITCH_MM[id]);
+}
+function faceAnglePrinterId() {
+  const id = state.printer && state.printer.id;
+  return PRINTER_PIXEL_PITCH_MM[id] ? id : DEFAULT_PRINTER_ID;
+}
+function faceAngleOptions() {
+  return { printerId: faceAnglePrinterId(), layerHeightMm: state.layerHeight };
+}
+function syncFaceAngleUI() {
+  const out = $('sfFaceAngleVal');
+  if (out) out.textContent = preferredFaceAngleDeg(faceAnglePrinterId(), state.layerHeight).toFixed(1) + ' deg';
+  const note = $('sfFaceAngleNote');
+  if (note) note.hidden = faceAnglePixelConfirmed();
+}
 function fillPrinters() {
   const sel = $('printerSel');
   const groups = new Map();
@@ -1683,8 +1704,10 @@ function fillPrinters() {
     sel.appendChild(og);
   }
   sel.value = DEFAULT_PRINTER_ID;
+  syncFaceAngleUI();
   sel.onchange = () => {
     state.printer = PRINTERS.find((p) => p.id === sel.value) || state.printer;
+    syncFaceAngleUI();
     buildPlate(); defaultCamera(); drawSlice2D(); requestRender(); scheduleSave();
     updateReadinessUI();
   };
@@ -1726,7 +1749,7 @@ $('dropBtn').onclick = () => { for (const o of state.objects) dropToPlate(o); sy
 $('centerBtn').onclick = () => { const o = selected(); if (!o) return; centerOnPlate(o); syncTransformInputs(); scheduleSlice(); scheduleSave(); };
 $('resetBtn').onclick = () => { const o = selected(); if (!o) return; o.user = { rot: [0, 0, 0], offset: [0, 0, 0] }; applyTransform(o); syncTransformInputs(); scheduleSlice(); scheduleSave(); };
 for (const id of ['rotX', 'rotY', 'rotZ', 'posX', 'posY', 'posZ']) $(id).addEventListener('change', () => { readTransformInputs(); try { markSummaryStale(); } catch (e) { /* not initialized */ } });
-$('layerH').addEventListener('change', () => { state.layerHeight = Math.max(0.01, parseFloat($('layerH').value) || 0.05); scheduleSlice(); scheduleSave(); });
+$('layerH').addEventListener('change', () => { state.layerHeight = Math.max(0.01, parseFloat($('layerH').value) || 0.05); syncFaceAngleUI(); scheduleSlice(); scheduleSave(); });
 $('overhangAng').addEventListener('change', () => { state.overhangAngleDeg = Math.min(89, Math.max(1, parseFloat($('overhangAng').value) || 45)); scheduleSlice(); scheduleSave(); });
 $('showOverhang').onchange = () => { applyOverlay(); scheduleSave(); };
 $('showSupports').onchange = () => { for (const o of state.objects) applyTransform(o); scheduleSlice(); scheduleSave(); updateReadinessUI(); };
@@ -2095,6 +2118,7 @@ const mcUI = createMonteCarloUI({
       vat: { L_long_mm: d.winLong, L_short_mm: d.winShort, lcd_long_mm: d.lcdLong, lcd_short_mm: d.lcdShort },
       plateBounds: { minX: 0, maxX: d.lcdLong, minY: 0, maxY: d.lcdShort },
       overhangAngleDeg: state.overhangAngleDeg,
+      ...faceAngleOptions(),
       // Carry the Supports panel choices (Notched blades, Part type, Subflush dimples, sizes) into the optimizer / auto-run.
       ...(supportUI && typeof supportUI.readOptions === 'function' ? supportUI.readOptions() : {}),
     };

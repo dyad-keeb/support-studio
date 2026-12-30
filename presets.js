@@ -3,6 +3,20 @@
 // on the Saturn 4 Ultra the LCD is the published 218.88 x 122.88 mm inside the measured 233 x 142 mm window.
 export const FILM_THICKNESS_MM = { pfa: 0.127, fep: 0.15, nfep: 0.15, acf: 0.3 };
 export const LCD_MM = { s4u: { long: 218.88, short: 122.88 } };
+// Pixel pitch (mm) for the preferred face angle, from the manufacturers' published XY resolution.
+// Printers not listed here have no confirmed pixel size and use the default printer's pitch.
+export const PRINTER_PIXEL_PITCH_MM = Object.freeze({
+  s4u: { x: 0.019, y: 0.024 },
+  s4u16k: { x: 0.014, y: 0.019 },
+  m4: { x: 0.018, y: 0.018 },
+  m5u: { x: 0.018, y: 0.018 },
+  m7: { x: 0.0168, y: 0.0248 },
+  pmini8k: { x: 0.022, y: 0.022 },
+  pmighty: { x: 0.028, y: 0.028 },
+  gk3: { x: 0.014, y: 0.019 },
+  mage: { x: 0.0297, y: 0.0297 },
+  sl1s: { x: 0.0496, y: 0.0494 },
+});
 export const PRINTERS = [
   {
     "id": "s4u",
